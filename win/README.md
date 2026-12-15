@@ -84,6 +84,28 @@ Output goes to `$D\results`; a property the driver does not expose is reported a
 CSV columns: index, qpc_ns (since first frame), mf_ts_ns, interval_ns, flags. Ctrl+C ends a take early and still restores
 the camera settings. `--device N` picks another camera (numbering as in `mftool types`).
 
+## H1 and H2, run of record (ovbench, Rust + openvino crate)
+
+`ovbench.exe` times the nets through the openvino crate, the runtime path the engine will use. It loads OpenVINO's C
+library from the uv environment's wheel, and is built on GitHub Actions like mftool:
+
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
+       gh run download $run -R liamgconnolly/deSpudder -n ovbench --dir $D\bin
+       $ov = "$D\venv-r1\Lib\site-packages\openvino\libs\openvino_c.dll"
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU
+       & $D\bin\ovbench.exe --lib $ov h1 --device GPU
+
+H2 replays a schedule: gestures.Tracker's plan of which nets run on which frame of a recording, plus one real input
+per net. Make it once per recording with the Python harness on the CPU, then replay it on the NPU:
+
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300 --device CPU --no-pace --dump-inputs $D\inputs\a
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule $D\results\h2-CPU-<time>.json --inputs $D\inputs\a --device NPU
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <phase B schedule> --inputs $D\inputs\b --device NPU --hands
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <phase A schedule> --inputs $D\inputs\a --device NPU --nets yunet,svdlut
+
+Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
+the round closes, with the recordings.
+
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
