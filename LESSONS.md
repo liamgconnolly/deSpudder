@@ -1,0 +1,16 @@
+# Lessons (deSpudder)
+
+Each line is a rule plus the failure that produced it. Add a line when a run is wasted, an assumption proves wrong, or
+Liam corrects how work is done. Project-neutral lessons are seeded from the scaffold's `template/LESSONS.md` and live
+there; read it too.
+
+## Seeded from the scaffold (2026-12-15)
+- Approve at round level (problem, hypothesis, knobs), not per step; then run back to back.
+- Compare like with like: same clip, same lighting, same settings; quote changes against run-to-run scatter.
+- Do not abandon a line of work on reasoning alone. Run it; if nothing helps, audit the measurement first.
+- Container disk is temporary: push or copy out anything worth keeping.
+- Environment facts (devices, paths, driver versions) go stale; re-check before relying on a remembered one.
+
+## This project
+- Liam's laptop runs Windows; upstream is Linux only. Plan for Windows first (2026-12-15).
+- Test on the real laptop and webcam, not in simulation (Liam, 2026-12-15).
