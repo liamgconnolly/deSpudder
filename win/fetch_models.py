@@ -1,10 +1,9 @@
 """Download the four round 1 ONNX models at pinned revisions and check each sha256 (Windows twin of the
 model part of bench/setup.sh, stdlib only). A file already present is only re-verified.
 
-    python win\\fetch_models.py [DEST]      DEST defaults to %LOCALAPPDATA%\\deSpudder\\models
+    python win\\fetch_models.py [DEST]      DEST defaults to %USERPROFILE%\\Projects\\deSpudder\\models
 """
 import hashlib
-import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -35,7 +34,7 @@ def sha256(p: Path) -> str:
 
 
 def main() -> int:
-    dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["LOCALAPPDATA"]) / "deSpudder" / "models"
+    dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / "Projects" / "deSpudder" / "models"
     dest.mkdir(parents=True, exist_ok=True)
     bad = 0
     for name, url, want in MODELS:
