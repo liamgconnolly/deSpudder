@@ -344,7 +344,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
         configure(&mut core, &a.device, Some(&cache_root.join(format!("{}-{}", n.name, a.device))))?;
         let c = core.compile_model_from_file(n.file.to_str().ok_or("non-UTF-8 path")?, d.to_owned())?;
         let ed = c.get_property(&PropertyKey::Other("EXECUTION_DEVICES".into())).map(|s| s.to_string()).unwrap_or_default();
-        let _ = write!(devices, "{}\"{}\": \"{ed}\"", if devices.is_empty() { "" } else { ", " }, n.name);
+        let _ = write!(devices, "{}\"{}\": {}", if devices.is_empty() { "" } else { ", " }, n.name, serde_json::Value::from(ed.to_string()));
         let copies = if n.name == "landmarks" { 2 } else { 1 }; // two tracked hands at most
         let mut v = vec![];
         for _ in 0..copies {
@@ -445,15 +445,20 @@ fn main() -> Res<()> {
     if a.mode == "h1" { h1(&a, &mut res)? } else { h2(&a, &mut res)? }
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let json = format!(
-        "{{\"tool\": \"ovbench\", \"built_from\": \"{}\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {:?}, \"timer\": \"{timer}\", \
-         \"schedule\": {:?}, \"unix_time\": {started}, \"failed\": {:?}, \"results\": {res}}}\n",
+        "{{\"tool\": \"ovbench\", \"built_from\": \"{}\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {}, \"timer\": \"{timer}\", \
+         \"schedule\": {}, \"unix_time\": {started}, \"failed\": {}, \"results\": {res}}}\n",
         option_env!("GITHUB_SHA").unwrap_or("local"),
         a.mode,
         a.device,
-        devs,
-        a.schedule.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-        *FAILED.lock().unwrap(),
+        serde_json::json!(devs),
+        serde_json::json!(a.schedule.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
+        serde_json::json!(*FAILED.lock().unwrap()),
     );
+    // Results are shared: the profile path (and so the Windows user name) in error text becomes %USERPROFILE%.
+    let json = match std::env::var("USERPROFILE") {
+        Ok(h) if !h.is_empty() => json.replace(&h.replace('\\', "\\\\"), "%USERPROFILE%").replace(&h, "%USERPROFILE%"),
+        _ => json,
+    };
     serde_json::from_str::<serde_json::Value>(&json)?; // never write a results file that does not parse
     std::fs::create_dir_all(&a.out)?;
     let out = a.out.join(format!("{}-{}-rs-{started}.json", a.mode, a.device));

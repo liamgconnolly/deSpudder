@@ -81,7 +81,7 @@ The harness scripts also set it themselves.
 
        $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
-       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git rev-parse HEAD   # must match
+       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --format=%H -- win .github   # must match
        & $D\bin\mftool.exe types      # webcam native media types (NV12 1920x1080 @ 30 must be listed)
        & $D\bin\mftool.exe decoders   # MJPEG decoder MFTs and their output subtypes (YUY2 vs NV12)
 
@@ -118,7 +118,8 @@ The camera must be free; its properties are not touched.
        & $D\bin\mftool.exe record 300 dark     # lights off, face in view, Windows stock camera settings (before any
                                                # intervals run; camprops save first): brightness and noise
 
-Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's `git rev-parse HEAD`.
+Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's last commit touching
+`win` or `.github` (`git log -1 --format=%H -- win .github`).
 The first 60 frames (2 s) of every take are the camera's exposure settling: the recipes below skip them.
 
 `<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts

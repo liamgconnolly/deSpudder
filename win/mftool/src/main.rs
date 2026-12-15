@@ -394,7 +394,7 @@ mod win {
             unsafe {
                 if let (Some(ks), Some((v, f))) = (&self.ks, self.prio) {
                     match ks_prio(ks, Some((v, f))).and_then(|_| ks_prio(ks, None)) {
-                        Ok(back) if back == (v, f) => println!("restored exposure priority: {v} (flags {f}), read back"),
+                        Ok(back) if back == (v, f) || (f & 1 != 0 && back.1 & 1 != 0) => println!("restored exposure priority: {v} (flags {f}), read back"),
                         Ok(back) => {
                             println!("restore exposure priority MISMATCH: wrote {v} (flags {f}), reads {} (flags {})", back.0, back.1);
                             RESTORE_BAD.store(true, Ordering::SeqCst);
@@ -408,7 +408,7 @@ mod win {
                 if let (Some(vp), Some((v, f))) = (&self.vp, self.sharp) {
                     let (mut bv, mut bf) = (0, 0);
                     match vp.Set(VideoProcAmp_Sharpness.0, v, f).and_then(|_| vp.Get(VideoProcAmp_Sharpness.0, &mut bv, &mut bf)) {
-                        Ok(()) if (bv, bf) == (v, f) => println!("restored sharpness: {v} (flags {f}), read back"),
+                        Ok(()) if (bv, bf) == (v, f) || (f & 1 != 0 && bf & 1 != 0) => println!("restored sharpness: {v} (flags {f}), read back"), // Auto: value may drift
                         Ok(()) => {
                             println!("restore sharpness MISMATCH: wrote {v} (flags {f}), reads {bv} (flags {bf})");
                             RESTORE_BAD.store(true, Ordering::SeqCst);

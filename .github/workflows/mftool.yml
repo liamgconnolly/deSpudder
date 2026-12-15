@@ -3,7 +3,7 @@
 name: mftool
 on:
   push:
-    paths: ["win/mftool/**", "win/ovbench/**", ".github/workflows/mftool.yml"]
+    paths: ["win/**", ".github/workflows/mftool.yml"]  # every win/ commit gets a build, so built_from == HEAD
   workflow_dispatch:
 jobs:
   build:

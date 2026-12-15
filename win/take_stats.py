@@ -38,6 +38,8 @@ def main() -> int:
     take = a.take if a.take.exists() else benchwin.RECORDINGS / a.take
     meta = benchwin.take_meta(take)
     n = min(a.start + a.frames, meta["frames"])
+    if n <= a.start + 1:
+        sys.exit(f"{take.name} has {meta['frames']} frames: nothing after --start {a.start}")
     out = {"take": take.name, "start": a.start, "frames": n - a.start, "of": meta["frames"], "assumed": meta["assumed"],
            "input": "NV12 decoded by the camera driver (not upstream's ffmpeg MJPEG decode)"}
     face = None

@@ -31,7 +31,7 @@ def private(path):
     p = Path(path).resolve()
     if not p.is_relative_to(DATA.resolve()):
         sys.exit(f"{p} is outside the private data folder {DATA}: webcam data stays there")
-    if any((d / ".git").exists() for d in p.parents) or p.is_relative_to(REPO):
+    if any((d / ".git").exists() for d in [p, *p.parents]) or p.is_relative_to(REPO):
         sys.exit(f"{p} is inside a git work tree: move the data folder (DESPUDDER_DATA) out of the repo")
     return p
 
