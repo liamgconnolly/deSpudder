@@ -96,3 +96,14 @@ In the harness venv, with `$env:OPENVINO_TELEMETRY_OPTOUT = "1"`:
 
 Results (numbers only) go to `$D\results\h1-*.json` / `h2-*.json`. H2 paces the recording at its own timestamps and
 loops it to `--seconds`. Package power is read separately (Windows energy counter or HWiNFO), against an idle baseline.
+
+## H3 agreement
+
+`ov_h3.py` compares OpenVINO FP16 (NPU by default) with fp32 onnxruntime on the CPU on recorded clips, using bench's
+own decode, preprocessing and metrics. Clips are names under `$D\recordings` (or paths); `START:STOP[:STEP]` picks
+source frames (the flicker set must be consecutive frames of recording (a)):
+
+       python win\ov_h3.py --faces a.mkv 0:2000:10 --empty empty.mkv 0:20 --flicker a.mkv 10:40 [--device GPU]
+
+It prints one PASS / FAIL / NOT RUN line per check with n of all, writes the numbers to `$D\results\h3-<time>.json`,
+and exits 0 only if every line passes. A missing model file is a NOT RUN line, never a pass.
