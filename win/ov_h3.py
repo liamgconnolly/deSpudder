@@ -1,11 +1,14 @@
 """H3 agreement (plans/R1-PLAN.md): OpenVINO FP16 on --device (default NPU) against fp32 onnxruntime on the CPU, on
-recorded clips decoded by bench's ffmpeg path (the decoded 1080p frame stands in for the pre-chain output; both sides
-get identical float32 inputs). Bench and npu code is imported, never copied.
+raw NV12 takes from `mftool record` (the decoded 1080p frame stands in for the pre-chain output; both sides get
+identical float32 inputs). Bench and npu code is imported, never copied.
 
-    python win\\ov_h3.py --faces a.mkv 0:2000:10 --empty empty.mkv 0:20 --flicker a.mkv 10:40 [--device NPU]
+    python win\\ov_h3.py --faces b.nv12 0:600:3 --empty empty.nv12 0:20 --flicker a.nv12 10:40 [--device NPU]
 
 Clips are paths or names under <data>/recordings; START:STOP[:STEP] picks source frames (flicker: consecutive).
-Writes <data>/results/h3-<timestamp>.json (numbers only) and prints a PASS/FAIL table; exit 0 only if all PASS.
+The plan asks for 200 face frames (about 40 with a hand up), about 20 empty-room frames and a consecutive flicker set
+(30 here); a set smaller than that gets "PASS (n < plan)", never a plain PASS. Palm and Landmarks are NOT RUN below
+10 hand frames. Writes <data>/results/h3-<timestamp>.json (numbers only, with a top-level "failed" list) and prints a
+PASS/FAIL table; exit 0 only if every line is a PASS ("PASS (n < plan)" included).
 """
 import argparse
 import json
@@ -25,14 +28,26 @@ import oracle as O  # noqa: E402
 import seg_eval as S  # noqa: E402
 from ovsession import OVSession  # noqa: E402
 
+PLAN = dict(faces=200, empty=20, flicker=30, hands=40)  # requested counts (plan H3; flicker: this script's choice)
+HAND_FLOOR = 10  # fewer hand frames than this: Palm and Landmarks NOT RUN
 FILES = dict(yunet="yunet.onnx", longpipe="medium_matting_landscape.onnx", svdlut="svdlut_ppr10k_c_backbone.onnx",
              palm=G.PALM_FILE, hand=G.HAND_FILE)
 
 
+WHY = {}  # net -> why it did not run (model missing, compile failed)
+
+
 def sessions(name, device):
-    """(fp32 CPU onnxruntime, OpenVINO on device), or None when the model file is missing."""
+    """(fp32 CPU onnxruntime, OpenVINO on device), or None (reason in WHY) when the model is missing or won't compile."""
     p = benchwin.MODELS / FILES[name]
-    return (S.ort_session(p), OVSession(p, device)) if p.exists() else None
+    if not p.exists():
+        WHY[name] = "model file missing"
+        return None
+    try:
+        return S.ort_session(p), OVSession(p, device)
+    except Exception as e:  # a net that will not compile on the device is the plan's early stop: a NOT RUN line
+        WHY[name] = f"compile failed on {device}: {e}"
+        return None
 
 
 def run(sess, x):
@@ -135,56 +150,67 @@ def main():
                     R["hd_err"].append(float(np.linalg.norm(lc - ln, axis=1).mean()))
         if n < 2:
             sys.exit(f"--{kind}: {n} frames decoded, need at least 2")
-        sets[kind] = [n, want]
+        sets[kind] = [n, want, PLAN[kind]]
     res = dict(device=a.device, sets=sets, **R)
     rows = []
 
-    def row(name, ok, text, missing=None):
-        """missing: why the net did not run (a NOT RUN line, never a pass)."""
-        rows.append((name, "NOT RUN" if missing else "PASS" if ok else "FAIL", missing or text))
-        res.setdefault("verdict", {})[name] = rows[-1][1]
+    def row(name, ok, text, missing=None, short=False):
+        """missing: why the net did not run (a NOT RUN line, never a pass). short: fewer frames than the plan asks."""
+        v = "NOT RUN" if missing else ("PASS (n < plan)" if short else "PASS") if ok else "FAIL"
+        rows.append((name, v, missing or text))
+        res.setdefault("verdict", {})[name] = v
 
-    nf, ne, nk = (f"{sets[k][0]} of {sets[k][1]}" for k in ("faces", "empty", "flicker"))
+    nf, ne, nk = (f"{sets[k][0]} of {sets[k][2]} requested (range gave {sets[k][1]})"
+                  for k in ("faces", "empty", "flicker"))
+    sf, se, sk = (sets[k][0] < PLAN[k] for k in ("faces", "empty", "flicker"))
     gone = "model file missing"
     if lp:
         iou, bf = np.array(R["lp_iou"]), np.array(R["lp_bf3"])
         L = res["longpipe"] = dict(iou_mean=iou.mean(), iou_min=iou.min(), iou_p5=np.percentile(iou, 5),
                                    bf3_mean=bf.mean(), bf3_min=bf.min(), bf3_p5=np.percentile(bf, 5))
         row("Longpipe IoU", L["iou_mean"] >= .98, f"mean {L['iou_mean']:.4f} (min {L['iou_min']:.4f}, p5 "
-            f"{L['iou_p5']:.4f}) >= 0.98, n {nf} face frames")
+            f"{L['iou_p5']:.4f}) >= 0.98, n {nf} face frames", short=sf)
         row("Longpipe BF@3", L["bf3_mean"] >= .95, f"mean {L['bf3_mean']:.4f} (min {L['bf3_min']:.4f}, p5 "
-            f"{L['bf3_p5']:.4f}) >= 0.95, n {nf} face frames")
+            f"{L['bf3_p5']:.4f}) >= 0.95, n {nf} face frames", short=sf)
         L["empty_dev"], L["empty_cpu"] = np.mean(R["lp_empty_dev"]), np.mean(R["lp_empty_cpu"])
         row("Longpipe empty room", L["empty_dev"] <= .5, f"fg {L['empty_dev']:.3f} % (fp32 {L['empty_cpu']:.3f} %) "
-            f"<= 0.5 %, n {ne} frames")
+            f"<= 0.5 %, n {ne} frames", short=se)
         fl = [S.flicker_run(None, None, 0, len(flick), get=lambda i, k=k: S.guided_up(flick[i][0][k], flick[i][1]))
               ["band"] for k in (0, 1)]
         L.update(flicker_cpu=fl[0], flicker_dev=fl[1], flicker_ratio=fl[1] / max(fl[0], 1e-9))
         row("Longpipe flicker", L["flicker_ratio"] <= 1.10, f"ratio {L['flicker_ratio']:.3f} (fp32 {fl[0]:.3f}) "
-            f"<= 1.10, n {nk} consecutive frames")
+            f"<= 1.10, n {nk} consecutive frames", short=sk)
     else:
-        row("Longpipe", 0, "", gone)
+        row("Longpipe", 0, "", WHY.get("longpipe", gone))
     n = len(R["yn_agree"])
     row("YuNet", all(R["yn_agree"]), f"{sum(R['yn_agree'])} of {n} frames same faces within 2 px (max "
-        f"{max(R['yn_maxdiff'], default=0):.2f} px)", None if yn else gone)
+        f"{max(R['yn_maxdiff'], default=0):.2f} px), faces {nf}, empty {ne}", None if yn else WHY.get("yunet", gone),
+        short=sf or se)
     row("SVDLUT", sv and min(R["sv_psnr"]) >= 40, sv and f"worst {min(R['sv_psnr']):.2f} dB >= 40 (feature rel err "
-        f"max {max(R['sv_feat_rel']):.2e}), n {nf} face frames", None if sv else "backbone ONNX or checkpoint missing")
-    n, res["hand_frames"] = len(R["pm_agree"]), sum(k > 0 for k in R["pm_n"])
+        f"max {max(R['sv_feat_rel']):.2e}), n {nf} face frames", None if sv else WHY.get("svdlut",
+        "backbone ONNX or checkpoint missing"), short=sf)
+    n, hf = len(R["pm_agree"]), sum(k > 0 for k in R["pm_n"])
+    res["hand_frames"] = [hf, PLAN["hands"]]
+    hands = f"{hf} of {n} frames with a hand (plan about {PLAN['hands']})"
+    few = f"{hands}: under the floor of {HAND_FLOOR}"
     row("Palm", all(R["pm_agree"]), f"{sum(R['pm_agree'])} of {n} frames same palms (IoU >= 0.9, min "
-        f"{min(R['pm_min_iou'], default=1):.3f}; new line, not upstream's; unpaired boxes {sum(R['pm_unpaired'])}); {res['hand_frames']} of {n} with a hand", None if pm else gone)
+        f"{min(R['pm_min_iou'], default=1):.3f}; new line, not upstream's; unpaired boxes {sum(R['pm_unpaired'])}); "
+        f"{hands}", WHY.get("palm", gone) if not pm else few if hf < HAND_FLOOR else None, short=hf < PLAN["hands"])
     hm = float(np.mean(R["hd_err"])) if R["hd_err"] else 0.0
     row("Landmarks", hm <= 1, f"mean {hm:.3f} px at 224 <= 1 (max per hand {max(R['hd_err'], default=0):.3f}), "
-        f"{len(R['hd_err'])} hands on {res['hand_frames']} of {n} frames",
-        None if pm and hd and R["hd_err"] else "no hand found by the CPU palm detector" if pm and hd else gone)
+        f"{len(R['hd_err'])} hands on {hands}",
+        WHY.get("hand", gone) if not hd else WHY.get("palm", gone) if not pm else few if hf < HAND_FLOOR else None,
+        short=hf < PLAN["hands"])
 
+    res = {"failed": [name for name, v, _ in rows if v == "NOT RUN"]} | res
     out = benchwin.DATA / "results" / f"h3-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, default=float))
     print(f"H3 {a.device} vs fp32 CPU   sets: faces {nf}, empty {ne}, flicker {nk}")
     for name, v, text in rows:
-        print(f"{name:22s} {v:8s} {text}")
+        print(f"{name:22s} {v:16s} {text}")
     print(f"-> {out}")
-    return 0 if all(v == "PASS" for _, v, _ in rows) else 1
+    return 0 if all(v.startswith("PASS") for _, v, _ in rows) else 1
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 to ONNX for OpenVINO: input `x` float32 [1,3,224,224] (oracle.analysis224 of the pre-chain output, NCHW),
 output `features` float32 [1,512]. Heads, EMA and the LUT stay on the host (oracle.Svdlut).
 
-    python win\\export_svdlut.py [DEST]      DEST defaults to %USERPROFILE%\\Projects\\deSpudder\\models
+    python win\\export_svdlut.py [DEST]      DEST defaults to <data>\\models: DESPUDDER_DATA, else %USERPROFILE%\\Projects\\deSpudder
 
 Downloads the checkpoint (pinned sha256, as bench/setup.sh), exports, checks onnxruntime fp32 against torch on
 random inputs, and prints the ONNX file's sha256.
