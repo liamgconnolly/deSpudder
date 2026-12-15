@@ -14,11 +14,11 @@ Run from a clone of this branch, in PowerShell. Everything lands in the private 
 Set `OPENVINO_TELEMETRY_OPTOUT=1` in every shell that runs OpenVINO (it lasts for that shell only; nothing to undo).
 The harness scripts also set it themselves.
 
-1. OpenVINO venv (Python 3.12; `benchmark_app` comes with the `openvino` wheel):
+1. OpenVINO venv with uv (Python 3.12; `benchmark_app` comes with the `openvino` wheel):
 
-       py -3.12 -m venv $D\venv-step0
+       uv venv --python 3.12 $D\venv-step0
        & $D\venv-step0\Scripts\Activate.ps1
-       pip install -r win\requirements.txt
+       uv pip install -r win\requirements.txt
        python -c "import openvino as ov; c = ov.Core(); print(ov.__version__, c.available_devices, c.get_property('NPU', 'FULL_DEVICE_NAME'))"
 
    Undo: `Remove-Item -Recurse $D\venv-step0`.
@@ -59,9 +59,9 @@ To build it yourself instead (needs Rust with the MSVC toolchain): `cargo build 
 
 The harness venv adds bench's reference stack (torch CPU, onnxruntime, OpenCV) to OpenVINO:
 
-       py -3.12 -m venv $D\venv-r1
+       uv venv --python 3.12 $D\venv-r1
        & $D\venv-r1\Scripts\Activate.ps1
-       pip install -r win\requirements-r1.txt
+       uv pip install -r win\requirements-r1.txt
        python win\fetch_models.py
        python win\export_svdlut.py      # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
 
