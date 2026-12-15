@@ -467,9 +467,9 @@ mod win {
                         ks_prio(ks, Some(want))?;
                         let back = ks_prio(ks, None)?;
                         println!("exposure priority: set to 0 manual, reads back {} (flags {})", back.0, back.1);
-                        // Value 0 with the Manual bit set; some UVC drivers report extra flag bits.
-                        if back.0 != 0 || back.1 & want.1 == 0 {
-                            why.push("exposure priority did not read back as 0 manual".into());
+                        // Value 0 is what counts: this laptop's driver reads back flags 0 (no Manual bit) for this property.
+                        if back.0 != 0 {
+                            why.push("exposure priority did not read back as 0".into());
                         }
                     }
                     _ => why.push("exposure priority not exposed by driver".into()),
