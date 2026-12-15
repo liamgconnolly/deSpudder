@@ -6,3 +6,4 @@ __pycache__/
 # Recordings, golden fixtures, weights and builds live outside the tree (~/.local/share/clearvideo, ~/.cache/clearvideo).
 *.mjpeg
 *.mkv
+win/mftool/target/

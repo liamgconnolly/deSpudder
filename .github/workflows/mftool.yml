@@ -1,0 +1,21 @@
+# Builds win/mftool on Windows so the laptop can download mftool.exe without installing Rust:
+#   see win/README.md, Step 0 item 4
+name: mftool
+on:
+  push:
+    paths: ["win/mftool/**", ".github/workflows/mftool.yml"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: win/mftool
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mftool
+          path: win/mftool/target/release/mftool.exe
