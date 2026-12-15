@@ -83,12 +83,27 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
         QueryPerformanceFrequency(&mut freq)?;
         let (mut qpc, mut mf_ts) = (Vec::with_capacity(n_frames), Vec::with_capacity(n_frames));
         let mut ticks = 0usize;
+        let mut t_start = 0;
+        QueryPerformanceCounter(&mut t_start)?;
+        let cap = (n_frames as i64 / 30 * 3 + 10) * freq; // 3x the take's length: the stream has stalled
+        let mut failure = None;
         while qpc.len() < n_frames {
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample = None;
-            reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            if let Err(e) = reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)) {
+                failure = Some(format!("ReadSample failed: {e}"));
+                break;
+            }
             let mut now = 0;
             QueryPerformanceCounter(&mut now)?;
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 | MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                failure = Some(format!("stream ended (flags {flags:#x}): camera taken by another app or shutter closed?"));
+                break;
+            }
+            if now - t_start > cap {
+                failure = Some("no frames for 3x the take's length".to_string());
+                break;
+            }
             let Some(sample) = sample else {
                 ticks += 1;
                 continue;
@@ -102,15 +117,22 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
             }
             buf.Unlock()?;
             if !ok {
-                eprintln!("frame {} has {len} bytes, expected {frame_bytes}: stopping (padded stride?)", qpc.len());
+                failure = Some(format!("frame {} has {len} bytes, expected {frame_bytes} (padded stride?)", qpc.len()));
                 break;
             }
             qpc.push(now);
             mf_ts.push(ts * 100);
         }
         out.flush().map_err(io)?;
+        drop(out);
         let _ = src.Shutdown();
         let _ = dev.ShutdownObject();
+        if let Some(why) = failure {
+            // A take without its .json must not linger (it may show a face): delete the partial raw file.
+            let _ = std::fs::remove_file(&raw_path);
+            eprintln!("take failed after {} frames: {why}; partial {} deleted", qpc.len(), raw_path.display());
+            std::process::exit(1);
+        }
         let t0 = qpc.first().copied().unwrap_or(0);
         let ns = |q: i64| ((q - t0) as i128 * 1_000_000_000 / freq as i128) as i64;
         let mut js = format!(

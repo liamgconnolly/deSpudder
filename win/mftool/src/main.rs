@@ -100,7 +100,12 @@ mod win {
                     std::process::exit(2);
                 }
             }
-            MFShutdown()
+            MFShutdown()?;
+            if RESTORE_BAD.load(Ordering::SeqCst) {
+                eprintln!("a camera property did not restore: run `mftool camprops restore <saved file>`");
+                std::process::exit(1);
+            }
+            Ok(())
         }
     }
 
@@ -342,6 +347,8 @@ mod win {
     }
 
     static STOP: AtomicBool = AtomicBool::new(false);
+    /// Set when a restored camera property does not read back as written: the run exits 1.
+    static RESTORE_BAD: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "system" fn on_ctrl_c(_: u32) -> BOOL {
         STOP.store(true, Ordering::SeqCst);
@@ -385,15 +392,30 @@ mod win {
         unsafe fn restore(&self) {
             unsafe {
                 if let (Some(ks), Some((v, f))) = (&self.ks, self.prio) {
-                    match ks_prio(ks, Some((v, f))) {
-                        Ok(_) => println!("restored exposure priority: {v} (flags {f})"),
-                        Err(e) => println!("restore exposure priority FAILED: {e}"),
+                    match ks_prio(ks, Some((v, f))).and_then(|_| ks_prio(ks, None)) {
+                        Ok(back) if back == (v, f) => println!("restored exposure priority: {v} (flags {f}), read back"),
+                        Ok(back) => {
+                            println!("restore exposure priority MISMATCH: wrote {v} (flags {f}), reads {} (flags {})", back.0, back.1);
+                            RESTORE_BAD.store(true, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            println!("restore exposure priority FAILED: {e}");
+                            RESTORE_BAD.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 if let (Some(vp), Some((v, f))) = (&self.vp, self.sharp) {
-                    match vp.Set(VideoProcAmp_Sharpness.0, v, f) {
-                        Ok(()) => println!("restored sharpness: {v} (flags {f})"),
-                        Err(e) => println!("restore sharpness FAILED: {e}"),
+                    let (mut bv, mut bf) = (0, 0);
+                    match vp.Set(VideoProcAmp_Sharpness.0, v, f).and_then(|_| vp.Get(VideoProcAmp_Sharpness.0, &mut bv, &mut bf)) {
+                        Ok(()) if (bv, bf) == (v, f) => println!("restored sharpness: {v} (flags {f}), read back"),
+                        Ok(()) => {
+                            println!("restore sharpness MISMATCH: wrote {v} (flags {f}), reads {bv} (flags {bf})");
+                            RESTORE_BAD.store(true, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            println!("restore sharpness FAILED: {e}");
+                            RESTORE_BAD.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -401,7 +423,9 @@ mod win {
     }
 
     /// Read-print-set-restore for exposure priority and sharpness on any object that may expose IKsControl / IAMVideoProcAmp.
-    unsafe fn with_controls<R>(obj: &IUnknown, prio_off: bool, sharp0: bool, run: impl FnOnce() -> Result<R>) -> Result<R> {
+    /// Returns run's result and why the take is report-only (None = exposure priority off and sharpness 0 both set
+    /// and read back, as H4's gated takes need).
+    unsafe fn with_controls<R>(obj: &IUnknown, prio_off: bool, sharp0: bool, run: impl FnOnce() -> Result<R>) -> Result<(R, Option<String>)> {
         unsafe {
         let mut c = Controls { ks: obj.cast().ok(), vp: obj.cast().ok(), prio: None, sharp: None };
         if let Some(ks) = &c.ks {
@@ -427,19 +451,46 @@ mod win {
         } else {
             println!("sharpness: not exposed by driver (no IAMVideoProcAmp)");
         }
+        let mut why = vec![];
+        if !prio_off {
+            why.push("exposure priority not set off".to_string());
+        }
+        if !sharp0 {
+            why.push("sharpness not set to 0".to_string());
+        }
         let r = (|| {
-            if prio_off && let (Some(ks), Some(_)) = (&c.ks, c.prio) {
-                let now = ks_prio(ks, Some((0, CameraControl_Flags_Manual.0 as u32)))?;
-                println!("exposure priority: set to 0 manual, driver now reports {} (flags {})", now.0, now.1);
+            if prio_off {
+                match (&c.ks, c.prio) {
+                    (Some(ks), Some(_)) => {
+                        let want = (0, CameraControl_Flags_Manual.0 as u32);
+                        ks_prio(ks, Some(want))?;
+                        let back = ks_prio(ks, None)?;
+                        println!("exposure priority: set to 0 manual, reads back {} (flags {})", back.0, back.1);
+                        if back != want {
+                            why.push("exposure priority did not read back as 0 manual".into());
+                        }
+                    }
+                    _ => why.push("exposure priority not exposed by driver".into()),
+                }
             }
-            if sharp0 && let (Some(vp), Some(_)) = (&c.vp, c.sharp) {
-                vp.Set(VideoProcAmp_Sharpness.0, 0, VideoProcAmp_Flags_Manual.0)?;
-                println!("sharpness: set to 0 manual");
+            if sharp0 {
+                match (&c.vp, c.sharp) {
+                    (Some(vp), Some(_)) => {
+                        vp.Set(VideoProcAmp_Sharpness.0, 0, VideoProcAmp_Flags_Manual.0)?;
+                        let (mut v, mut f) = (0, 0);
+                        vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f)?;
+                        println!("sharpness: set to 0 manual, reads back {v} (flags {f})");
+                        if (v, f) != (0, VideoProcAmp_Flags_Manual.0) {
+                            why.push("sharpness did not read back as 0 manual".into());
+                        }
+                    }
+                    _ => why.push("sharpness not exposed by driver".into()),
+                }
             }
             run()
         })();
         c.restore();
-        r
+        r.map(|r| (r, if why.is_empty() { None } else { Some(why.join("; ")) }))
         }
     }
 
@@ -523,14 +574,23 @@ mod win {
                     k += 1;
                 };
                 reader.SetCurrentMediaType(stream, None, &native)?;
-                println!("media type: native {k}, {want} 1920x1080 @ 30 fps, no conversion");
+                // The delivered type must be the native one: no converter inserted by the source reader.
+                let cur = describe(&reader.GetCurrentMediaType(stream)?);
+                println!("media type: native {k}; delivered {} {}x{} @ {:.3} fps", cur.0, cur.1, cur.2, cur.3);
+                if (cur.0.as_str(), cur.1, cur.2) != (want.as_str(), 1920, 1080) || (cur.3 - 30.0).abs() >= 0.5 {
+                    eprintln!("delivered type differs from the native {want} 1920x1080 @ 30: stopping");
+                    std::process::exit(1);
+                }
 
                 with_controls(&src.cast::<IUnknown>()?, prio_off, sharp0, || capture(&reader, stream, secs))
             })();
             let _ = src.Shutdown();
             dev.ShutdownObject()?;
-            let (qpcs, ts, flags, nulls) = result?;
-            report(out, &qpcs, &ts, &flags, nulls, false)
+            let ((qpcs, ts, flags, nulls), mut why) = result?;
+            if secs < 60 {
+                why = Some(why.map_or(String::new(), |w| w + "; ") + "shorter than the plan's 60 s");
+            }
+            report(out, &qpcs, &ts, &flags, nulls, false, why.as_deref())
         }
     }
 
@@ -742,7 +802,7 @@ mod win {
                 println!("no frames delivered");
                 return Ok(());
             }
-            report(out, &qpcs, &ts, &vec![0; qpcs.len()], 0, true)
+            report(out, &qpcs, &ts, &vec![0; qpcs.len()], 0, true, Some("YUY2 route is measured, not gated"))
         }
     }
 
@@ -851,8 +911,26 @@ mod win {
                         },
                         _ => Err(windows::core::Error::new(HRESULT(-1), "unknown kind or property")),
                     };
+                    // Read back what the driver now holds; a Set the driver ignores is a failed restore.
+                    let back: Option<(i32, i32)> = match kind {
+                        "ks" => ks.as_ref().and_then(|k| ks_prio(k, None).ok()).map(|b| (b.0, b.1 as i32)),
+                        "camera" => cam.as_ref().zip(CAM_PROPS.iter().position(|p| *p == name)).and_then(|(c, i)| {
+                            let (mut bv, mut bf) = (0, 0);
+                            c.Get(i as i32, &mut bv, &mut bf).ok().map(|_| (bv, bf))
+                        }),
+                        "videoproc" => vp.as_ref().zip(VP_PROPS.iter().position(|p| *p == name)).and_then(|(c, i)| {
+                            let (mut bv, mut bf) = (0, 0);
+                            c.Get(i as i32, &mut bv, &mut bf).ok().map(|_| (bv, bf))
+                        }),
+                        _ => None,
+                    };
+                    let res = res.and_then(|_| match back {
+                        Some(b) if b == (v, f) => Ok(()),
+                        Some(b) => Err(windows::core::Error::new(HRESULT(-1), format!("reads back {} (flags {})", b.0, b.1))),
+                        None => Err(windows::core::Error::new(HRESULT(-1), "could not read back")),
+                    });
                     match res {
-                        Ok(()) => println!("{kind} {name}: {ov} (flags {of}) -> restored {v} (flags {f})"),
+                        Ok(()) => println!("{kind} {name}: {ov} (flags {of}) -> restored {v} (flags {f}), read back"),
                         Err(e) => {
                             println!("{kind} {name}: restore FAILED: {e}");
                             failed += 1;
@@ -870,7 +948,7 @@ mod win {
         }
     }
 
-    fn report(out: &str, qpcs: &[i64], ts: &[i64], flags: &[u32], nulls: u64, dshow: bool) -> Result<()> {
+    fn report(out: &str, qpcs: &[i64], ts: &[i64], flags: &[u32], nulls: u64, dshow: bool, report_only: Option<&str>) -> Result<()> {
         let mut freq = 0;
         unsafe { QueryPerformanceFrequency(&mut freq) }?;
         let ns: Vec<i64> = qpcs.iter().map(|q| ((q - qpcs[0]) as i128 * 1_000_000_000 / freq as i128) as i64).collect();
@@ -888,10 +966,10 @@ mod win {
                 println!("median interval: {:.3} ms", s.median_ms);
                 println!("max interval: {:.3} ms", s.max_ms);
                 println!("intervals over 50 ms: {}", s.over_50);
-                if dshow {
-                    println!("YUY2 DirectShow (not gated): median {:.3} ms, max {:.3} ms, {} over 50 ms", s.median_ms, s.max_ms, s.over_50);
-                } else {
-                    println!("H4 lit/dark gate: median 33.3 +/- 1 ms and max < 50 ms: {}", if s.pass { "PASS" } else { "FAIL" });
+                match (dshow, report_only) {
+                    (true, _) => println!("YUY2 DirectShow (not gated): median {:.3} ms, max {:.3} ms, {} over 50 ms", s.median_ms, s.max_ms, s.over_50),
+                    (false, Some(why)) => println!("H4 (report only: {why}): median {:.3} ms, max {:.3} ms, {} over 50 ms", s.median_ms, s.max_ms, s.over_50),
+                    (false, None) => println!("H4 lit/dark gate: median 33.3 +/- 1 ms and max < 50 ms: {}", if s.pass { "PASS" } else { "FAIL" }),
                 }
             }
             None => println!("too few frames for intervals"),

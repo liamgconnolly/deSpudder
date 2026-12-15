@@ -8,3 +8,16 @@ __pycache__/
 *.mkv
 win/mftool/target/
 win/ovbench/target/
+# Webcam data never enters the repo (Liam's rule: no frame, image or recording is committed, pushed or shared
+# without his explicit approval). Takes and dumped inputs live in the private data folder outside the tree.
+recordings/
+inputs/
+bench-home/
+*.nv12
+*.yuy2
+*.bin
+*.npy
+*.npz
+*.png
+*.jpg
+*.jpeg

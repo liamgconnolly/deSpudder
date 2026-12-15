@@ -31,6 +31,9 @@ const NETS: [(&str, &str, f64); 5] = [
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// Nets that were requested but did not run (missing model, failed compile): the run exits 1 and lists them.
+static FAILED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
 struct Args {
     mode: String,
     lib: Option<PathBuf>,
@@ -151,19 +154,11 @@ fn high_res_timer() -> &'static str {
     "default"
 }
 
-/// Sleep until `deadline`: OS sleep to 2 ms before, then spin, so paced timings are not distorted by the scheduler.
+/// Sleep until `deadline` (1 ms scheduler resolution via timeBeginPeriod; no spinning, so CPU % stays the nets').
 fn sleep_until(deadline: Instant) {
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let left = deadline - now;
-        if left > Duration::from_millis(2) {
-            std::thread::sleep(left - Duration::from_millis(2));
-        } else {
-            std::hint::spin_loop();
-        }
+    let now = Instant::now();
+    if deadline > now {
+        std::thread::sleep(deadline - now);
     }
 }
 
@@ -226,6 +221,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
         if !n.file.exists() {
             println!("{}: NOT RUN ({} missing)", n.name, n.file.display());
             json.push_str("{\"error\": \"model missing\"}");
+            FAILED.lock().unwrap().push(n.name);
             continue;
         }
         let cache = cache_root.join(format!("{}-{}", n.name, a.device));
@@ -239,6 +235,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
             Ok(c) => c,
             Err(e) => {
                 println!("{}: COMPILE FAILED on {}: {e}", n.name, a.device);
+                FAILED.lock().unwrap().push(n.name);
                 let _ = write!(json, "{{\"error\": \"compile failed: {}\"}}", format!("{e}").replace('"', "'"));
                 continue;
             }
@@ -340,6 +337,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     for n in &list {
         if !n.file.exists() {
             println!("{}: NOT RUN (model missing)", n.name);
+            FAILED.lock().unwrap().push(n.name);
             continue;
         }
         configure(&mut core, &a.device, Some(&cache_root.join(format!("{}-{}", n.name, a.device))))?;
@@ -429,6 +427,12 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
 fn main() -> Res<()> {
     let a = parse_args()?;
     if let Some(lib) = &a.lib {
+        // LoadLibraryExW(path, 0) does not search the DLL's own folder for openvino.dll / tbb12.dll beside it.
+        if let Some(dir) = lib.parent() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))?;
+            unsafe { std::env::set_var("PATH", joined) }; // single-threaded here, before anything else runs
+        }
         openvino_sys::library::load_from(lib.clone())?;
     }
     let timer = high_res_timer();
@@ -440,17 +444,23 @@ fn main() -> Res<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let json = format!(
         "{{\"tool\": \"ovbench\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {:?}, \"timer\": \"{timer}\", \
-         \"schedule\": {:?}, \"unix_time\": {started}, \"results\": {res}}}\n",
+         \"schedule\": {:?}, \"unix_time\": {started}, \"failed\": {:?}, \"results\": {res}}}\n",
         a.mode,
         a.device,
         devs,
         a.schedule.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        *FAILED.lock().unwrap(),
     );
     serde_json::from_str::<serde_json::Value>(&json)?; // never write a results file that does not parse
     std::fs::create_dir_all(&a.out)?;
     let out = a.out.join(format!("{}-{}-rs-{started}.json", a.mode, a.device));
     std::fs::write(&out, json)?;
     println!("wrote {}", out.display());
+    let failed = FAILED.lock().unwrap();
+    if !failed.is_empty() {
+        println!("FAILED: {} did not run", failed.join(", "));
+        std::process::exit(1);
+    }
     Ok(())
 }
 
