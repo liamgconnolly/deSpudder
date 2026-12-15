@@ -90,18 +90,31 @@ Delete the recordings (and `$D\inputs`) when the round closes, unless Liam says 
 
 ## H4 interval log
 
-`mftool intervals` reads native MJPG 1080p30 from the webcam (no decoding) for N seconds and logs each frame's arrival
+`mftool intervals` reads native NV12 1080p30 from the webcam through Media Foundation (no conversion) for N seconds and logs each frame's arrival
 time (QPC, kept in RAM, written at the end). It prints the camera properties it read, sets, and restores, then the median
 and max interval, the count over 50 ms and the H4 PASS/FAIL line. The camera must be free (close Teams, Zoom, Camera).
 Output goes to `$D\results`; a property the driver does not expose is reported as "not exposed by driver" (take is report-only).
 
        New-Item -ItemType Directory -Force $D\results | Out-Null
-       & $D\bin\mftool.exe intervals 60 $D\results\h4-lit-gated.csv  --exposure-priority off --sharpness0   # lights on
-       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-gated.csv --exposure-priority off --sharpness0   # lights off
-       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-default.csv                                      # lights off, Windows defaults, no pass line
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-lit-gated.csv  --subtype NV12 --exposure-priority off --sharpness0   # lights on
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-gated.csv --subtype NV12 --exposure-priority off --sharpness0   # lights off
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-default.csv --subtype NV12                        # lights off, Windows defaults, no pass line
 
 CSV columns: index, qpc_ns (since first frame), mf_ts_ns, interval_ns, flags. Ctrl+C ends a take early and still restores
 the camera settings. `--device N` picks another camera (numbering as in `mftool types`).
+
+Also measured, not gated: YUY2 1080p30 through DirectShow (capture filter, Sample Grabber, Null Renderer, no graph clock),
+same CSV and summary, last line "YUY2 DirectShow (not gated): ...". `--exposure-priority` and `--sharpness0` work on it too.
+
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-yuy2-dshow.csv --route dshow --exposure-priority off --sharpness0
+
+### Camera properties: save and restore
+
+Save every property the driver exposes (exposure priority, IAMCameraControl, IAMVideoProcAmp) before any gated take, and
+restore after it, and after any failed or interrupted run. `restore` runs standalone and sets back only the lines in the file.
+
+       & $D\bin\mftool.exe camprops save    $D\results\camprops.txt
+       & $D\bin\mftool.exe camprops restore $D\results\camprops.txt
 
 ## H1 and H2, run of record (ovbench, Rust + openvino crate)
 
