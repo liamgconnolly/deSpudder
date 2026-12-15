@@ -25,6 +25,29 @@ RECORDINGS = DATA / "recordings"
 BENCH_HOME = DATA / "bench-home"
 REPO = Path(__file__).resolve().parent.parent
 
+
+def private(path):
+    """Webcam data (takes, dumped inputs) only goes in the private data folder, never inside a git work tree."""
+    p = Path(path).resolve()
+    if not p.is_relative_to(DATA.resolve()):
+        sys.exit(f"{p} is outside the private data folder {DATA}: webcam data stays there")
+    if any((d / ".git").exists() for d in p.parents) or p.is_relative_to(REPO):
+        sys.exit(f"{p} is inside a git work tree: move the data folder (DESPUDDER_DATA) out of the repo")
+    return p
+
+
+def redact(text):
+    """Results JSON is shared: replace the user's profile path (and so the Windows user name) with %USERPROFILE%."""
+    home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+    if not home:
+        return text
+    for h in (home, home.replace("\\", "\\\\"), home.replace("\\", "/")):
+        text = text.replace(h, "%USERPROFILE%")
+    return text
+
+
+private(DATA)
+
 for d in (REPO / "bench", REPO / "npu", REPO / "win"):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
@@ -68,6 +91,19 @@ def take_meta(path):
     meta.setdefault("assumed", [])
     if meta.get("nominal_range", -1) not in (_RANGE_FULL, _RANGE_STUDIO):
         meta["assumed"].append("nominal range 16-235")
+        # Check the assumption on the data: a studio-range take has (almost) no Y codes outside 16-235.
+        import numpy as np
+
+        w, h, size, n = meta["width"], meta["height"], meta["frame_bytes"], meta["frames"]
+        with open(path.with_suffix(".nv12"), "rb") as f:
+            ys = []
+            for i in {0, n // 2, max(n - 1, 0)}:
+                f.seek(i * size)
+                ys.append(np.frombuffer(f.read(w * h), np.uint8))
+        out = float(np.mean([((y < 16) | (y > 235)).mean() for y in ys]) * 100)
+        meta["y_outside_16_235_pct"] = out
+        if out > 0.5:
+            meta["assumed"].append(f"(WARNING: {out:.1f} % of Y codes outside 16-235: the take may be full range)")
     if meta.get("yuv_matrix", -1) not in _MATRIX:
         meta["assumed"].append("BT.601 matrix")
     return meta

@@ -59,6 +59,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    eprintln!("mftool built from {}", option_env!("GITHUB_SHA").unwrap_or("a local build"));
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let r = unsafe { win::run(&cmd, &std::env::args().skip(2).collect::<Vec<_>>()) };
     if let Err(e) = r {
@@ -588,8 +589,19 @@ mod win {
             let _ = src.Shutdown();
             dev.ShutdownObject()?;
             let ((qpcs, ts, flags, nulls), mut why) = result?;
+            // Gate on what was measured: first to last frame must cover the requested time, and that must be >= 60 s.
+            let mut freq = 0;
+            QueryPerformanceFrequency(&mut freq)?;
+            let span = qpcs.last().zip(qpcs.first()).map_or(0.0, |(l, f)| (l - f) as f64 / freq as f64);
+            let mut short = Vec::new();
             if secs < 60 {
-                why = Some(why.map_or(String::new(), |w| w + "; ") + "shorter than the plan's 60 s");
+                short.push("shorter than the plan's 60 s".to_string());
+            }
+            if STOP.load(Ordering::SeqCst) || span < secs as f64 - 0.2 {
+                short.push(format!("stopped early: frames span {span:.1} s of {secs} s"));
+            }
+            if !short.is_empty() {
+                why = Some(why.into_iter().chain(short).collect::<Vec<_>>().join("; "));
             }
             report(out, &qpcs, &ts, &flags, nulls, false, why.as_deref())
         }
@@ -607,13 +619,15 @@ mod win {
             let (mut qpcs, mut ts, mut flags) = (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap));
             let mut nulls = 0u64;
             println!("reading for {secs} s (Ctrl+C stops early)");
-            let start = qpc();
+            // The take's clock starts at the first frame, not when the stream is opened.
+            let opened = qpc();
             while !STOP.load(Ordering::SeqCst) {
                 let (mut f, mut t) = (0u32, 0i64);
                 let mut sample = None;
                 reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample))?;
                 let now = qpc();
-                if now - start >= secs as i64 * freq {
+                let start = qpcs.first().copied().unwrap_or(now);
+                if now - start >= secs as i64 * freq || now - opened >= (secs as i64 * 3 + 10) * freq {
                     break;
                 }
                 if let (Some(s), Some(want), true) = (&sample, frame_bytes, qpcs.is_empty()) {
@@ -934,6 +948,8 @@ mod win {
                     };
                     let res = res.and_then(|_| match back {
                         Some(b) if b == (v, f) => Ok(()),
+                        // Auto (flag bit 1, camera and videoproc alike): the driver moves the value, so only Auto must hold.
+                        Some(b) if f & 1 != 0 && b.1 & 1 != 0 => Ok(()),
                         Some(b) => Err(windows::core::Error::new(HRESULT(-1), format!("reads back {} (flags {})", b.0, b.1))),
                         None => Err(windows::core::Error::new(HRESULT(-1), "could not read back")),
                     });

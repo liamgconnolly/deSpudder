@@ -39,6 +39,12 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
         i += 2;
     }
     let dir = data_dir().join("recordings");
+    // Takes may show a face: refuse a data folder that sits inside a git work tree.
+    let abs = std::path::absolute(&dir).unwrap_or(dir.clone());
+    if abs.ancestors().any(|d| d.join(".git").exists()) {
+        eprintln!("{} is inside a git work tree: move the data folder (DESPUDDER_DATA) out of the repo", abs.display());
+        std::process::exit(2);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
     let io = |e: std::io::Error| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string());
     unsafe {

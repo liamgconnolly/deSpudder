@@ -8,6 +8,7 @@ Every install and state change is listed under "State changes and undo" below, w
 | Change | Made by | Undo |
 |---|---|---|
 | `uv` installed | uv's installer (before Step 0) | `uv self uninstall` (or remove it the way it was installed) |
+| uv's package cache and the uv-managed Python 3.12 | `uv venv --python 3.12`, `uv sync` | `uv cache clean`; `uv python uninstall 3.12` |
 | `gh` (GitHub CLI) installed | winget / installer (before Step 0) | `winget uninstall GitHub.cli` (or Apps > Installed apps) |
 | `gh auth login`: a GitHub token in Windows Credential Manager | `gh auth login` | `gh auth logout` |
 | `$D\venv-step0` (OpenVINO, benchmark_app) | Step 0.1 | `Remove-Item -Recurse $D\venv-step0` |
@@ -24,10 +25,11 @@ Every install and state change is listed under "State changes and undo" below, w
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
 | Power mode (manual) | nobody: checklist below | restore what was recorded |
 
-Before the run, write down (and after the run, set back):
+Before the run, write down (and after the run, set back), then set as the plan requires:
 - [ ] Settings > Bluetooth & devices > Cameras > (webcam) > Windows Studio Effects: every toggle (background, eye
-      contact, automatic framing, portrait light, ...), on or off.
-- [ ] The same page's camera enhancements / basic settings (brightness, contrast, HDR, "basic camera" toggle).
+      contact, automatic framing, portrait light, ...), on or off. Then turn every one OFF for the run.
+- [ ] The same page's camera enhancements / basic settings (brightness, contrast, HDR, "basic camera" toggle). Then
+      set them to their defaults (no enhancement) for the run.
 - [ ] Settings > System > Power & battery > Power mode, and whether the laptop is on mains.
 - [ ] `& $D\bin\mftool.exe camprops save $D\results\camprops.txt` (camera properties, below).
 
@@ -36,7 +38,9 @@ Delete the whole data folder `$D` when the round closes (after the report), unle
 ## Step 0 kit
 
 Run from a clone of this branch, in PowerShell. Everything lands in the private data folder
-`%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else):
+`%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else).
+The clone must NOT be inside the data folder, nor the data folder inside the clone (the laptop's clone is
+`%USERPROFILE%\Claude\deSpudder\repo`); `mftool record`, `--dump-inputs` and every Python harness refuse to run if it is:
 
        $D = "$env:USERPROFILE\Projects\deSpudder"
        $env:OPENVINO_TELEMETRY_OPTOUT = "1"   # OpenVINO otherwise sends usage telemetry to Google Analytics
@@ -77,6 +81,7 @@ The harness scripts also set it themselves.
 
        $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
+       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git rev-parse HEAD   # must match
        & $D\bin\mftool.exe types      # webcam native media types (NV12 1920x1080 @ 30 must be listed)
        & $D\bin\mftool.exe decoders   # MJPEG decoder MFTs and their output subtypes (YUY2 vs NV12)
 
@@ -110,13 +115,19 @@ The camera must be free; its properties are not touched.
        & $D\bin\mftool.exe record 300 a        # (a) 10 s, no hand in view   -> $D\recordings\a.nv12 + a.json
        & $D\bin\mftool.exe record 600 b        # (b) 20 s, two hands in view -> b.nv12 + b.json
        & $D\bin\mftool.exe record 300 empty    # empty room, for H3's empty-room frames
+       & $D\bin\mftool.exe record 300 dark     # lights off, face in view, Windows stock camera settings (before any
+                                               # intervals run; camprops save first): brightness and noise
+
+Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's `git rev-parse HEAD`.
+The first 60 frames (2 s) of every take are the camera's exposure settling: the recipes below skip them.
 
 `<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts
 NV12 to RGB with them, and says so when it has to assume BT.601 studio range), and per frame the QPC arrival time.
 Every tool below takes `<name>.nv12` wherever it takes a recording. Bare-webcam brightness and noise, with bench's
 definitions, on RGB from NV12 and on the Y plane directly:
 
-       uv run --project win python win\take_stats.py a.nv12
+       uv run --project win python win\take_stats.py dark.nv12   # the plan's number: lights off, stock settings
+       uv run --project win python win\take_stats.py a.nv12      # lit, for comparison
 
 Each number is the mean over the n frames read (bench's run_chain reports its last frame). The `y` line is in
 video-range codes (16-235, clipped counts codes >= 235), so it is not comparable with the RGB line or upstream's 31.
@@ -198,10 +209,11 @@ not compile exits 1, with a top-level `"failed"` list in the JSON (the plan's ea
 own decode, preprocessing and metrics. Clips are names under `$D\recordings` (or paths); `START:STOP[:STEP]` picks
 source frames (the flicker set must be consecutive frames of recording (a)):
 
-       uv run --project win python win\ov_h3.py --faces b.nv12 0:600:3 --empty empty.nv12 0:20 --flicker a.nv12 10:40 [--device GPU]
+       uv run --project win python win\ov_h3.py --faces b.nv12 60:600:2 --empty empty.nv12 60:300:12 --flicker a.nv12 60:90 [--device GPU]
 
 It prints one PASS / FAIL / NOT RUN line per check with n of the plan's requested count (200 face frames, about 40
-with a hand, about 20 empty-room frames, 30 consecutive flicker frames), writes the numbers to
+with a hand, about 20 empty-room frames, 30 consecutive flicker frames; the ranges above give 270, 20 spread over the
+take, and 30, all after the 2 s of exposure settling; YuNet is NOT RUN if fp32 sees a face in fewer than 100 of them), writes the numbers to
 `$D\results\h3-<time>.json`, and exits 0 only if every line passes. A set smaller than requested reads
 "PASS (n < plan)", never a plain PASS. A missing model file or a failed compile is a NOT RUN line (exit 1, listed under
 `"failed"` in the JSON), never a pass; so are Palm and Landmarks with fewer than 10 hand frames (the count is printed).

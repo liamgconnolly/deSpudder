@@ -236,7 +236,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
             Err(e) => {
                 println!("{}: COMPILE FAILED on {}: {e}", n.name, a.device);
                 FAILED.lock().unwrap().push(n.name);
-                let _ = write!(json, "{{\"error\": \"compile failed: {}\"}}", format!("{e}").replace('"', "'"));
+                let _ = write!(json, "{{\"error\": {}}}", serde_json::Value::from(format!("compile failed: {e}")));
                 continue;
             }
         };
@@ -293,8 +293,9 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
         let _ = write!(
             json,
             "{{\"cold_compile_ms\": {cold:.3}, \"first_infer_cold_ms\": {first_cold:.3}, \"warm_cache_compile_ms\": {warm:.3}, \
-             \"first_infer_warm_ms\": {first_warm:.3}, \"execution_devices\": \"{devices}\", \"back_to_back\": {}, \
+             \"first_infer_warm_ms\": {first_warm:.3}, \"execution_devices\": {}, \"back_to_back\": {}, \
              \"back_to_back_cpu_pct\": {b2b_cpu:.2}, \"paced\": {}, \"paced_period_ms\": {:.3}, \"paced_cpu_pct\": {paced_cpu:.2}}}",
+            serde_json::Value::from(devices.as_str()),
             stats(&b2b),
             stats(&paced),
             n.period * 1e3
@@ -425,6 +426,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
 }
 
 fn main() -> Res<()> {
+    eprintln!("ovbench built from {}", option_env!("GITHUB_SHA").unwrap_or("a local build"));
     let a = parse_args()?;
     if let Some(lib) = &a.lib {
         // LoadLibraryExW(path, 0) does not search the DLL's own folder for openvino.dll / tbb12.dll beside it.
@@ -443,8 +445,9 @@ fn main() -> Res<()> {
     if a.mode == "h1" { h1(&a, &mut res)? } else { h2(&a, &mut res)? }
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let json = format!(
-        "{{\"tool\": \"ovbench\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {:?}, \"timer\": \"{timer}\", \
+        "{{\"tool\": \"ovbench\", \"built_from\": \"{}\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {:?}, \"timer\": \"{timer}\", \
          \"schedule\": {:?}, \"unix_time\": {started}, \"failed\": {:?}, \"results\": {res}}}\n",
+        option_env!("GITHUB_SHA").unwrap_or("local"),
         a.mode,
         a.device,
         devs,

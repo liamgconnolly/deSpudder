@@ -13,6 +13,7 @@ win/ovbench/target/
 recordings/
 inputs/
 bench-home/
+.venv/
 *.nv12
 *.yuy2
 *.bin

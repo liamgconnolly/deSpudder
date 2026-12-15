@@ -33,17 +33,18 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("take", type=Path)
     ap.add_argument("--frames", type=int, default=300)
+    ap.add_argument("--start", type=int, default=60, help="skip the camera's start-up frames (exposure settling)")
     a = ap.parse_args()
     take = a.take if a.take.exists() else benchwin.RECORDINGS / a.take
     meta = benchwin.take_meta(take)
-    n = min(a.frames, meta["frames"])
-    out = {"take": take.name, "frames": n, "of": meta["frames"], "assumed": meta["assumed"],
+    n = min(a.start + a.frames, meta["frames"])
+    out = {"take": take.name, "start": a.start, "frames": n - a.start, "of": meta["frames"], "assumed": meta["assumed"],
            "input": "NV12 decoded by the camera driver (not upstream's ffmpeg MJPEG decode)"}
     face = None
     sides = {"rgb": {"noise": [], "face": [], "p": [], "clip": []}, "y": {"noise": [], "face": [], "p": [], "clip": []}}
     clip_at = {"rgb": 254, "y": 235}  # y: video-range codes, nominal white 235
     prev = {}
-    for i, _, rgb in benchwin.take_frames(take, 0, n):
+    for i, _, rgb in benchwin.take_frames(take, a.start, n):
         if face is None:  # the face of the first frame where YuNet finds one (bench's detect_face, 640x360 luma)
             gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
             face = cp.detect_face(gray)[0]
@@ -58,7 +59,7 @@ def main() -> int:
             if face is not None:
                 s["face"].append(core(lum, face))
     out["face"] = None if face is None else [int(v) for v in face]
-    out["aggregate"] = f"mean over {n} frames (bench's run_chain reports its last frame)"
+    out["aggregate"] = f"mean over {n - a.start} frames (bench's run_chain reports its last frame)"
     for k, s in sides.items():
         out[k] = {"temporal_noise_dn": round(float(np.mean(s["noise"])), 3) if s["noise"] else None,
                   "face_luma": round(float(np.mean(s["face"])), 2) if s["face"] else None,
@@ -67,12 +68,12 @@ def main() -> int:
                   "units": "RGB 0-255 (bench's luma)" if k == "rgb" else "video-range codes (16-235), Y plane"}
         print(f"{'rgb' if k == 'rgb' else 'y (video-range codes)'}: face luma {out[k]['face_luma']}, noise "
               f"{out[k]['temporal_noise_dn']} DN, p1/p50/p99 {out[k]['p1_p50_p99']}, clipped (>= {clip_at[k]}) "
-              f"{out[k]['clipped_hi_pct']} %  (mean over n {n} frames of {meta['frames']})")
+              f"{out[k]['clipped_hi_pct']} %  (mean over n {n - a.start} frames of {meta['frames']})")
     if face is None:
         print("no face found: face luma not measured")
     res = benchwin.DATA / "results" / f"stats-{take.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     res.parent.mkdir(parents=True, exist_ok=True)
-    res.write_text(json.dumps(out, indent=1))
+    res.write_text(benchwin.redact(json.dumps(out, indent=1)))
     print(f"wrote {res}")
     return 0
 

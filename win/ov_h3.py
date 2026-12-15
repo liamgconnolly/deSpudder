@@ -30,6 +30,7 @@ from ovsession import OVSession  # noqa: E402
 
 PLAN = dict(faces=200, empty=20, flicker=30, hands=40)  # requested counts (plan H3; flicker: this script's choice)
 HAND_FLOOR = 10  # fewer hand frames than this: Palm and Landmarks NOT RUN
+FACE_FLOOR = 100  # face-set frames with a face (fp32), half the plan's 200: fewer and YuNet is NOT RUN
 FILES = dict(yunet="yunet.onnx", longpipe="medium_matting_landscape.onnx", svdlut="svdlut_ppr10k_c_backbone.onnx",
              palm=G.PALM_FILE, hand=G.HAND_FILE)
 
@@ -129,6 +130,8 @@ def main():
                 d = match(np.abs(fc[:, None] - fn[None]).max(-1)) if len(fc) and len(fn) else np.zeros(0)
                 R["yn_agree"].append(len(fc) == len(fn) and bool((d <= 2).all()))
                 R["yn_maxdiff"].append(float(d.max(initial=0)))
+                R.setdefault("yn_face_frames", 0)
+                R["yn_face_frames"] += kind == "faces" and len(fc) > 0
             if sv and kind == "faces":
                 an = np.ascontiguousarray(O.analysis224(f32).transpose(2, 0, 1)[None])
                 fc, fn = (run(s, an)[0].reshape(512) for s in sv)
@@ -183,9 +186,11 @@ def main():
     else:
         row("Longpipe", 0, "", WHY.get("longpipe", gone))
     n = len(R["yn_agree"])
+    yf = R.get("yn_face_frames", 0)  # face-set frames where fp32 YuNet sees a face: agreement on no face is not a test
     row("YuNet", all(R["yn_agree"]), f"{sum(R['yn_agree'])} of {n} frames same faces within 2 px (max "
-        f"{max(R['yn_maxdiff'], default=0):.2f} px), faces {nf}, empty {ne}", None if yn else WHY.get("yunet", gone),
-        short=sf or se)
+        f"{max(R['yn_maxdiff'], default=0):.2f} px), faces {nf} ({yf} with a face found), empty {ne}",
+        WHY.get("yunet", gone) if not yn else f"fp32 found a face in {yf} face frames, under the floor of {FACE_FLOOR}"
+        if yf < FACE_FLOOR else None, short=sf or se)
     row("SVDLUT", sv and min(R["sv_psnr"]) >= 40, sv and f"worst {min(R['sv_psnr']):.2f} dB >= 40 (feature rel err "
         f"max {max(R['sv_feat_rel']):.2e}), n {nf} face frames", None if sv else WHY.get("svdlut",
         "backbone ONNX or checkpoint missing"), short=sf)
@@ -205,7 +210,7 @@ def main():
     res = {"failed": [name for name, v, _ in rows if v == "NOT RUN"]} | res
     out = benchwin.DATA / "results" / f"h3-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(res, default=float))
+    out.write_text(benchwin.redact(json.dumps(res, default=float)))
     print(f"H3 {a.device} vs fp32 CPU   sets: faces {nf}, empty {ne}, flicker {nk}")
     for name, v, text in rows:
         print(f"{name:22s} {v:16s} {text}")

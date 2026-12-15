@@ -324,6 +324,8 @@ def main() -> int:
     ap.add_argument("--dump-inputs", type=Path, help="save one real input per net here (<net>.bin, float32)")
     args = ap.parse_args()
     args.nets = args.nets.split(",")
+    if args.dump_inputs:
+        args.dump_inputs = benchwin.private(args.dump_inputs)
     if unknown := set(args.nets) - set(FILES):
         ap.error(f"unknown nets {unknown}")
     if args.mode == "h2" and not args.clip:
@@ -337,7 +339,7 @@ def main() -> int:
     failed = res.pop("failed")  # requested nets NOT RUN or not compiled: the plan's early stop, exit 1
     out = benchwin.DATA / "results" / f"{args.mode}-{args.device}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(meta | {"failed": failed, "results": res}, indent=1))
+    out.write_text(benchwin.redact(json.dumps(meta | {"failed": failed, "results": res}, indent=1)))
     print(f"wrote {out}")
     if failed:
         print(f"FAILED (not run or not compiled on {args.device}): {', '.join(failed)}")
