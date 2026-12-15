@@ -50,3 +50,17 @@ Run from a clone of this branch, in PowerShell. Everything lands in the private 
    Undo: delete `$D\bin`.
 
 To build it yourself instead (needs Rust with the MSVC toolchain): `cargo build --release` in `win\mftool`.
+
+## Steps 1-3 (harness venv)
+
+The harness venv adds bench's reference stack (torch CPU, onnxruntime, OpenCV) to OpenVINO:
+
+       py -3.12 -m venv $D\venv-r1
+       & $D\venv-r1\Scripts\Activate.ps1
+       pip install -r win\requirements-r1.txt
+       python win\fetch_models.py
+       python win\export_svdlut.py      # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
+
+`export_svdlut.py` downloads the PPR10K retoucher c checkpoint (sha256-pinned, as bench/setup.sh) into
+`$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
+checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.

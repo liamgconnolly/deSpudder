@@ -33,25 +33,29 @@ def sha256(p: Path) -> str:
     return h.hexdigest()
 
 
+def models_dir() -> Path:
+    return Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / "Projects" / "deSpudder" / "models"
+
+
+def fetch(p: Path, url: str, want: str) -> bool:
+    """Download url to p unless present, then check its sha256. Prints one OK/BAD line."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists() or p.stat().st_size == 0:
+        part = p.with_suffix(".part")
+        try:
+            urllib.request.urlretrieve(url, part)
+        except OSError as e:
+            print(f"BAD download failed: {url}: {e}")
+            return False
+        part.replace(p)
+    got = sha256(p)
+    print(f"{'OK ' if got == want else 'BAD'} {got}  {p}")
+    return got == want
+
+
 def main() -> int:
-    dest = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / "Projects" / "deSpudder" / "models"
-    dest.mkdir(parents=True, exist_ok=True)
-    bad = 0
-    for name, url, want in MODELS:
-        p = dest / name
-        if not p.exists() or p.stat().st_size == 0:
-            part = p.with_suffix(".part")
-            try:
-                urllib.request.urlretrieve(url, part)
-            except OSError as e:
-                print(f"BAD download failed: {url}: {e}")
-                bad += 1
-                continue
-            part.replace(p)
-        got = sha256(p)
-        ok = got == want
-        bad += not ok
-        print(f"{'OK ' if ok else 'BAD'} {got}  {p}")
+    dest = models_dir()
+    bad = sum(not fetch(dest / name, url, want) for name, url, want in MODELS)
     print("models OK" if not bad else f"{bad} model(s) failed sha256: delete them and rerun")
     return 1 if bad else 0
 
