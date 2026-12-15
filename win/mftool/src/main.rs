@@ -7,7 +7,7 @@
 //!                     MJPG 1920x1080 input
 //!   mftool camprops save|restore <file> [--device N]
 //!                     camera properties (exposure priority, IAMCameraControl, IAMVideoProcAmp) to/from a text file
-//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]
+//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]
 //!                     frame arrival intervals of native 1080p30 (H4); camera controls restored on exit.
 //!                     --route dshow measures YUY2 1080p30 through a DirectShow graph (not gated)
 //! Plain text on stdout, one fact per line, so the Device testing lead can paste it into the test request.
@@ -97,7 +97,7 @@ mod win {
                 "record" => crate::record::record(args)?,
                 "dshow" => dshow()?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders | dshow | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]");
+                    eprintln!("usage: mftool types | decoders | dshow | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
                     std::process::exit(2);
                 }
             }
@@ -498,11 +498,11 @@ mod win {
 
     unsafe fn intervals(args: &[String]) -> Result<()> {
         let usage = || -> ! {
-            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]");
+            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
             std::process::exit(2);
         };
         let (Some(secs), Some(out)) = (args.first().and_then(|s| s.parse::<u64>().ok()), args.get(1)) else { usage() };
-        let (mut dev_n, mut prio_off, mut sharp0, mut want) = (0usize, false, false, "MJPG".to_string());
+        let (mut dev_n, mut prio_off, mut sharp0, mut want) = (0usize, false, false, "NV12".to_string());
         let (mut dshow_route, mut sub_given) = (false, false);
         let mut i = 2;
         while i < args.len() {
