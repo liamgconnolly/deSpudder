@@ -17,6 +17,8 @@ import sys
 import types
 from pathlib import Path
 
+os.environ["OPENVINO_TELEMETRY_OPTOUT"] = "1"  # no OpenVINO usage telemetry from the laptop
+
 DATA = Path(os.environ.get("DESPUDDER_DATA", Path.home() / "Projects" / "deSpudder"))
 MODELS = DATA / "models"
 RECORDINGS = DATA / "recordings"

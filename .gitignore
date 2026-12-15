@@ -7,3 +7,4 @@ __pycache__/
 *.mjpeg
 *.mkv
 win/mftool/target/
+win/ovbench/target/

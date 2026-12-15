@@ -3,6 +3,8 @@
     python win\\ov_h1h2.py h1 [--device NPU] [--nets yunet,svdlut,longpipe,palm,landmarks]
     python win\\ov_h1h2.py h2 --clip <recording.mkv> --seconds 300 [--device NPU] [--nets ...]
     python win\\ov_h1h2.py h2 --clip <recording.mkv> --seconds 120 --hands      (phase B: p99 from the hands' entry)
+    python win\\ov_h1h2.py h2 --clip <rec> --seconds 300 --device CPU --no-pace --dump-inputs <dir>
+        (the schedule and inputs the Rust harness replays: its JSON's per_frame lists the nets due on each frame)
 
 H1, per net: cold compile (its cache dir deleted first) and the first inference after it, warm-cache compile and its
 first inference, then 100 warm-up + 1000 timed runs back to back and 300 runs paced at the net's cadence: median and
@@ -23,6 +25,7 @@ from pathlib import Path
 import benchwin  # noqa: F401  (before bench modules)
 import cv2
 import numpy as np
+import openvino as ov
 
 import camera_probe as cp
 import gestures as G
@@ -192,13 +195,21 @@ def h2(args) -> dict:
                     jobs.append((reqs["palm"], G.palm_input(src, pc)[None].astype(np.float32) / 255, "palm"))
                 for k, (_, coeff) in enumerate(crops[: len(hand_reqs)]):
                     jobs.append((hand_reqs[k], G.crop224(src, coeff)[None].astype(np.float32) / 255, "landmarks"))
+            if args.dump_inputs:  # one real input per net, for the Rust harness (ovbench h2)
+                for _, x, tag in jobs:
+                    f_bin = args.dump_inputs / f"{tag}.bin"
+                    if not f_bin.exists():
+                        args.dump_inputs.mkdir(parents=True, exist_ok=True)
+                        np.ascontiguousarray(x, np.float32).tofile(f_bin)
             # Pace to the recording's own timestamps.
             delay = (start + t - time.perf_counter_ns()) / 1e9
-            if delay > 0:
+            if delay > 0 and not args.no_pace:
                 time.sleep(delay)
+            for req, x, _ in jobs:  # copy inputs in before the window opens
+                req.set_input_tensor(ov.Tensor(np.ascontiguousarray(x, np.float32)))
             t0 = time.perf_counter_ns()
-            for req, x, _ in jobs:
-                req.start_async({0: x})
+            for req, _, _ in jobs:
+                req.start_async()
             for req, _, _ in jobs:
                 req.wait()
             npu_ms = (time.perf_counter_ns() - t0) / 1e6
@@ -257,6 +268,8 @@ def main() -> int:
     ap.add_argument("--clip", type=Path)
     ap.add_argument("--seconds", type=float, default=300)
     ap.add_argument("--hands", action="store_true", help="phase B: report p99 from the frame the hands enter")
+    ap.add_argument("--no-pace", action="store_true", help="run as fast as possible (schedule generation on CPU)")
+    ap.add_argument("--dump-inputs", type=Path, help="save one real input per net here (<net>.bin, float32)")
     args = ap.parse_args()
     args.nets = args.nets.split(",")
     if unknown := set(args.nets) - set(FILES):

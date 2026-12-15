@@ -13,8 +13,8 @@ CORE = ov.Core()
 
 
 def compile_model(model: Path, device: str, cache_dir: Path | None = None) -> ov.CompiledModel:
-    """FP16 latency-mode compile (the plan's fixed settings). cache_dir None = no model cache."""
-    config = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": "f16"}
+    """FP16 latency-mode compile (the plan's fixed settings; CPU stays fp32). cache_dir None = no model cache."""
+    config = {"PERFORMANCE_HINT": "LATENCY"} | ({} if device == "CPU" else {"INFERENCE_PRECISION_HINT": "f16"})
     if cache_dir is not None:
         config["CACHE_DIR"] = str(cache_dir)
     return CORE.compile_model(str(model), device, config)
