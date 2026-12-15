@@ -55,15 +55,15 @@ The harness scripts also set it themselves.
 
 To build it yourself instead (needs Rust with the MSVC toolchain): `cargo build --release` in `win\mftool`.
 
-## Steps 1-3 (harness venv)
+## Steps 1-3 (Python side, uv project)
 
-The harness venv adds bench's reference stack (torch CPU, onnxruntime, OpenCV) to OpenVINO:
+The Python side (bench's reference code for H3, the SVDLUT export, the Python cross-check of H1/H2) is the uv project
+in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folder, then run everything with `uv run`:
 
-       uv venv --python 3.12 $D\venv-r1
-       & $D\venv-r1\Scripts\Activate.ps1
-       uv pip install -r win\requirements-r1.txt
-       python win\fetch_models.py
-       python win\export_svdlut.py      # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
+       $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"
+       uv sync --project win --locked
+       uv run --project win python win\fetch_models.py
+       uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
 
 `export_svdlut.py` downloads the PPR10K retoucher c checkpoint (sha256-pinned, as bench/setup.sh) into
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
@@ -84,15 +84,15 @@ Output goes to `$D\results`; a property the driver does not expose is reported a
 CSV columns: index, qpc_ns (since first frame), mf_ts_ns, interval_ns, flags. Ctrl+C ends a take early and still restores
 the camera settings. `--device N` picks another camera (numbering as in `mftool types`).
 
-## H1 and H2 (OpenVINO harness)
+## H1 and H2, Python cross-check (ov_h1h2.py)
 
-In the harness venv, with `$env:OPENVINO_TELEMETRY_OPTOUT = "1"`:
+Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
 
-       python win\ov_h1h2.py h1 --device NPU                 # per net: compile, first inference, 1000 back to back, 300 paced
-       python win\ov_h1h2.py h1 --device GPU                 # Arc numbers for every net (K1)
-       python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300                     # phase A, all five
-       python win\ov_h1h2.py h2 --clip $D\recordings\<b>.mkv --seconds 120 --hands             # phase B, p99 from the hands' entry
-       python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300 --nets yunet,svdlut  # default configuration
+       uv run --project win python win\ov_h1h2.py h1 --device NPU                 # per net: compile, first inference, 1000 back to back, 300 paced
+       uv run --project win python win\ov_h1h2.py h1 --device GPU                 # Arc numbers for every net (K1)
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300                     # phase A, all five
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\<b>.mkv --seconds 120 --hands             # phase B, p99 from the hands' entry
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300 --nets yunet,svdlut  # default configuration
 
 Results (numbers only) go to `$D\results\h1-*.json` / `h2-*.json`. H2 paces the recording at its own timestamps and
 loops it to `--seconds`. Package power is read separately (Windows energy counter or HWiNFO), against an idle baseline.
@@ -103,7 +103,7 @@ loops it to `--seconds`. Package power is read separately (Windows energy counte
 own decode, preprocessing and metrics. Clips are names under `$D\recordings` (or paths); `START:STOP[:STEP]` picks
 source frames (the flicker set must be consecutive frames of recording (a)):
 
-       python win\ov_h3.py --faces a.mkv 0:2000:10 --empty empty.mkv 0:20 --flicker a.mkv 10:40 [--device GPU]
+       uv run --project win python win\ov_h3.py --faces a.mkv 0:2000:10 --empty empty.mkv 0:20 --flicker a.mkv 10:40 [--device GPU]
 
 It prints one PASS / FAIL / NOT RUN line per check with n of all, writes the numbers to `$D\results\h3-<time>.json`,
 and exits 0 only if every line passes. A missing model file is a NOT RUN line, never a pass.

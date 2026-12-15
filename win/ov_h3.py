@@ -80,9 +80,9 @@ def main():
     if nets["svdlut"] and not enhance_lut.SVDLUT_SHIPPED_CKPT.exists():
         nets["svdlut"] = None  # the heads need the checkpoint export_svdlut.py downloads
     lp, yn, sv, pm, hd = (nets[k] for k in ("longpipe", "yunet", "svdlut", "palm", "hand"))
-    svd = (O.Svdlut(), O.Svdlut()) if sv else None  # fresh per side; params() keeps the parity check's EMA 0.8
+    svd = (O.Svdlut(), O.Svdlut()) if sv else None  # fresh per side; EMA off (per-frame LUT): H3 frames are not consecutive (Planning, 2026-12-15)
     R = {k: [] for k in ("lp_iou", "lp_bf3", "lp_empty_cpu", "lp_empty_dev", "yn_agree", "yn_maxdiff", "sv_psnr",
-                         "sv_feat_rel", "pm_agree", "pm_min_iou", "pm_n", "hd_err")}
+                         "sv_feat_rel", "pm_agree", "pm_min_iou", "pm_n", "pm_unpaired", "hd_err")}
     sets, flick = {}, []
     for kind, default in (("faces", "0:200"), ("empty", "0:20"), ("flicker", "0:30")):
         gen, want = frames(getattr(a, kind), default)
@@ -114,7 +114,7 @@ def main():
             if sv and kind == "faces":
                 an = np.ascontiguousarray(O.analysis224(f32).transpose(2, 0, 1)[None])
                 fc, fn = (run(s, an)[0].reshape(512) for s in sv)
-                ref, dev = (m.apply(f32, m.params(f)) for m, f in zip(svd, (fc, fn)))
+                ref, dev = (m.apply(f32, m.params(f, ema=0.0)) for m, f in zip(svd, (fc, fn)))
                 R["sv_psnr"].append(O.psnr(ref, dev))
                 R["sv_feat_rel"].append(float(np.linalg.norm(fn - fc) / np.linalg.norm(fc)))
             if pm:
@@ -125,6 +125,7 @@ def main():
                 R["pm_agree"].append(len(pcpu) == len(pdev) and bool(np.all(np.asarray(ious) >= .9)))
                 R["pm_min_iou"].append(float(np.min(ious, initial=1)))
                 R["pm_n"].append(len(pcpu))
+                R["pm_unpaired"].append(abs(len(pcpu) - len(pdev)))
                 for p in pcpu if hd else ():  # the CPU side's ROI for both, so the crop is identical
                     crop = G.crop224(img, G.roi_from_palm(p).coeffs())
                     lc, ln = (G.Oracle.infer(s, crop)[0].reshape(21, 3)[:, :2] for s in hd)
@@ -167,7 +168,7 @@ def main():
         f"max {max(R['sv_feat_rel']):.2e}), n {nf} face frames", None if sv else "backbone ONNX or checkpoint missing")
     n, res["hand_frames"] = len(R["pm_agree"]), sum(k > 0 for k in R["pm_n"])
     row("Palm", all(R["pm_agree"]), f"{sum(R['pm_agree'])} of {n} frames same palms (IoU >= 0.9, min "
-        f"{min(R['pm_min_iou'], default=1):.3f}); {res['hand_frames']} of {n} with a hand", None if pm else gone)
+        f"{min(R['pm_min_iou'], default=1):.3f}; new line, not upstream's; unpaired boxes {sum(R['pm_unpaired'])}); {res['hand_frames']} of {n} with a hand", None if pm else gone)
     hm = float(np.mean(R["hd_err"])) if R["hd_err"] else 0.0
     row("Landmarks", hm <= 1, f"mean {hm:.3f} px at 224 <= 1 (max per hand {max(R['hd_err'], default=0):.3f}), "
         f"{len(R['hd_err'])} hands on {res['hand_frames']} of {n} frames",
