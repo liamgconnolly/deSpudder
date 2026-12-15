@@ -87,6 +87,8 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
         QueryPerformanceCounter(&mut t_start)?;
         let cap = (n_frames as i64 / 30 * 3 + 10) * freq; // 3x the take's length: the stream has stalled
         let mut failure = None;
+        // Every error inside the loop becomes a failure, so the partial raw file is always deleted below.
+        let mut grab = || -> Result<()> {
         while qpc.len() < n_frames {
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample = None;
@@ -112,10 +114,9 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
             let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
             buf.Lock(&mut ptr, None, Some(&mut len))?;
             let ok = len as usize == frame_bytes;
-            if ok {
-                out.write_all(std::slice::from_raw_parts(ptr, frame_bytes)).map_err(io)?;
-            }
+            let wrote = if ok { out.write_all(std::slice::from_raw_parts(ptr, frame_bytes)).map_err(io) } else { Ok(()) };
             buf.Unlock()?;
+            wrote?;
             if !ok {
                 failure = Some(format!("frame {} has {len} bytes, expected {frame_bytes} (padded stride?)", qpc.len()));
                 break;
@@ -123,7 +124,13 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
             qpc.push(now);
             mf_ts.push(ts * 100);
         }
-        out.flush().map_err(io)?;
+        out.flush().map_err(io)
+        };
+        let grabbed = grab();
+        drop(grab);
+        if let Err(e) = grabbed {
+            failure.get_or_insert(e.to_string());
+        }
         drop(out);
         let _ = src.Shutdown();
         let _ = dev.ShutdownObject();

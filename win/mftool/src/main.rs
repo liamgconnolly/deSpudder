@@ -466,7 +466,8 @@ mod win {
                         ks_prio(ks, Some(want))?;
                         let back = ks_prio(ks, None)?;
                         println!("exposure priority: set to 0 manual, reads back {} (flags {})", back.0, back.1);
-                        if back != want {
+                        // Value 0 with the Manual bit set; some UVC drivers report extra flag bits.
+                        if back.0 != 0 || back.1 & want.1 == 0 {
                             why.push("exposure priority did not read back as 0 manual".into());
                         }
                     }
@@ -480,7 +481,7 @@ mod win {
                         let (mut v, mut f) = (0, 0);
                         vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f)?;
                         println!("sharpness: set to 0 manual, reads back {v} (flags {f})");
-                        if (v, f) != (0, VideoProcAmp_Flags_Manual.0) {
+                        if v != 0 || f & VideoProcAmp_Flags_Manual.0 == 0 {
                             why.push("sharpness did not read back as 0 manual".into());
                         }
                     }
@@ -582,7 +583,7 @@ mod win {
                     std::process::exit(1);
                 }
 
-                with_controls(&src.cast::<IUnknown>()?, prio_off, sharp0, || capture(&reader, stream, secs))
+                with_controls(&src.cast::<IUnknown>()?, prio_off, sharp0, || capture(&reader, stream, secs, (want == "NV12").then_some(1920 * 1080 * 3 / 2)))
             })();
             let _ = src.Shutdown();
             dev.ShutdownObject()?;
@@ -597,7 +598,8 @@ mod win {
     /// Per-sample QPC counts (raw), MF timestamps (100 ns), stream flags, and the count of null samples.
     type Take = (Vec<i64>, Vec<i64>, Vec<u32>, u64);
 
-    unsafe fn capture(reader: &IMFSourceReader, stream: u32, secs: u64) -> Result<Take> {
+    /// `frame_bytes`: the exact size the first sample must have (NV12); None for compressed types.
+    unsafe fn capture(reader: &IMFSourceReader, stream: u32, secs: u64, frame_bytes: Option<u32>) -> Result<Take> {
         unsafe {
             let mut freq = 0;
             QueryPerformanceFrequency(&mut freq)?;
@@ -613,6 +615,12 @@ mod win {
                 let now = qpc();
                 if now - start >= secs as i64 * freq {
                     break;
+                }
+                if let (Some(s), Some(want), true) = (&sample, frame_bytes, qpcs.is_empty()) {
+                    let len = s.GetTotalLength()?;
+                    if len != want {
+                        return Err(windows::core::Error::new(HRESULT(-1), format!("first sample has {len} bytes, expected {want}: not the native frames")));
+                    }
                 }
                 if sample.is_none() {
                     nulls += 1;

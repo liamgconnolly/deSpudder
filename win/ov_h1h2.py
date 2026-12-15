@@ -217,7 +217,7 @@ def h2(args) -> dict:
     tracker, faces = G.Tracker(10), []
     frames, late, win_cpu = [], [], 0.0
     end_ns = int(args.seconds * 1e9)
-    w0 = time.perf_counter()
+    w0, cpu0 = time.perf_counter(), time.process_time()
     start = time.perf_counter_ns() - pre[0]["t"]
     loop_ns = 0
     while True:
@@ -285,10 +285,11 @@ def h2(args) -> dict:
             continue
         break
     wall = time.perf_counter() - w0
+    loop_cpu = time.process_time() - cpu0  # whole loop incl. decode; process_time ticks ~15.6 ms on Windows, so per-window sums are coarse
     ms = [f["npu_ms"] for f in frames]
     n_late = int(sum(v > 5 for v in late))
     # CPU: process CPU time inside the timed windows only (no decode, preprocessing or result decoding) / wall time
-    res = {"frames": len(frames), "cpu_pct_in_window": 100 * win_cpu / wall, "all": stats(ms),
+    res = {"frames": len(frames), "cpu_pct_in_window": 100 * win_cpu / wall, "cpu_pct_loop": 100 * loop_cpu / wall, "all": stats(ms),
            "over_20ms": int(sum(m > 20 for m in ms)), "over_33ms": int(sum(m > 33 for m in ms)),
            "late_over_5ms": n_late if not args.no_pace else None, "late_ms": stats(late),
            "execution_devices": {n: execution_devices(c) for n, c in compiled.items()}, "failed": failed}
@@ -302,7 +303,7 @@ def h2(args) -> dict:
     print(f"H2 {args.device} {','.join(nets)}: {len(frames)} frames, per-frame NPU time median "
           f"{res['all'].get('median', 0):.2f} p99 {res['all'].get('p99', 0):.2f} max {res['all'].get('max', 0):.2f} ms, "
           f"over 20 ms {res['over_20ms']} of {len(frames)}, over 33 ms {res['over_33ms']} of {len(frames)}, "
-          f"CPU in the timed windows {res['cpu_pct_in_window']:.1f} % of one core")
+          f"CPU in the timed windows {res['cpu_pct_in_window']:.1f} % of one core (whole loop {res['cpu_pct_loop']:.1f} %)")
     print(f"  submitted more than 5 ms late: {'not paced' if args.no_pace else f'{n_late} of {len(frames)}'}")
     if args.hands:
         print(f"  from the hands' entry (frame {res['hands_entry_frame']}): {res['from_entry']}; "
