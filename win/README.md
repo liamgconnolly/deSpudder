@@ -68,3 +68,31 @@ The harness venv adds bench's reference stack (torch CPU, onnxruntime, OpenCV) t
 `export_svdlut.py` downloads the PPR10K retoucher c checkpoint (sha256-pinned, as bench/setup.sh) into
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
 checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.
+
+## H4 interval log
+
+`mftool intervals` reads native MJPG 1080p30 from the webcam (no decoding) for N seconds and logs each frame's arrival
+time (QPC, kept in RAM, written at the end). It prints the camera properties it read, sets, and restores, then the median
+and max interval, the count over 50 ms and the H4 PASS/FAIL line. The camera must be free (close Teams, Zoom, Camera).
+Output goes to `$D\results`; a property the driver does not expose is reported as "not exposed by driver" (take is report-only).
+
+       New-Item -ItemType Directory -Force $D\results | Out-Null
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-lit-gated.csv  --exposure-priority off --sharpness0   # lights on
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-gated.csv --exposure-priority off --sharpness0   # lights off
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-default.csv                                      # lights off, Windows defaults, no pass line
+
+CSV columns: index, qpc_ns (since first frame), mf_ts_ns, interval_ns, flags. Ctrl+C ends a take early and still restores
+the camera settings. `--device N` picks another camera (numbering as in `mftool types`).
+
+## H1 and H2 (OpenVINO harness)
+
+In the harness venv, with `$env:OPENVINO_TELEMETRY_OPTOUT = "1"`:
+
+       python win\ov_h1h2.py h1 --device NPU                 # per net: compile, first inference, 1000 back to back, 300 paced
+       python win\ov_h1h2.py h1 --device GPU                 # Arc numbers for every net (K1)
+       python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300                     # phase A, all five
+       python win\ov_h1h2.py h2 --clip $D\recordings\<b>.mkv --seconds 120 --hands             # phase B, p99 from the hands' entry
+       python win\ov_h1h2.py h2 --clip $D\recordings\<a>.mkv --seconds 300 --nets yunet,svdlut  # default configuration
+
+Results (numbers only) go to `$D\results\h1-*.json` / `h2-*.json`. H2 paces the recording at its own timestamps and
+loops it to `--seconds`. Package power is read separately (Windows energy counter or HWiNFO), against an idle baseline.

@@ -2,7 +2,48 @@
 //!   mftool types      every video capture device and its native media types; ends with the MJPG 1080p30 verdict
 //!   mftool decoders   every MJPEG video decoder MFT, its registered output subtypes and those it offers for
 //!                     MJPG 1920x1080 input
+//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]
+//!                     frame arrival intervals of native MJPG 1080p30 (H4); camera controls restored on exit
 //! Plain text on stdout, one fact per line, so the Device testing lead can paste it into the test request.
+
+/// H4 numbers from inter-arrival intervals (ns): median ms, max ms, count over 50 ms, gate verdict.
+#[derive(Debug, PartialEq)]
+pub struct Stats {
+    pub median_ms: f64,
+    pub max_ms: f64,
+    pub over_50: usize,
+    pub pass: bool,
+}
+
+pub fn interval_stats(intervals_ns: &[i64]) -> Option<Stats> {
+    if intervals_ns.is_empty() {
+        return None;
+    }
+    let mut v = intervals_ns.to_vec();
+    v.sort_unstable();
+    let n = v.len();
+    let med = if n % 2 == 1 { v[n / 2] as f64 } else { (v[n / 2 - 1] + v[n / 2]) as f64 / 2.0 };
+    let (median_ms, max_ms) = (med / 1e6, v[n - 1] as f64 / 1e6);
+    let over_50 = v.iter().filter(|&&x| x > 50_000_000).count();
+    Some(Stats { median_ms, max_ms, over_50, pass: (median_ms - 33.3).abs() <= 1.0 && max_ms < 50.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interval_stats;
+
+    #[test]
+    fn stats_and_verdict() {
+        let ok = [33_000_000, 33_400_000, 34_000_000, 33_300_000];
+        let s = interval_stats(&ok).unwrap();
+        assert_eq!((s.median_ms, s.max_ms, s.over_50, s.pass), (33.35, 34.0, 0, true));
+        let bad = [33_300_000, 33_300_000, 66_000_000];
+        let s = interval_stats(&bad).unwrap();
+        assert_eq!((s.over_50, s.pass), (1, false));
+        assert!(!interval_stats(&[40_000_000; 3]).unwrap().pass); // median too far from 33.3
+        assert_eq!(interval_stats(&[]), None);
+    }
+}
 
 #[cfg(not(windows))]
 fn main() {
@@ -13,7 +54,7 @@ fn main() {
 #[cfg(windows)]
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
-    let r = unsafe { win::run(&cmd) };
+    let r = unsafe { win::run(&cmd, &std::env::args().skip(2).collect::<Vec<_>>()) };
     if let Err(e) = r {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -23,18 +64,24 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use windows::Win32::Media::MediaFoundation::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Media::DirectShow::*;
+    use windows::Win32::Media::KernelStreaming::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-    use windows::core::{GUID, PWSTR, Result};
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::core::{BOOL, GUID, Interface, PWSTR, Result};
 
-    pub unsafe fn run(cmd: &str) -> Result<()> {
+    pub unsafe fn run(cmd: &str, args: &[String]) -> Result<()> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             match cmd {
                 "types" => types()?,
                 "decoders" => decoders()?,
+                "intervals" => intervals(args)?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders");
+                    eprintln!("usage: mftool types | decoders | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]");
                     std::process::exit(2);
                 }
             }
@@ -193,6 +240,230 @@ mod win {
             }
             Ok(subs)
         }
+    }
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn on_ctrl_c(_: u32) -> BOOL {
+        STOP.store(true, Ordering::SeqCst);
+        BOOL(1)
+    }
+
+    fn qpc() -> i64 {
+        let mut t = 0;
+        unsafe { QueryPerformanceCounter(&mut t) }.ok();
+        t
+    }
+
+    /// Exposure priority over IKsControl (it has no IAMCameraControl entry): (value, flags) get/set.
+    unsafe fn ks_prio(ks: &IKsControl, set: Option<(i32, u32)>) -> Result<(i32, u32)> {
+        unsafe {
+            let mut p = KSPROPERTY_CAMERACONTROL_S::default();
+            p.Property.Anonymous.Anonymous = KSIDENTIFIER_0_0 {
+                Set: PROPSETID_VIDCAP_CAMERACONTROL,
+                Id: KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY.0 as u32,
+                Flags: if set.is_some() { KSPROPERTY_TYPE_SET } else { KSPROPERTY_TYPE_GET },
+            };
+            if let Some((v, f)) = set {
+                (p.Value, p.Flags) = (v, f);
+            }
+            let (ptr, len) = (&mut p as *mut _ as *mut core::ffi::c_void, size_of::<KSPROPERTY_CAMERACONTROL_S>() as u32);
+            let mut ret = 0u32;
+            ks.KsProperty(&p.Property, len, ptr, len, &mut ret)?;
+            Ok((p.Value, p.Flags))
+        }
+    }
+
+    /// Everything the camera controls need: what was read, so it can be put back.
+    struct Controls {
+        ks: Option<IKsControl>,
+        vp: Option<IAMVideoProcAmp>,
+        prio: Option<(i32, u32)>,
+        sharp: Option<(i32, i32)>,
+    }
+
+    impl Controls {
+        unsafe fn restore(&self) {
+            unsafe {
+                if let (Some(ks), Some((v, f))) = (&self.ks, self.prio) {
+                    match ks_prio(ks, Some((v, f))) {
+                        Ok(_) => println!("restored exposure priority: {v} (flags {f})"),
+                        Err(e) => println!("restore exposure priority FAILED: {e}"),
+                    }
+                }
+                if let (Some(vp), Some((v, f))) = (&self.vp, self.sharp) {
+                    match vp.Set(VideoProcAmp_Sharpness.0, v, f) {
+                        Ok(()) => println!("restored sharpness: {v} (flags {f})"),
+                        Err(e) => println!("restore sharpness FAILED: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn intervals(args: &[String]) -> Result<()> {
+        let usage = || -> ! {
+            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]");
+            std::process::exit(2);
+        };
+        let (Some(secs), Some(out)) = (args.first().and_then(|s| s.parse::<u64>().ok()), args.get(1)) else { usage() };
+        let (mut dev_n, mut prio_off, mut sharp0) = (0usize, false, false);
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--device" => {
+                    i += 1;
+                    dev_n = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+                }
+                "--exposure-priority" => {
+                    i += 1;
+                    match args.get(i).map(String::as_str) {
+                        Some("off") => prio_off = true,
+                        Some("default") => {}
+                        _ => usage(),
+                    }
+                }
+                "--sharpness0" => sharp0 = true,
+                _ => usage(),
+            }
+            i += 1;
+        }
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl_c), true)?;
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.unwrap();
+            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let mut p = std::ptr::null_mut();
+            let mut n = 0u32;
+            MFEnumDeviceSources(&attrs, &mut p, &mut n)?;
+            let devs = activates(p, n);
+            let Some(dev) = devs.get(dev_n) else {
+                eprintln!("no capture device {dev_n} ({} found)", devs.len());
+                std::process::exit(1);
+            };
+            println!("device {dev_n}: {}", string(dev, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME));
+            let src: IMFMediaSource = dev.ActivateObject()?;
+            let result = (|| {
+                let reader = MFCreateSourceReaderFromMediaSource(&src, None)?;
+                let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+                let mut k = 0;
+                let native = loop {
+                    let Ok(t) = reader.GetNativeMediaType(stream, k) else {
+                        eprintln!("no native MJPG 1920x1080 @ 30 fps type on device {dev_n}");
+                        std::process::exit(1);
+                    };
+                    let (sub, w, h, fps) = describe(&t);
+                    if sub == "MJPG" && w == 1920 && h == 1080 && (fps - 30.0).abs() < 0.5 {
+                        break t;
+                    }
+                    k += 1;
+                };
+                reader.SetCurrentMediaType(stream, None, &native)?;
+                println!("media type: native {k}, MJPG 1920x1080 @ 30 fps, no conversion");
+
+                let mut c = Controls { ks: src.cast().ok(), vp: src.cast().ok(), prio: None, sharp: None };
+                if let Some(ks) = &c.ks {
+                    match ks_prio(ks, None) {
+                        Ok(o) => {
+                            println!("exposure priority: original {} (flags {})", o.0, o.1);
+                            c.prio = Some(o);
+                        }
+                        Err(_) => println!("exposure priority: not exposed by driver"),
+                    }
+                } else {
+                    println!("exposure priority: not exposed by driver (no IKsControl)");
+                }
+                if let Some(vp) = &c.vp {
+                    let (mut v, mut f) = (0, 0);
+                    match vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f) {
+                        Ok(()) => {
+                            println!("sharpness: original {v} (flags {f})");
+                            c.sharp = Some((v, f));
+                        }
+                        Err(_) => println!("sharpness: not exposed by driver"),
+                    }
+                } else {
+                    println!("sharpness: not exposed by driver (no IAMVideoProcAmp)");
+                }
+                let r = (|| {
+                    if prio_off && let (Some(ks), Some(_)) = (&c.ks, c.prio) {
+                        let now = ks_prio(ks, Some((0, CameraControl_Flags_Manual.0 as u32)))?;
+                        println!("exposure priority: set to 0 manual, driver now reports {} (flags {})", now.0, now.1);
+                    }
+                    if sharp0 && let (Some(vp), Some(_)) = (&c.vp, c.sharp) {
+                        vp.Set(VideoProcAmp_Sharpness.0, 0, VideoProcAmp_Flags_Manual.0)?;
+                        println!("sharpness: set to 0 manual");
+                    }
+                    capture(&reader, stream, secs)
+                })();
+                c.restore();
+                r
+            })();
+            let _ = src.Shutdown();
+            dev.ShutdownObject()?;
+            let (qpcs, ts, flags, nulls) = result?;
+            report(out, &qpcs, &ts, &flags, nulls)
+        }
+    }
+
+    /// Per-sample QPC counts (raw), MF timestamps (100 ns), stream flags, and the count of null samples.
+    type Take = (Vec<i64>, Vec<i64>, Vec<u32>, u64);
+
+    unsafe fn capture(reader: &IMFSourceReader, stream: u32, secs: u64) -> Result<Take> {
+        unsafe {
+            let mut freq = 0;
+            QueryPerformanceFrequency(&mut freq)?;
+            let cap = (secs as usize + 5) * 60;
+            let (mut qpcs, mut ts, mut flags) = (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap));
+            let mut nulls = 0u64;
+            println!("reading for {secs} s (Ctrl+C stops early)");
+            let start = qpc();
+            while !STOP.load(Ordering::SeqCst) {
+                let (mut f, mut t) = (0u32, 0i64);
+                let mut sample = None;
+                reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample))?;
+                let now = qpc();
+                if now - start >= secs as i64 * freq {
+                    break;
+                }
+                if sample.is_none() {
+                    nulls += 1;
+                } else {
+                    (qpcs.push(now), ts.push(t), flags.push(f));
+                }
+                if f & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    println!("end of stream");
+                    break;
+                }
+            }
+            Ok((qpcs, ts, flags, nulls))
+        }
+    }
+
+    fn report(out: &str, qpcs: &[i64], ts: &[i64], flags: &[u32], nulls: u64) -> Result<()> {
+        let mut freq = 0;
+        unsafe { QueryPerformanceFrequency(&mut freq) }?;
+        let ns: Vec<i64> = qpcs.iter().map(|q| ((q - qpcs[0]) as i128 * 1_000_000_000 / freq as i128) as i64).collect();
+        let iv: Vec<i64> = ns.windows(2).map(|w| w[1] - w[0]).collect();
+        let mut csv = String::from("index,qpc_ns,mf_ts_ns,interval_ns,flags\n");
+        for i in 0..ns.len() {
+            let d = if i == 0 { String::new() } else { iv[i - 1].to_string() };
+            csv += &format!("{i},{},{},{d},{}\n", ns[i], ts[i] * 100, flags[i]);
+        }
+        std::fs::write(out, csv).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), format!("write {out}: {e}")))?;
+        println!("wrote {out}");
+        println!("frames: {}  null samples (stream ticks): {nulls}", ns.len());
+        match crate::interval_stats(&iv) {
+            Some(s) => {
+                println!("median interval: {:.3} ms", s.median_ms);
+                println!("max interval: {:.3} ms", s.max_ms);
+                println!("intervals over 50 ms: {}", s.over_50);
+                println!("H4 lit/dark gate: median 33.3 +/- 1 ms and max < 50 ms: {}", if s.pass { "PASS" } else { "FAIL" });
+            }
+            None => println!("too few frames for intervals"),
+        }
+        Ok(())
     }
 
     #[cfg(test)]
