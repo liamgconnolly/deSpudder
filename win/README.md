@@ -107,3 +107,33 @@ source frames (the flicker set must be consecutive frames of recording (a)):
 
 It prints one PASS / FAIL / NOT RUN line per check with n of all, writes the numbers to `$D\results\h3-<time>.json`,
 and exits 0 only if every line passes. A missing model file is a NOT RUN line, never a pass.
+
+## Raw MJPEG probe (read-only; Step 0 found only NV12 through Media Foundation)
+
+Nothing here changes the camera, its driver settings or the registry. Close every app using the camera first.
+
+1. DirectShow route (kernel streaming via ksproxy, outside the Media Foundation frame server and its device MFT):
+
+       & $D\bin\mftool.exe dshow      # every format the capture pin offers; last line: "DirectShow: MJPG 1920x1080 @ 30: yes|no"
+       & $D\bin\mftool.exe types      # the frame-server route again, for comparison
+
+2. Second opinion with a portable ffmpeg in `$D\bin` (undo: delete `$D\bin\ffmpeg`):
+
+       gh release download -R BtbN/FFmpeg-Builds latest -p "ffmpeg-master-latest-win64-gpl.zip" -D $D\bin
+       Expand-Archive $D\bin\ffmpeg-master-latest-win64-gpl.zip $D\bin\ffmpeg; Get-FileHash $D\bin\ffmpeg-master-latest-win64-gpl.zip
+       $ff = (Get-ChildItem -Recurse $D\bin\ffmpeg -Filter ffmpeg.exe).DirectoryName
+       & $ff\ffmpeg.exe -hide_banner -f dshow -list_devices true -i dummy
+       & $ff\ffmpeg.exe -hide_banner -f dshow -list_options true -i video="<camera name from the line above>"
+
+3. If either route lists MJPG 1920x1080 at 30 fps, open it for 5 s (this records the camera, so it goes in
+   `recordings\` and is deleted after), then read the delivered codec and the frame intervals:
+
+       & $ff\ffmpeg.exe -hide_banner -f dshow -vcodec mjpeg -video_size 1920x1080 -framerate 30 -i video="<camera>" -t 5 -c copy $D\recordings\probe-mjpeg.mkv
+       & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,avg_frame_rate -of default=nw=1 $D\recordings\probe-mjpeg.mkv
+       $t = & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 $D\recordings\probe-mjpeg.mkv | ForEach-Object { [double]$_ }
+       $d = 1..($t.Count - 1) | ForEach-Object { ($t[$_] - $t[$_ - 1]) * 1000 } | Sort-Object
+       "frames $($t.Count)  median $($d[[int]($d.Count / 2)]) ms  max $($d[-1]) ms"
+       Remove-Item $D\recordings\probe-mjpeg.mkv
+
+   These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
+   If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).

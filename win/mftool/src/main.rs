@@ -1,8 +1,10 @@
 //! Media Foundation probes for round 1 (Step 0 of R1-PLAN.md).
 //!   mftool types      every video capture device and its native media types; ends with the MJPG 1080p30 verdict
+//!   mftool dshow      every video capture device's formats through DirectShow (kernel streaming via ksproxy, not the
+//!                     Media Foundation frame server), read-only; ends with the MJPG 1080p30 verdict for that route
 //!   mftool decoders   every MJPEG video decoder MFT, its registered output subtypes and those it offers for
 //!                     MJPG 1920x1080 input
-//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]
+//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]
 //!                     frame arrival intervals of native MJPG 1080p30 (H4); camera controls restored on exit
 //! Plain text on stdout, one fact per line, so the Device testing lead can paste it into the test request.
 
@@ -80,12 +82,97 @@ mod win {
                 "types" => types()?,
                 "decoders" => decoders()?,
                 "intervals" => intervals(args)?,
+                "dshow" => dshow()?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]");
+                    eprintln!("usage: mftool types | decoders | dshow | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]");
                     std::process::exit(2);
                 }
             }
             MFShutdown()
+        }
+    }
+
+    /// DirectShow route: the capture filter's output-pin formats (IAMStreamConfig), read-only. A device MFT in the
+    /// frame server (e.g. one translating MJPG to NV12) is not in this path, so it can show what the driver itself offers.
+    unsafe fn dshow() -> Result<()> {
+        use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IEnumMoniker};
+        use windows::Win32::System::Variant::VARIANT;
+        unsafe {
+            let devenum: ICreateDevEnum = CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)?;
+            let mut en: Option<IEnumMoniker> = None;
+            devenum.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut en, 0)?;
+            let Some(en) = en else {
+                println!("DirectShow video capture devices: 0");
+                return Ok(());
+            };
+            let mut mjpg_1080p30 = false;
+            let mut i = 0;
+            loop {
+                let mut m = [None];
+                if en.Next(&mut m, None).is_err() || m[0].is_none() {
+                    break;
+                }
+                let m = m[0].take().unwrap();
+                let name = m
+                    .BindToStorage::<_, _, IPropertyBag>(None::<&windows::Win32::System::Com::IBindCtx>, None::<&windows::Win32::System::Com::IMoniker>)
+                    .ok()
+                    .and_then(|bag| {
+                        let mut v = VARIANT::default();
+                        bag.Read(windows::core::w!("FriendlyName"), &mut v, None).ok()?;
+                        Some(v.to_string())
+                    })
+                    .unwrap_or("?".into());
+                println!("dshow device {i}: {name}");
+                i += 1;
+                let filter: IBaseFilter = match m.BindToObject(None::<&windows::Win32::System::Com::IBindCtx>, None::<&windows::Win32::System::Com::IMoniker>) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        println!("  bind failed: {e}");
+                        continue;
+                    }
+                };
+                let pins = filter.EnumPins()?;
+                loop {
+                    let mut pin = [None];
+                    if pins.Next(&mut pin, None).is_err() || pin[0].is_none() {
+                        break;
+                    }
+                    let pin = pin[0].take().unwrap();
+                    if pin.QueryDirection()? != PINDIR_OUTPUT {
+                        continue;
+                    }
+                    let Ok(cfg) = pin.cast::<IAMStreamConfig>() else { continue };
+                    let (mut n, mut size) = (0i32, 0i32);
+                    cfg.GetNumberOfCapabilities(&mut n, &mut size)?;
+                    let mut caps = vec![0u8; size.max(0) as usize];
+                    for k in 0..n {
+                        let mut pmt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+                        if cfg.GetStreamCaps(k, &mut pmt, caps.as_mut_ptr()).is_err() || pmt.is_null() {
+                            continue;
+                        }
+                        let mt = &*pmt;
+                        let sub = fourcc(&mt.subtype);
+                        let (mut w, mut h, mut fps) = (0i32, 0i32, 0.0f64);
+                        if mt.formattype == FORMAT_VideoInfo && mt.cbFormat as usize >= size_of::<VIDEOINFOHEADER>() {
+                            let vi = &*(mt.pbFormat as *const VIDEOINFOHEADER);
+                            (w, h) = (vi.bmiHeader.biWidth, vi.bmiHeader.biHeight.abs());
+                            fps = if vi.AvgTimePerFrame > 0 { 1e7 / vi.AvgTimePerFrame as f64 } else { 0.0 };
+                        }
+                        println!("  format {k}: {sub} {w}x{h} @ {fps:.3} fps");
+                        mjpg_1080p30 |= sub == "MJPG" && w == 1920 && h == 1080 && (fps - 30.0).abs() < 0.5;
+                        if !mt.pbFormat.is_null() {
+                            CoTaskMemFree(Some(mt.pbFormat as _));
+                        }
+                        if let Some(u) = (*pmt).pUnk.take() {
+                            drop(u);
+                        }
+                        CoTaskMemFree(Some(pmt as _));
+                    }
+                }
+            }
+            println!("DirectShow: MJPG 1920x1080 @ 30: {}", if mjpg_1080p30 { "yes" } else { "no" });
+            Ok(())
         }
     }
 
@@ -303,11 +390,11 @@ mod win {
 
     unsafe fn intervals(args: &[String]) -> Result<()> {
         let usage = || -> ! {
-            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0]");
+            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]");
             std::process::exit(2);
         };
         let (Some(secs), Some(out)) = (args.first().and_then(|s| s.parse::<u64>().ok()), args.get(1)) else { usage() };
-        let (mut dev_n, mut prio_off, mut sharp0) = (0usize, false, false);
+        let (mut dev_n, mut prio_off, mut sharp0, mut want) = (0usize, false, false, "MJPG".to_string());
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
@@ -324,6 +411,10 @@ mod win {
                     }
                 }
                 "--sharpness0" => sharp0 = true,
+                "--subtype" => {
+                    i += 1;
+                    want = args.get(i).cloned().unwrap_or_else(|| usage());
+                }
                 _ => usage(),
             }
             i += 1;
@@ -350,17 +441,17 @@ mod win {
                 let mut k = 0;
                 let native = loop {
                     let Ok(t) = reader.GetNativeMediaType(stream, k) else {
-                        eprintln!("no native MJPG 1920x1080 @ 30 fps type on device {dev_n}");
+                        eprintln!("no native {want} 1920x1080 @ 30 fps type on device {dev_n}");
                         std::process::exit(1);
                     };
                     let (sub, w, h, fps) = describe(&t);
-                    if sub == "MJPG" && w == 1920 && h == 1080 && (fps - 30.0).abs() < 0.5 {
+                    if sub == want && w == 1920 && h == 1080 && (fps - 30.0).abs() < 0.5 {
                         break t;
                     }
                     k += 1;
                 };
                 reader.SetCurrentMediaType(stream, None, &native)?;
-                println!("media type: native {k}, MJPG 1920x1080 @ 30 fps, no conversion");
+                println!("media type: native {k}, {want} 1920x1080 @ 30 fps, no conversion");
 
                 let mut c = Controls { ks: src.cast().ok(), vp: src.cast().ok(), prio: None, sharp: None };
                 if let Some(ks) = &c.ks {
