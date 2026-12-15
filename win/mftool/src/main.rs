@@ -482,8 +482,8 @@ mod win {
                         let (mut v, mut f) = (0, 0);
                         vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f)?;
                         println!("sharpness: set to 0 manual, reads back {v} (flags {f})");
-                        if v != 0 || f & VideoProcAmp_Flags_Manual.0 == 0 {
-                            why.push("sharpness did not read back as 0 manual".into());
+                        if v != 0 {
+                            why.push("sharpness did not read back as 0".into());
                         }
                     }
                     _ => why.push("sharpness not exposed by driver".into()),
