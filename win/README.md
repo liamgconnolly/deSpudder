@@ -9,6 +9,10 @@ Run from a clone of this branch, in PowerShell. Everything lands in the private 
 `%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else):
 
        $D = "$env:USERPROFILE\Projects\deSpudder"
+       $env:OPENVINO_TELEMETRY_OPTOUT = "1"   # OpenVINO otherwise sends usage telemetry to Google Analytics
+
+Set `OPENVINO_TELEMETRY_OPTOUT=1` in every shell that runs OpenVINO (it lasts for that shell only; nothing to undo).
+The harness scripts also set it themselves.
 
 1. OpenVINO venv (Python 3.12; `benchmark_app` comes with the `openvino` wheel):
 
