@@ -20,6 +20,12 @@ def compile_model(model: Path, device: str, cache_dir: Path | None = None) -> ov
     return CORE.compile_model(str(model), device, config)
 
 
+def port_name(port) -> str:
+    """The ONNX tensor name of a port: get_any_name() can return a numeric alias instead (e.g. '291' for 'cls_8')."""
+    names = sorted(port.get_names(), key=lambda n: (n.isdigit(), n))
+    return names[0] if names else port.get_any_name()
+
+
 def execution_devices(compiled: ov.CompiledModel) -> list[str]:
     return list(compiled.get_property("EXECUTION_DEVICES"))
 
@@ -28,9 +34,9 @@ class OVSession:
     def __init__(self, model: Path, device: str, cache_dir: Path | None = None):
         self.compiled = compile_model(model, device, cache_dir)
         self.request = self.compiled.create_infer_request()
-        self._inputs = [types.SimpleNamespace(name=p.get_any_name(), shape=list(p.get_partial_shape().to_shape()))
+        self._inputs = [types.SimpleNamespace(name=port_name(p), shape=list(p.get_partial_shape().to_shape()))
                         for p in self.compiled.inputs]
-        self._outputs = [types.SimpleNamespace(name=p.get_any_name()) for p in self.compiled.outputs]
+        self._outputs = [types.SimpleNamespace(name=port_name(p)) for p in self.compiled.outputs]
 
     def get_inputs(self):
         return self._inputs

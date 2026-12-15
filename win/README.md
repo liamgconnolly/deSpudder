@@ -69,6 +69,25 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
 checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.
 
+## Recordings (raw NV12, plan rev 11)
+
+The webcam gives no MJPEG on Windows, so takes are the driver's native NV12 1080p30, raw, with QPC arrival times.
+`mftool record` writes them only into `$D\recordings` (a bare file name, never a path); about 93 MB per second.
+The camera must be free; its properties are not touched.
+
+       & $D\bin\mftool.exe record 300 a        # (a) 10 s, no hand in view   -> $D\recordings\a.nv12 + a.json
+       & $D\bin\mftool.exe record 600 b        # (b) 20 s, two hands in view -> b.nv12 + b.json
+       & $D\bin\mftool.exe record 300 empty    # empty room, for H3's empty-room frames
+
+`<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts
+NV12 to RGB with them, and says so when it has to assume BT.601 studio range), and per frame the QPC arrival time.
+Every tool below takes `<name>.nv12` wherever it takes a recording. Bare-webcam brightness and noise, with bench's
+definitions, on RGB from NV12 and on the Y plane directly:
+
+       uv run --project win python win\take_stats.py a.nv12
+
+Delete the recordings (and `$D\inputs`) when the round closes, unless Liam says keep.
+
 ## H4 interval log
 
 `mftool intervals` reads native MJPG 1080p30 from the webcam (no decoding) for N seconds and logs each frame's arrival

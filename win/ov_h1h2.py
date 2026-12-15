@@ -30,7 +30,7 @@ import openvino as ov
 import camera_probe as cp
 import gestures as G
 import oracle
-from ovsession import CORE, compile_model, execution_devices
+from ovsession import CORE, compile_model, execution_devices, port_name
 
 FILES = {
     "yunet": "yunet.onnx",
@@ -128,7 +128,11 @@ def h1(args) -> dict:
 
 
 def decode_clip(clip: Path):
-    """(timestamp ns, RGB uint8 1080p) per frame, bench's own ffmpeg decode (gestures.frames)."""
+    """(timestamp ns, RGB uint8 1080p) per frame: a raw NV12 take (QPC arrival times) or bench's own ffmpeg decode."""
+    if clip.suffix == ".nv12":
+        for _, t, rgb in benchwin.take_frames(clip):
+            yield t, rgb
+        return
     times = G._video_times(clip)
     p = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(clip), "-fps_mode", "passthrough",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
@@ -218,7 +222,7 @@ def h2(args) -> dict:
             # Decode results to keep the schedule real (outside the window).
             if "yunet" in tags:
                 y = jobs[tags.index("yunet")][0]
-                out = {p.get_any_name(): np.array(y.get_tensor(p).data) for p in compiled["yunet"].outputs}
+                out = {port_name(p): np.array(y.get_tensor(p).data) for p in compiled["yunet"].outputs}
                 faces = [fc[0] for fc in cp.decode_faces(out)[0]]
             if plan is not None:
                 palms, obs = [], {}

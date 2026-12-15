@@ -1,4 +1,4 @@
-# Round 1: can the X9 run ClearVideo's networks, and what does the bare webcam give? (rev 10, APPROVED by Liam 2026-12-15 22:09 UTC)
+# Round 1: can the X9 run ClearVideo's networks, and what does the bare webcam give? (rev 11, APPROVED by Liam 2026-12-15 22:09 UTC; NV12 addendum per his 22:37 choice)
 
 Planning lead, 2026-12-15. Status: DRAFT, in review (LEADS.md rule 7), then to Liam for approval at round level.
 No engine code changes. This round measures, so rounds 2+ are planned on numbers, not guesses.
@@ -68,7 +68,7 @@ plugged in, Windows "Best performance". Battery repeat dropped (no decision hang
 Windows Studio Effects and the camera's Windows enhancements OFF for the whole round (same NPU, changes the picture).
 
 ## Run order, with early stops
-Step 0 (read-only, no installs except a portable OpenVINO in a venv, no device changes; about 20 minutes, before
+Step 0 (read-only, no installs except a portable OpenVINO in a uv environment, no device changes; about 20 minutes, before
 Software builds the H3 comparators or anything is recorded):
 - Windows inventory: Windows build (the Windows virtual camera API needs 11 build 22000+); `vulkaninfo` on Arc: driver
   version, VK_KHR_push_descriptor (required, cv-gpu/src/gpu.rs), VK_KHR_external_memory_win32 (replaces the Linux
@@ -119,6 +119,11 @@ become the reference (different sensor and room from upstream's 31 and 1.43), no
 - H4 fails -> round 2 plans for what the webcam does give, and dark-room exposure becomes a planned item.
 
 ## Who does what
+Tooling (Liam, 2026-12-15): Python environments are managed with uv, never venv/pip. New code is Rust where it makes
+sense: the H1/H2 timing harness and the H4 interval logger are Rust (openvino crate, the same runtime path the engine
+will use; mftool is already Rust). Python stays only where bench/'s Python reference is reused (H3 reference side,
+bench's brightness/noise stats) and for the SVDLUT ONNX export (PyTorch), run with uv. Where this section says
+"Python harness" below, read it this way.
 Software: small OpenVINO harness (Python, on a branch) with its own H3 comparisons (upstream's quality script and
 bench/parity do not call OpenVINO, so this is real work, not reuse), SVDLUT backbone export, a small MF tool for media-type
 enumeration and the H4 interval log (C++ or Rust via the windows crate; Software picks), sha list. Longpipe's medium_matting_landscape.onnx is not fetched by
@@ -139,3 +144,35 @@ on Arc with bench/ parity. R4 nets through OpenVINO in the engine, plus NPU + Ar
 installer. Then Linux (OpenVINO + Intel NPU driver, V4L2 kept).
 Note for Liam: "no virtual anything" is read as no virtual INPUT camera in testing (always the real webcam). The
 product's output on Windows is necessarily a virtual camera, as upstream's is on Linux.
+
+## Addendum 2026-12-15 22:35 UTC: H3 readings (Planning, on Software's questions; pass lines unchanged)
+1. Palm "same detections": boxes paired one to one at IoU >= 0.9 (a new line, not upstream's; report unpaired boxes).
+2. SVDLUT: compare with the EMA off (per-frame LUT on both sides), since the H3 face frames are not consecutive.
+3. Landmarks: mean per-point xy distance in 224-px crop space, every hand found, both sides cropping from the CPU
+   palm's ROI.
+4. YuNet: decode_faces' 1080p integer boxes / 3; up to 1/3 px rounding is inside the 2 px line.
+5. Empty-room alpha gate on the device side's upsampled mask, as print_quality does; fp32 printed beside it.
+H2 may feed Longpipe from a plain bilinear resize (timing only); H3 uses seg_eval's exact preprocessing.
+Tooling: H1/H2 harness in Rust (openvino crate) as the run of record, since it also proves the engine's runtime path
+on the NPU early; Software's Python ov_h1h2.py stays as a cross-check and fallback.
+
+## Addendum 2026-12-15 23:10 UTC (rev 11): the webcam gives no MJPEG on Windows; Round 1 continues on NV12
+Step 0 and the probe (requests 2026-12-15_r1-step0-inventory.md, _r1-step0b-mjpeg-probe.md) found no MJPG by any route:
+Media Foundation lists NV12 only; DirectShow lists YUY2 and NV12 (1080/720/480/360, all 30 fps). The decode happens
+below the apps, in the camera driver stack. Per Liam's choice (22:37 UTC, DECISIONS.md), Round 1 continues on what
+Windows delivers. Where this plan says MJPEG or MJPG above, read it as follows. Pass lines are unchanged in substance.
+- H4 becomes: NV12 1920x1080 at 30 fps through Media Foundation delivered with median interval 33.3 +/- 1 ms and max
+  under 50 ms over 60 s, gated on the lit take and the lights-off take with exposure priority off (as before).
+  Also measured, not gated: YUY2 1080p30 through DirectShow with the same interval log. YUY2 is 4:2:2 like upstream's
+  decode, while NV12 is 4:2:0, so it is the closer match to the reference. Round 2 picks between them on these numbers.
+- Recordings: no ffmpeg (the laptop blocked the download, and nothing needs it now). Software's tool writes raw
+  NV12 frames with QPC timestamps into the private folder. H2 loops short takes: (a) 10 s with no hand (YuNet,
+  SVDLUT and Longpipe run every frame regardless of content, and palm search runs at 2 Hz regardless) and (b) 20 s
+  with two hands in view, about 1 GB and 2 GB raw. H3 uses about 260 raw frames. bench's brightness and noise run on
+  the NV12 luma through the wrapper, and the report notes that the input is NV12 decoded by the driver, not
+  upstream's ffmpeg MJPEG decode.
+- Every recording is deleted when the round closes, unless Liam says to keep it.
+- Closed 23:25 UTC: the "basic camera" toggle also showed no MJPG (only YUY2/NV12 1080p30).
+- Roadmap note: Round 2's capture path takes NV12 or YUY2 from the driver, so it needs no MJPEG decode stage of its
+  own (one stage fewer than upstream). Deblocking still applies, because the driver's decoded frames carry the JPEG
+  block grid. Round 2 should confirm this on the recorded frames.

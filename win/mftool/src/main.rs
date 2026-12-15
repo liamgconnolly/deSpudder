@@ -2,10 +2,14 @@
 //!   mftool types      every video capture device and its native media types; ends with the MJPG 1080p30 verdict
 //!   mftool dshow      every video capture device's formats through DirectShow (kernel streaming via ksproxy, not the
 //!                     Media Foundation frame server), read-only; ends with the MJPG 1080p30 verdict for that route
+//!   mftool record     raw native NV12 1080p30 frames + QPC arrival times into the private recordings folder
 //!   mftool decoders   every MJPEG video decoder MFT, its registered output subtypes and those it offers for
 //!                     MJPG 1920x1080 input
-//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]
-//!                     frame arrival intervals of native MJPG 1080p30 (H4); camera controls restored on exit
+//!   mftool camprops save|restore <file> [--device N]
+//!                     camera properties (exposure priority, IAMCameraControl, IAMVideoProcAmp) to/from a text file
+//!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]
+//!                     frame arrival intervals of native 1080p30 (H4); camera controls restored on exit.
+//!                     --route dshow measures YUY2 1080p30 through a DirectShow graph (not gated)
 //! Plain text on stdout, one fact per line, so the Device testing lead can paste it into the test request.
 
 /// H4 numbers from inter-arrival intervals (ns): median ms, max ms, count over 50 ms, gate verdict.
@@ -64,6 +68,10 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod record;
+
+#[cfg(windows)]
+#[allow(non_snake_case)] // the Sample Grabber interfaces keep their SDK method names
 mod win {
     use windows::Win32::Media::MediaFoundation::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +80,9 @@ mod win {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    use windows::core::{BOOL, GUID, Interface, PWSTR, Result};
+    use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PWSTR, Result, implement, interface};
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex};
 
     pub unsafe fn run(cmd: &str, args: &[String]) -> Result<()> {
         unsafe {
@@ -82,9 +92,11 @@ mod win {
                 "types" => types()?,
                 "decoders" => decoders()?,
                 "intervals" => intervals(args)?,
+                "camprops" => camprops(args)?,
+                "record" => crate::record::record(args)?,
                 "dshow" => dshow()?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders | dshow | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]");
+                    eprintln!("usage: mftool types | decoders | dshow | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]");
                     std::process::exit(2);
                 }
             }
@@ -183,7 +195,7 @@ mod win {
         if is_fourcc { String::from_utf8_lossy(&b).trim_end().to_string() } else { format!("{g:?}") }
     }
 
-    unsafe fn string(a: &IMFAttributes, key: &GUID) -> String {
+    pub(crate) unsafe fn string(a: &IMFAttributes, key: &GUID) -> String {
         unsafe {
             let mut p = PWSTR::null();
             let mut n = 0u32;
@@ -197,13 +209,13 @@ mod win {
     }
 
     /// Splits a packed UINT64 attribute (frame size, frame rate) into its high and low halves.
-    unsafe fn pair(a: &IMFAttributes, key: &GUID) -> (u32, u32) {
+    pub(crate) unsafe fn pair(a: &IMFAttributes, key: &GUID) -> (u32, u32) {
         let v = unsafe { a.GetUINT64(key) }.unwrap_or(0);
         ((v >> 32) as u32, v as u32)
     }
 
     /// One line per media type: subtype, size, frame rate (and the min/max range when the driver gives one).
-    unsafe fn describe(t: &IMFMediaType) -> (String, u32, u32, f64) {
+    pub(crate) unsafe fn describe(t: &IMFMediaType) -> (String, u32, u32, f64) {
         unsafe {
             let sub = t.GetGUID(&MF_MT_SUBTYPE).map(|g| fourcc(&g)).unwrap_or("?".into());
             let (w, h) = pair(t, &MF_MT_FRAME_SIZE);
@@ -213,7 +225,7 @@ mod win {
         }
     }
 
-    unsafe fn activates(p: *mut Option<IMFActivate>, n: u32) -> Vec<IMFActivate> {
+    pub(crate) unsafe fn activates(p: *mut Option<IMFActivate>, n: u32) -> Vec<IMFActivate> {
         unsafe {
             let v = (0..n as usize).filter_map(|i| (*p.add(i)).take()).collect();
             CoTaskMemFree(Some(p as _));
@@ -388,13 +400,57 @@ mod win {
         }
     }
 
+    /// Read-print-set-restore for exposure priority and sharpness on any object that may expose IKsControl / IAMVideoProcAmp.
+    unsafe fn with_controls<R>(obj: &IUnknown, prio_off: bool, sharp0: bool, run: impl FnOnce() -> Result<R>) -> Result<R> {
+        unsafe {
+        let mut c = Controls { ks: obj.cast().ok(), vp: obj.cast().ok(), prio: None, sharp: None };
+        if let Some(ks) = &c.ks {
+            match ks_prio(ks, None) {
+                Ok(o) => {
+                    println!("exposure priority: original {} (flags {})", o.0, o.1);
+                    c.prio = Some(o);
+                }
+                Err(_) => println!("exposure priority: not exposed by driver"),
+            }
+        } else {
+            println!("exposure priority: not exposed by driver (no IKsControl)");
+        }
+        if let Some(vp) = &c.vp {
+            let (mut v, mut f) = (0, 0);
+            match vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f) {
+                Ok(()) => {
+                    println!("sharpness: original {v} (flags {f})");
+                    c.sharp = Some((v, f));
+                }
+                Err(_) => println!("sharpness: not exposed by driver"),
+            }
+        } else {
+            println!("sharpness: not exposed by driver (no IAMVideoProcAmp)");
+        }
+        let r = (|| {
+            if prio_off && let (Some(ks), Some(_)) = (&c.ks, c.prio) {
+                let now = ks_prio(ks, Some((0, CameraControl_Flags_Manual.0 as u32)))?;
+                println!("exposure priority: set to 0 manual, driver now reports {} (flags {})", now.0, now.1);
+            }
+            if sharp0 && let (Some(vp), Some(_)) = (&c.vp, c.sharp) {
+                vp.Set(VideoProcAmp_Sharpness.0, 0, VideoProcAmp_Flags_Manual.0)?;
+                println!("sharpness: set to 0 manual");
+            }
+            run()
+        })();
+        c.restore();
+        r
+        }
+    }
+
     unsafe fn intervals(args: &[String]) -> Result<()> {
         let usage = || -> ! {
-            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12]");
+            eprintln!("usage: mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype MJPG|NV12] [--route mf|dshow]");
             std::process::exit(2);
         };
         let (Some(secs), Some(out)) = (args.first().and_then(|s| s.parse::<u64>().ok()), args.get(1)) else { usage() };
         let (mut dev_n, mut prio_off, mut sharp0, mut want) = (0usize, false, false, "MJPG".to_string());
+        let (mut dshow_route, mut sub_given) = (false, false);
         let mut i = 2;
         while i < args.len() {
             match args[i].as_str() {
@@ -414,10 +470,26 @@ mod win {
                 "--subtype" => {
                     i += 1;
                     want = args.get(i).cloned().unwrap_or_else(|| usage());
+                    sub_given = true;
+                }
+                "--route" => {
+                    i += 1;
+                    match args.get(i).map(String::as_str) {
+                        Some("mf") => dshow_route = false,
+                        Some("dshow") => dshow_route = true,
+                        _ => usage(),
+                    }
                 }
                 _ => usage(),
             }
             i += 1;
+        }
+        if dshow_route {
+            if sub_given {
+                eprintln!("--subtype does not apply to --route dshow (always YUY2)");
+                std::process::exit(2);
+            }
+            return unsafe { intervals_dshow(secs, out, dev_n, prio_off, sharp0) };
         }
         unsafe {
             SetConsoleCtrlHandler(Some(on_ctrl_c), true)?;
@@ -453,48 +525,12 @@ mod win {
                 reader.SetCurrentMediaType(stream, None, &native)?;
                 println!("media type: native {k}, {want} 1920x1080 @ 30 fps, no conversion");
 
-                let mut c = Controls { ks: src.cast().ok(), vp: src.cast().ok(), prio: None, sharp: None };
-                if let Some(ks) = &c.ks {
-                    match ks_prio(ks, None) {
-                        Ok(o) => {
-                            println!("exposure priority: original {} (flags {})", o.0, o.1);
-                            c.prio = Some(o);
-                        }
-                        Err(_) => println!("exposure priority: not exposed by driver"),
-                    }
-                } else {
-                    println!("exposure priority: not exposed by driver (no IKsControl)");
-                }
-                if let Some(vp) = &c.vp {
-                    let (mut v, mut f) = (0, 0);
-                    match vp.Get(VideoProcAmp_Sharpness.0, &mut v, &mut f) {
-                        Ok(()) => {
-                            println!("sharpness: original {v} (flags {f})");
-                            c.sharp = Some((v, f));
-                        }
-                        Err(_) => println!("sharpness: not exposed by driver"),
-                    }
-                } else {
-                    println!("sharpness: not exposed by driver (no IAMVideoProcAmp)");
-                }
-                let r = (|| {
-                    if prio_off && let (Some(ks), Some(_)) = (&c.ks, c.prio) {
-                        let now = ks_prio(ks, Some((0, CameraControl_Flags_Manual.0 as u32)))?;
-                        println!("exposure priority: set to 0 manual, driver now reports {} (flags {})", now.0, now.1);
-                    }
-                    if sharp0 && let (Some(vp), Some(_)) = (&c.vp, c.sharp) {
-                        vp.Set(VideoProcAmp_Sharpness.0, 0, VideoProcAmp_Flags_Manual.0)?;
-                        println!("sharpness: set to 0 manual");
-                    }
-                    capture(&reader, stream, secs)
-                })();
-                c.restore();
-                r
+                with_controls(&src.cast::<IUnknown>()?, prio_off, sharp0, || capture(&reader, stream, secs))
             })();
             let _ = src.Shutdown();
             dev.ShutdownObject()?;
             let (qpcs, ts, flags, nulls) = result?;
-            report(out, &qpcs, &ts, &flags, nulls)
+            report(out, &qpcs, &ts, &flags, nulls, false)
         }
     }
 
@@ -532,7 +568,309 @@ mod win {
         }
     }
 
-    fn report(out: &str, qpcs: &[i64], ts: &[i64], flags: &[u32], nulls: u64) -> Result<()> {
+    /// Sample Grabber (qedit.dll, not in the windows crate): declared here in the SDK's vtable order.
+    #[interface("6B652FFF-11FE-4FCE-92AD-0266B5D7C78F")]
+    unsafe trait ISampleGrabber: IUnknown {
+        fn SetOneShot(&self, one_shot: BOOL) -> HRESULT;
+        fn SetMediaType(&self, mt: *const AM_MEDIA_TYPE) -> HRESULT;
+        fn GetConnectedMediaType(&self, mt: *mut AM_MEDIA_TYPE) -> HRESULT;
+        fn SetBufferSamples(&self, buffer: BOOL) -> HRESULT;
+        fn GetCurrentBuffer(&self, size: *mut i32, buf: *mut i32) -> HRESULT;
+        fn GetCurrentSample(&self, sample: *mut *mut c_void) -> HRESULT;
+        fn SetCallback(&self, cb: *mut c_void, which: i32) -> HRESULT;
+    }
+
+    #[interface("0579154A-2B53-4994-B0D0-E773148EFF85")]
+    unsafe trait ISampleGrabberCB: IUnknown {
+        fn SampleCB(&self, time: f64, sample: *mut c_void) -> HRESULT;
+        fn BufferCB(&self, time: f64, buf: *mut u8, len: i32) -> HRESULT;
+    }
+
+    /// QPC counts and sample start times (100 ns), preallocated; the callback never grows them.
+    type Rec = Mutex<(Vec<i64>, Vec<i64>)>;
+
+    #[implement(ISampleGrabberCB)]
+    struct Cb(Arc<Rec>);
+
+    #[allow(non_snake_case)]
+    impl ISampleGrabberCB_Impl for Cb_Impl {
+        unsafe fn SampleCB(&self, time: f64, _sample: *mut c_void) -> HRESULT {
+            let now = qpc();
+            if let Ok(mut r) = self.0.lock() {
+                if r.0.len() < r.0.capacity() {
+                    r.0.push(now);
+                    r.1.push((time * 1e7) as i64);
+                }
+            }
+            HRESULT(0)
+        }
+        unsafe fn BufferCB(&self, _time: f64, _buf: *mut u8, _len: i32) -> HRESULT {
+            HRESULT(0)
+        }
+    }
+
+    unsafe fn first_pin(f: &IBaseFilter, dir: PIN_DIRECTION) -> Result<IPin> {
+        unsafe {
+            let pins = f.EnumPins()?;
+            loop {
+                let mut p = [None];
+                if pins.Next(&mut p, None).is_err() || p[0].is_none() {
+                    return Err(windows::core::Error::new(HRESULT(-1), "filter has no pin in that direction"));
+                }
+                let p = p[0].take().unwrap();
+                if p.QueryDirection()? == dir {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+
+    /// DirectShow route of H4: capture filter -> Sample Grabber (YUY2) -> Null Renderer, no graph clock, YUY2 1080p30.
+    /// Measured, not gated.
+    unsafe fn intervals_dshow(secs: u64, out: &str, dev_n: usize, prio_off: bool, sharp0: bool) -> Result<()> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IBindCtx, IEnumMoniker, IMoniker};
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl_c), true)?;
+            let devenum: ICreateDevEnum = CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)?;
+            let mut en: Option<IEnumMoniker> = None;
+            devenum.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut en, 0)?;
+            let mut mon = None;
+            if let Some(en) = en {
+                for _ in 0..=dev_n {
+                    let mut m = [None];
+                    if en.Next(&mut m, None).is_err() || m[0].is_none() {
+                        mon = None;
+                        break;
+                    }
+                    mon = m[0].take();
+                }
+            }
+            let Some(mon) = mon else {
+                eprintln!("no DirectShow capture device {dev_n}");
+                std::process::exit(1);
+            };
+            let capture_filter: IBaseFilter = mon.BindToObject(None::<&IBindCtx>, None::<&IMoniker>)?;
+            println!("DirectShow device {dev_n}");
+
+            // Select YUY2 1920x1080 @ 30 on the output pin that offers it.
+            let mut cap_pin = None;
+            let pins = capture_filter.EnumPins()?;
+            'pins: loop {
+                let mut pin = [None];
+                if pins.Next(&mut pin, None).is_err() || pin[0].is_none() {
+                    break;
+                }
+                let pin: IPin = pin[0].take().unwrap();
+                if pin.QueryDirection()? != PINDIR_OUTPUT {
+                    continue;
+                }
+                let Ok(cfg) = pin.cast::<IAMStreamConfig>() else { continue };
+                let (mut n, mut size) = (0i32, 0i32);
+                cfg.GetNumberOfCapabilities(&mut n, &mut size)?;
+                let mut caps = vec![0u8; size.max(0) as usize];
+                for k in 0..n {
+                    let mut pmt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+                    if cfg.GetStreamCaps(k, &mut pmt, caps.as_mut_ptr()).is_err() || pmt.is_null() {
+                        continue;
+                    }
+                    let mt = &*pmt;
+                    let hit = mt.subtype == MFVideoFormat_YUY2
+                        && mt.formattype == FORMAT_VideoInfo
+                        && mt.cbFormat as usize >= size_of::<VIDEOINFOHEADER>()
+                        && {
+                            let vi = &*(mt.pbFormat as *const VIDEOINFOHEADER);
+                            vi.bmiHeader.biWidth == 1920
+                                && vi.bmiHeader.biHeight.abs() == 1080
+                                && vi.AvgTimePerFrame > 0
+                                && (1e7 / vi.AvgTimePerFrame as f64 - 30.0).abs() < 0.5
+                        };
+                    let set = if hit { Some(cfg.SetFormat(pmt)) } else { None };
+                    if !mt.pbFormat.is_null() {
+                        CoTaskMemFree(Some(mt.pbFormat as _));
+                    }
+                    if let Some(u) = (*pmt).pUnk.take() {
+                        drop(u);
+                    }
+                    CoTaskMemFree(Some(pmt as _));
+                    if let Some(r) = set {
+                        r?;
+                        println!("media type: DirectShow format {k}, YUY2 1920x1080 @ 30 fps, set on the capture pin");
+                        cap_pin = Some(pin);
+                        break 'pins;
+                    }
+                }
+            }
+            let Some(cap_pin) = cap_pin else {
+                eprintln!("no YUY2 1920x1080 @ 30 fps format on DirectShow device {dev_n}");
+                std::process::exit(1);
+            };
+
+            let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER)?;
+            let grabber_f: IBaseFilter = CoCreateInstance(&GUID::from_u128(0xC1F400A0_3F08_11D3_9F0B_006008039E37), None, CLSCTX_INPROC_SERVER)?;
+            let null_f: IBaseFilter = CoCreateInstance(&GUID::from_u128(0xC1F400A4_3F08_11D3_9F0B_006008039E37), None, CLSCTX_INPROC_SERVER)?;
+            let grabber: ISampleGrabber = grabber_f.cast()?;
+            let want = AM_MEDIA_TYPE { majortype: MFMediaType_Video, subtype: MFVideoFormat_YUY2, ..Default::default() };
+            grabber.SetMediaType(&want).ok()?;
+            let cap = (secs as usize + 5) * 60;
+            let rec: Arc<Rec> = Arc::new(Mutex::new((Vec::with_capacity(cap), Vec::with_capacity(cap))));
+            let cb: ISampleGrabberCB = Cb(rec.clone()).into();
+            grabber.SetCallback(cb.as_raw(), 0).ok()?;
+            graph.AddFilter(&capture_filter, windows::core::w!("Capture"))?;
+            graph.AddFilter(&grabber_f, windows::core::w!("Grabber"))?;
+            graph.AddFilter(&null_f, windows::core::w!("Null"))?;
+            graph.Connect(&cap_pin, &first_pin(&grabber_f, PINDIR_INPUT)?)?;
+            graph.Connect(&first_pin(&grabber_f, PINDIR_OUTPUT)?, &first_pin(&null_f, PINDIR_INPUT)?)?;
+            // No reference clock: frames are delivered as they arrive, not paced.
+            graph.cast::<IMediaFilter>()?.SetSyncSource(None::<&windows::Win32::Media::IReferenceClock>)?;
+            let ctl: IMediaControl = graph.cast()?;
+
+            let r = with_controls(&capture_filter.cast::<IUnknown>()?, prio_off, sharp0, || {
+                let mut freq = 0;
+                QueryPerformanceFrequency(&mut freq)?;
+                println!("reading for {secs} s (Ctrl+C stops early)");
+                ctl.Run()?;
+                let start = qpc();
+                while !STOP.load(Ordering::SeqCst) && qpc() - start < secs as i64 * freq {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                ctl.Stop()
+            });
+            let _ = ctl.Stop();
+            r?;
+            let (qpcs, ts) = std::mem::take(&mut *rec.lock().unwrap());
+            if qpcs.is_empty() {
+                println!("no frames delivered");
+                return Ok(());
+            }
+            report(out, &qpcs, &ts, &vec![0; qpcs.len()], 0, true)
+        }
+    }
+
+    const CAM_PROPS: [&str; 7] = ["Pan", "Tilt", "Roll", "Zoom", "Exposure", "Iris", "Focus"];
+    const VP_PROPS: [&str; 10] =
+        ["Brightness", "Contrast", "Hue", "Saturation", "Sharpness", "Gamma", "ColorEnable", "WhiteBalance", "BacklightCompensation", "Gain"];
+
+    /// `mftool camprops save|restore <file> [--device N]`: every camera property the driver exposes, as text lines
+    /// "<kind> <name> <value> <flags>" (kind: ks, camera, videoproc). restore sets back only the lines in the file.
+    unsafe fn camprops(args: &[String]) -> Result<()> {
+        let usage = || -> ! {
+            eprintln!("usage: mftool camprops save|restore <file> [--device N]");
+            std::process::exit(2);
+        };
+        let (Some(mode), Some(file)) = (args.first().map(String::as_str), args.get(1)) else { usage() };
+        let dev_n = match args.get(2).map(String::as_str) {
+            None => 0usize,
+            Some("--device") if args.len() == 4 => args[3].parse().unwrap_or_else(|_| usage()),
+            _ => usage(),
+        };
+        if mode != "save" && mode != "restore" {
+            usage();
+        }
+        let io = |e: std::io::Error| windows::core::Error::new(HRESULT(-1), format!("{file}: {e}"));
+        unsafe {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.unwrap();
+            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let mut p = std::ptr::null_mut();
+            let mut n = 0u32;
+            MFEnumDeviceSources(&attrs, &mut p, &mut n)?;
+            let devs = activates(p, n);
+            let Some(dev) = devs.get(dev_n) else {
+                eprintln!("no capture device {dev_n} ({} found)", devs.len());
+                std::process::exit(1);
+            };
+            println!("device {dev_n}: {}", string(dev, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME));
+            let src: IMFMediaSource = dev.ActivateObject()?;
+            let ks: Option<IKsControl> = src.cast().ok();
+            let cam: Option<IAMCameraControl> = src.cast().ok();
+            let vp: Option<IAMVideoProcAmp> = src.cast().ok();
+            let r = (|| -> Result<()> {
+                if mode == "save" {
+                    let mut text = String::new();
+                    let mut add = |line: String| {
+                        println!("{line}");
+                        text += &(line + "\n");
+                    };
+                    if let Some(ks) = &ks {
+                        if let Ok((v, f)) = ks_prio(ks, None) {
+                            add(format!("ks ExposurePriority {v} {f}"));
+                        }
+                    }
+                    for (i, name) in CAM_PROPS.iter().enumerate() {
+                        let (mut v, mut f) = (0, 0);
+                        if let Some(c) = &cam {
+                            if c.Get(i as i32, &mut v, &mut f).is_ok() {
+                                add(format!("camera {name} {v} {f}"));
+                            }
+                        }
+                    }
+                    for (i, name) in VP_PROPS.iter().enumerate() {
+                        let (mut v, mut f) = (0, 0);
+                        if let Some(c) = &vp {
+                            if c.Get(i as i32, &mut v, &mut f).is_ok() {
+                                add(format!("videoproc {name} {v} {f}"));
+                            }
+                        }
+                    }
+                    std::fs::write(file, text).map_err(io)?;
+                    println!("saved to {file}");
+                    return Ok(());
+                }
+                let mut failed = 0;
+                for line in std::fs::read_to_string(file).map_err(io)?.lines().filter(|l| !l.trim().is_empty()) {
+                    let t: Vec<&str> = line.split_whitespace().collect();
+                    let parsed = match t[..] {
+                        [kind, name, v, f] => v.parse::<i32>().ok().zip(f.parse::<i32>().ok()).map(|(v, f)| (kind, name, v, f)),
+                        _ => None,
+                    };
+                    let Some((kind, name, v, f)) = parsed else {
+                        println!("skipped (bad line): {line}");
+                        failed += 1;
+                        continue;
+                    };
+                    let (mut ov, mut of) = (0, 0);
+                    let res: Result<()> = match kind {
+                        "ks" if name == "ExposurePriority" => match &ks {
+                            Some(k) => ks_prio(k, None).map(|o| (ov, of) = (o.0, o.1 as i32)).and_then(|_| ks_prio(k, Some((v, f as u32))).map(|_| ())),
+                            None => Err(windows::core::Error::new(HRESULT(-1), "no IKsControl")),
+                        },
+                        "camera" => match (&cam, CAM_PROPS.iter().position(|p| *p == name)) {
+                            (Some(c), Some(i)) => {
+                                let _ = c.Get(i as i32, &mut ov, &mut of);
+                                c.Set(i as i32, v, f)
+                            }
+                            _ => Err(windows::core::Error::new(HRESULT(-1), "not available")),
+                        },
+                        "videoproc" => match (&vp, VP_PROPS.iter().position(|p| *p == name)) {
+                            (Some(c), Some(i)) => {
+                                let _ = c.Get(i as i32, &mut ov, &mut of);
+                                c.Set(i as i32, v, f)
+                            }
+                            _ => Err(windows::core::Error::new(HRESULT(-1), "not available")),
+                        },
+                        _ => Err(windows::core::Error::new(HRESULT(-1), "unknown kind or property")),
+                    };
+                    match res {
+                        Ok(()) => println!("{kind} {name}: {ov} (flags {of}) -> restored {v} (flags {f})"),
+                        Err(e) => {
+                            println!("{kind} {name}: restore FAILED: {e}");
+                            failed += 1;
+                        }
+                    }
+                }
+                if failed > 0 {
+                    return Err(windows::core::Error::new(HRESULT(-1), format!("{failed} line(s) not restored")));
+                }
+                Ok(())
+            })();
+            let _ = src.Shutdown();
+            dev.ShutdownObject()?;
+            r
+        }
+    }
+
+    fn report(out: &str, qpcs: &[i64], ts: &[i64], flags: &[u32], nulls: u64, dshow: bool) -> Result<()> {
         let mut freq = 0;
         unsafe { QueryPerformanceFrequency(&mut freq) }?;
         let ns: Vec<i64> = qpcs.iter().map(|q| ((q - qpcs[0]) as i128 * 1_000_000_000 / freq as i128) as i64).collect();
@@ -550,7 +888,11 @@ mod win {
                 println!("median interval: {:.3} ms", s.median_ms);
                 println!("max interval: {:.3} ms", s.max_ms);
                 println!("intervals over 50 ms: {}", s.over_50);
-                println!("H4 lit/dark gate: median 33.3 +/- 1 ms and max < 50 ms: {}", if s.pass { "PASS" } else { "FAIL" });
+                if dshow {
+                    println!("YUY2 DirectShow (not gated): median {:.3} ms, max {:.3} ms, {} over 50 ms", s.median_ms, s.max_ms, s.over_50);
+                } else {
+                    println!("H4 lit/dark gate: median 33.3 +/- 1 ms and max < 50 ms: {}", if s.pass { "PASS" } else { "FAIL" });
+                }
             }
             None => println!("too few frames for intervals"),
         }

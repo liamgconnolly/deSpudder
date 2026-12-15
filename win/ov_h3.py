@@ -46,6 +46,9 @@ def frames(spec, default):
     if not clip.exists():
         sys.exit(f"clip not found: {spec[0]}")
     a, b, step = ([int(v) for v in (spec[1] if len(spec) > 1 else default).split(":")] + [1])[:3]
+    if clip.suffix == ".nv12":  # raw NV12 take from `mftool record` (plan rev 11)
+        n = min(b, benchwin.take_meta(clip)["frames"])
+        return (img for _, _, img in benchwin.take_frames(clip, a, b, step)), len(range(a, n, step))
     return (img for i, img in S.stream_frames(clip, a, b) if (i - a) % step == 0), len(range(a, b, step))
 
 

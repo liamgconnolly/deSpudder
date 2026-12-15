@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 description = "Media Foundation probes for round 1: webcam native media types, MJPEG decoder MFTs"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.101" # the #[interface]/#[implement] macros expand to paths under this crate
 windows = { version = "0.101", features = [
   "Win32_Media_DirectShow",
   "Win32_Media_KernelStreaming",
