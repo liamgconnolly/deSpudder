@@ -27,7 +27,7 @@ the extra version's suffix or "base", -blur, -only for --variant-only and the fr
 runs of frames, each from fresh chain state, joined in one video; the first 20 of each run but are not scored, and
 the Lab summary is per window.
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
-neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees (+ is towards yellow) and face L* change; each for the
+neutral-pixel b shift, coloured-pixel chroma ratio (with block-mean chroma and C/L ratios beside it), face hue shift in degrees (+ is towards yellow) and face L* change; each for the
 whole chain and up to the colour net (denoise then net), so the net's tint shows apart from the later stages and
 face lift; plus one line with the face lift's mean gain on the primary face). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
@@ -65,28 +65,40 @@ NETS = {"a": "svdlut_ppr10k_a", "b": "svdlut_ppr10k_b", "c": "svdlut_ppr10k_c", 
 SHIPPED = "b"  # bench/enhance_lut.SHIPPED_RETOUCHER (checked in main)
 
 
+def block_chroma(lab):
+    """Sum over 16x16-pixel blocks (4x4 of the every-4th-pixel grid) of |block mean of (a*, b*)|."""
+    h, w = lab.shape[0] // 4 * 4, lab.shape[1] // 4 * 4
+    m = lab[:h, :w, 1:].reshape(h // 4, 4, w // 4, 4, 2).mean(axis=(1, 3))
+    return np.hypot(m[..., 0], m[..., 1]).sum()
+
+
 def lab_stats(raw, out, face):
     """Against the raw frame (every 4th pixel): neutral b shift (raw C* < 5, 20 < L* < 90) as sum and count, chroma
     of coloured pixels (raw C* > 15) out and raw sums, face hue shift (inner face box, raw C* > 8) sum and count, face
-    L* change (inner face box) sum and count."""
+    L* change (inner face box) sum and count; then block-mean chroma (16x16 px means of a* and b*, then the magnitude) out
+    and raw sums, and L* out and raw sums over the coloured pixels (for C/L: chroma over lightness). Per-pixel chroma
+    counts noise in raw (block means average it out; C/L does not) and falls with darkening (C/L divides that out;
+    block means do not). Real desaturation lowers both; block-mean low with C/L near 1 is darkening, the reverse is
+    denoising."""
     r = cv2.cvtColor(raw[::4, ::4].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
     o = cv2.cvtColor(np.clip(out[::4, ::4], 0, 1).astype(np.float32), cv2.COLOR_RGB2Lab)
     cr, co = np.hypot(r[..., 1], r[..., 2]), np.hypot(o[..., 1], o[..., 2])
     n = (cr < 5) & (r[..., 0] > 20) & (r[..., 0] < 90)
     c = cr > 15
     s = [float((o[..., 2] - r[..., 2])[n].sum()), float(n.sum()), float(co[c].sum()), float(cr[c].sum()), 0, 0, 0, 0]
+    s += [float(block_chroma(o)), float(block_chroma(r)), float(o[..., 0][c].sum()), float(r[..., 0][c].sum())]
     if face is not None:
         fx, fy, fw, fh = face
         core = np.zeros(cr.shape, bool)
         core[(fy + fh // 5) // 4: (fy + 4 * fh // 5) // 4, (fx + fw // 5) // 4: (fx + 4 * fw // 5) // 4] = True
         f = core & (cr > 8)
         d = np.degrees(np.arctan2(o[..., 2], o[..., 1]) - np.arctan2(r[..., 2], r[..., 1]))
-        s[4:] = (float(((d[f] + 180) % 360 - 180).sum()), float(f.sum()), float((o[..., 0] - r[..., 0])[core].sum()),
+        s[4:8] = (float(((d[f] + 180) % 360 - 180).sum()), float(f.sum()), float((o[..., 0] - r[..., 0])[core].sum()),
                  float(core.sum()))
     return np.array(s)
 
 
-LAB_N = 8  # lab_stats' length
+LAB_N = 12  # lab_stats' length
 WARMUP = 20  # --windows: frames each window runs before it is scored (temporal state settles)
 
 
@@ -303,7 +315,8 @@ def main():
             face = (f"hue shift " + (f"{v[4] / v[5]:+.1f} deg ({v[5]:.0f} px)" if v[5] else "n/a (no coloured skin)")
                     + f", L change {v[6] / v[7]:+.1f}" if v[7] else "no face")
             print(f"lab {k or 'maf'}, {seg}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
-                  f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face {face}")
+                  f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f} (block-mean x{v[8] / max(v[9], 1e-6):.2f}, "
+                  f"C/L x{v[2] * v[11] / max(v[3] * v[10], 1e-6):.2f}), face {face}")
         g = v8[-2:]
         print(f"lab {k or 'maf'}, {seg}: face lift mean gain "
               + (f"x{g[0] / g[1]:.3f} (primary face, {g[1]:.0f} sampled frames)" if g[1] else "n/a (no face, or the chain sees none)"))
