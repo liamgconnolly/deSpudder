@@ -467,6 +467,13 @@ OpenVINO libraries on PATH and the prepared models in `$D\models\prepared`. No f
        $env:PATH = "$D\venv-r1\Lib\site-packages\openvino\libs;$env:PATH"     # this shell only
        .\vcamctl.exe run --webcam --enhance --seconds 120 --out $D\results\vcam3-run.json   # then open the Camera app on "deSpudder probe"
 
+For every day, `serve` keeps the camera there with no time limit (in a normal-user terminal; Ctrl+C, closing it or
+signing out removes the camera cleanly). The webcam and the engine run only while an app streams "deSpudder probe". If
+another app holds the webcam, `serve` joins it in Frame Server sharing mode when that app uses NV12 1080p30 (Windows 11
+24H2+); otherwise apps see a plain grey frame and the webcam is retried every 2 s.
+
+       .\vcamctl.exe serve --enhance
+
 `run` adds `enhance_adapter`, `enhance_frame_median_ms` / `enhance_frame_p95_ms` (wall time from a webcam frame taken in
 the loop to its ring texture written: input pass, pipeline, NV12 pass and copy), `enhance_gpu_submissions_per_frame`
 and `enhance_npu_down_at_end`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`

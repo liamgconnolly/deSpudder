@@ -15,6 +15,11 @@
 //!       ring's textures live on) into the ring as BT.709 studio-range NV12 (what the media type declares); no stamp.
 //!       Needs the OpenVINO libraries on PATH and the prepared models (win/README.md, "Reference fixtures"). Reports
 //!       the engine's wall ms per frame (webcam frame in, ring texture written) beside the run's other counts.
+//!   vcamctl serve [--enhance] [--device N] [--out serve.json]
+//!       Always on: `run --webcam --clean [--enhance]` with no time limit. The camera stays registered and listed; the
+//!       webcam (and with --enhance the engine) runs only while an app streams it. If the webcam is busy (another app
+//!       controls it) it is opened in Frame Server sharing mode when that app uses NV12 1080p30, else the app sees a
+//!       plain grey frame and the webcam is retried every 2 s. Ends on Ctrl+C, closing the console or signing out.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -100,11 +105,17 @@ mod win {
                 if enhance && webcam.is_none() {
                     return Err("--enhance processes the webcam's frames: it needs --webcam".into());
                 }
-                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam, enhance)?, 0)
+                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam, enhance, false)?, 0)
+            }
+            // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
+            Some("serve") => {
+                let has = |f: &str| args.iter().any(|a| a == f);
+                let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
+                (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance] [--device N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -213,8 +224,19 @@ mod win {
     // ------------------------------------------------------------ run (engine side)
 
     static mut QUIT: HANDLE = HANDLE(core::ptr::null_mut());
-    extern "system" fn on_ctrl(_: u32) -> BOOL {
-        unsafe { SetEvent(QUIT).is_ok().into() }
+    /// Set once `run` has removed the camera, so a close or sign-out waits for that before the process is ended.
+    static mut DONE: HANDLE = HANDLE(core::ptr::null_mut());
+    extern "system" fn on_ctrl(kind: u32) -> BOOL {
+        unsafe {
+            let ok = SetEvent(QUIT).is_ok();
+            // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6): Windows ends the process when this
+            // returns, so give the loop up to 4 s to release the webcam and remove the camera.
+            let done = DONE;
+            if kind >= 2 && !done.is_invalid() {
+                let _ = WaitForSingleObject(done, 4000);
+            }
+            ok.into()
+        }
     }
 
     /// What the camera service made for one streaming session, opened by the engine.
@@ -293,11 +315,11 @@ mod win {
 
     /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
     /// `exp`: the GPU-path experiments (--d3d-aware, --own-allocator).
-    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>, enhance: bool) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu, exp, webcam, enhance).map_err(|e| e.to_string()) }
+    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>, enhance: bool, serve: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, exp, webcam, enhance, serve).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>, enhance: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>, enhance: bool, serve: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -319,6 +341,7 @@ mod win {
             let start_evt = mk("start")?;
             let stop_evt = mk("stop")?;
             QUIT = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
+            DONE = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
             let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
             let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).map_err(|e| e.to_string())?;
 
@@ -345,15 +368,13 @@ mod win {
             dev.CreateTexture2D(&td, None, Some(&mut staging)).map_err(|e| e.to_string())?;
             let staging = staging.unwrap();
             // Round 3: the engine on the adapter the ring's textures live on.
-            let mut engine = if enhance {
-                let (hi, lo) = luid(&dev).ok_or("no adapter LUID for the D3D11 device")?;
-                let mut id = [0u8; 8];
-                id[..4].copy_from_slice(&lo.to_le_bytes());
-                id[4..].copy_from_slice(&hi.to_le_bytes());
-                Some(Engine::new(id).map_err(|e| format!("engine: {e:#}"))?)
-            } else {
-                None
-            };
+            // Made at the first Start and kept (later sessions start at once); the NPU idles between sessions.
+            let mut engine: Option<Engine> = None;
+            let (hi, lo) = luid(&dev).ok_or("no adapter LUID for the D3D11 device")?;
+            let mut adapter = [0u8; 8];
+            adapter[..4].copy_from_slice(&lo.to_le_bytes());
+            adapter[4..].copy_from_slice(&hi.to_le_bytes());
+            let mut retry_at = Instant::now();
 
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
@@ -424,7 +445,7 @@ mod win {
                     break;
                 }
                 // Not streaming: no frame timer, only a 1 s wake for the deadline.
-                let due = if opened.is_some() && webcam.is_none() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
+                let due = if opened.is_some() && (webcam.is_none() || cap.is_none()) { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
                 if cap.is_none() {
                     SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
                 }
@@ -444,10 +465,14 @@ mod win {
                             && !cap.as_ref().is_some_and(|c| c.alive.load(Ordering::Acquire))
                         {
                             end_capture(&mut cap, &mut cams);
-                            match Capture::start(d) {
+                            match open_webcam(d, serve) {
                                 Ok(c) => {
                                     cam_used = 0;
                                     cap = Some(c);
+                                }
+                                Err(er) if serve => {
+                                    eprintln!("webcam: {er}; showing the busy frame, retrying every 2 s");
+                                    retry_at = Instant::now() + Duration::from_secs(2);
                                 }
                                 Err(er) => {
                                     end_reason = "webcam failed";
@@ -455,6 +480,9 @@ mod win {
                                     break;
                                 }
                             }
+                        }
+                        if enhance && webcam.is_some() && engine.is_none() {
+                            engine = Some(Engine::new(adapter).map_err(|e| format!("engine: {e:#}"))?);
                         }
                         match Opened::open(&suffix, &dev1, &ctx, engine.as_ref().map(|e| &e.gpu)) {
                             Ok(o) => {
@@ -481,8 +509,21 @@ mod win {
                         next += FRAME_100NS;
                         if cap.as_ref().is_some_and(|c| !c.alive.load(Ordering::Acquire)) {
                             end_capture(&mut cap, &mut cams); // prints why
-                            end_reason = "webcam failed";
-                            break;
+                            if !serve {
+                                end_reason = "webcam failed";
+                                break;
+                            }
+                            retry_at = Instant::now() + Duration::from_secs(2);
+                        }
+                        // serve: the webcam was busy or lost while an app streams; try it again every 2 s.
+                        if let Some((d, _)) = webcam.filter(|_| serve && cap.is_none() && opened.is_some() && Instant::now() >= retry_at) {
+                            match open_webcam(d, true) {
+                                Ok(c) => {
+                                    cam_used = 0;
+                                    cap = Some(c);
+                                }
+                                Err(_) => retry_at = Instant::now() + Duration::from_secs(2),
+                            }
                         }
                         let Some(o) = opened.as_ref() else { continue };
                         // Liveness: no reads for 2 s means the source is gone without a Stop. A webcam stall offers the
@@ -532,7 +573,11 @@ mod win {
                             _ => {
                                 let time = MFGetSystemTime();
                                 (time, write_frame(&ctx, &staging, o, time, |y, pitch| {
-                                    dummy(y, pitch, seq, time);
+                                    if webcam.is_some() {
+                                        busy(y, pitch); // serve: no webcam frame to show
+                                    } else {
+                                        dummy(y, pitch, seq, time);
+                                    }
                                     Ok(())
                                 }))
                             }
@@ -566,18 +611,19 @@ mod win {
                 false
             });
             let _ = cam.Shutdown();
+            let _ = SetEvent(DONE);
             for h in [start_evt, stop_evt, timer, QUIT] {
                 let _ = CloseHandle(h);
             }
             let (med, p95, n) = intervals(&written);
             Ok(vec![
-                ("mode", q("run")),
+                ("mode", q(if serve { "serve" } else { "run" })),
                 ("end_reason", q(end_reason)),
                 ("enhance", enhance.to_string()),
                 ("enhance_adapter", engine.as_ref().map_or("null".into(), |e| q(e.gpu.name()))),
                 ("enhance_frame_median_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.5)))),
                 ("enhance_frame_p95_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.95)))),
-                ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", e.gpu.submissions() as f64 / e.ms.len().max(1) as f64))),
+                ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", (e.gpu.submissions() - e.setup_submits.unwrap_or(0)) as f64 / e.ms.len().max(1) as f64))),
                 ("enhance_npu_down_at_end", engine.as_ref().map_or("null".into(), |e| e.pipe.npu_down().to_string())),
                 ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
                 ("session", session.to_string()),
@@ -640,6 +686,25 @@ mod win {
         let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
         unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.map_or(0.0, |_| (ft(k) + ft(u)) / wall_s.max(1e-9) * 100.0)
+    }
+
+    /// The frame shown while the webcam is busy (another app holds it) or lost: plain dark grey, no captured image.
+    fn busy(y: &mut [u8], pitch: usize) {
+        let h = H as usize;
+        y[..pitch * h].fill(40);
+        y[pitch * h..].fill(128);
+    }
+
+    /// Opens the webcam; `serve` falls back to sharing it with the app that controls it.
+    unsafe fn open_webcam(d: usize, serve: bool) -> Res<Capture> {
+        unsafe {
+            Capture::start(d, false).or_else(|er| {
+                if !serve {
+                    return Err(er);
+                }
+                Capture::start(d, true).map_err(|e2| format!("{er}; in sharing mode: {e2}"))
+            })
+        }
     }
 
     /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
@@ -709,6 +774,8 @@ mod win {
         frame: Vec<u8>,
         /// Wall ms per frame, webcam sample in to ring texture written.
         ms: Vec<f32>,
+        /// GPU submissions before the first frame (setup), left out of the per-frame count.
+        setup_submits: Option<u64>,
     }
 
     impl Engine {
@@ -724,6 +791,7 @@ mod win {
                 input: None,
                 frame: vec![0; W as usize * H as usize * 3 / 2],
                 ms: Vec::with_capacity(1 << 16),
+                setup_submits: None,
             })
         }
 
@@ -731,6 +799,7 @@ mod win {
         /// pipeline into the next ring slot, then published with sample time `time`.
         unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
             let t = Instant::now();
+            self.setup_submits.get_or_insert(self.gpu.submissions());
             // bench's assumption when MF reports nothing: BT.601 studio range
             let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
             let fmt = cv_gpu::Nv12Format { full_range: yuv.1 == MFNominalRange_0_255.0 as u32, ..base };
@@ -811,7 +880,8 @@ mod win {
     impl Capture {
         /// Opens capture device `dev_n` (counting only cameras that are not this probe) at its native NV12 1920x1080
         /// 30 fps type and starts reading; returns once the type is set, or the reason it could not be.
-        unsafe fn start(dev_n: usize) -> Res<Capture> {
+        /// The webcam in controlling mode, or (`share`) beside another app that controls it.
+        unsafe fn start(dev_n: usize, share: bool) -> Res<Capture> {
             unsafe {
                 let evt = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
                 let latest = Arc::new(Mutex::new(Latest::default()));
@@ -820,7 +890,7 @@ mod win {
                 let (done_tx, done) = mpsc::channel();
                 let (l, s, al, e) = (latest.clone(), stop.clone(), alive.clone(), evt.0 as usize); // HANDLE is not Send
                 std::thread::spawn(move || {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx)))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_thread(dev_n, share, &l, &s, HANDLE(e as *mut _), &tx)))
                         .unwrap_or_else(|_| Err("webcam reader panicked".into()));
                     al.store(false, Ordering::Release);
                     let _ = SetEvent(HANDLE(e as *mut _)); // wake the main loop to notice; before the send, which lets the handle close
@@ -911,7 +981,10 @@ mod win {
         }
     }
 
-    fn capture_thread(dev_n: usize, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
+    /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
+    const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);
+
+    fn capture_thread(dev_n: usize, share: bool, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut a = None;
@@ -945,6 +1018,10 @@ mod win {
                 return Err(er);
             };
             let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32, (u32, u32))> {
+                if share {
+                    // Frame Server sharing mode (Windows 11 24H2+): runs beside the app that controls the camera, in its type.
+                    dev.SetUINT32(&FRAMESERVER_SHARE_MODE, 1).map_err(|e| format!("share mode: {e}"))?;
+                }
                 let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
                 let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(|e| format!("source reader: {e}"))?;
                 let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -956,6 +1033,10 @@ mod win {
                 };
                 let mut k = 0;
                 let native = loop {
+                    if share {
+                        // A sharing client cannot set the type: it takes the controlling app's.
+                        break reader.GetCurrentMediaType(stream).map_err(|e| format!("shared type: {e}"))?;
+                    }
                     match reader.GetNativeMediaType(stream, k) {
                         Ok(t) if want(&t) => break t,
                         Ok(_) => k += 1,
@@ -965,7 +1046,9 @@ mod win {
                         }
                     }
                 };
-                reader.SetCurrentMediaType(stream, None, &native).map_err(|e| format!("set type: {e}"))?;
+                if !share {
+                    reader.SetCurrentMediaType(stream, None, &native).map_err(|e| format!("set type: {e}"))?;
+                }
                 // The delivered type must be the native one: no converter in between.
                 if !reader.GetCurrentMediaType(stream).is_ok_and(|t| want(&t)) {
                     let _ = src.Shutdown();
