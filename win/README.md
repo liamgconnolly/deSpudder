@@ -248,3 +248,49 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 
    These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
    If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
+
+## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
+
+A CPU stand-in for the engine: upstream's shipped chain 14_maf at the default look, offline, on one take. It shows the
+look only (about 1 s per frame on CPU), not speed or power. Outputs go to `$D\results\private` only and never leave
+the laptop; delete them with the take unless Liam says keep. Prints numbers only.
+
+       & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
+       uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
+
+Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
+side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
+tracked face (0 means the face lift never ran) and what colour range was assumed. Tell Liam before he looks: upstream
+tuned 14_maf on a deliberately flat camera setup (low contrast and saturation, sharpening off), and this take is at
+Windows defaults, so the right half may look more saturated and sharper than upstream intended. `--no-face` also writes `beforeafter-<take>-noface.mp4` (and its stills): the same chain with its face-aimed step off
+(the face-only lift never runs), for Liam's rule of 2026-12-16 (no skin smoothing or face retouching). It is not free
+of everything that can change skin: the SVDLUT colour stage (trained on PPR10K portrait retouches) and the denoise still
+run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
+`beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
+tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
+were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
+default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
+`-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
+from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
+or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
+raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
+most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
+`-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
+summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
+chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
+up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
+mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
+0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
+(no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
+segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
+video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<take>__<tag>`,
+the tag being the extra version's suffix (or `base`), `-blur`, `-only` and the frame range, so earlier runs are never deleted
+(a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and
+pairs raw against the extra version alone, halving the run. `--windows 300:80,1500:80,2700:80` renders only those
+runs of frames, each from fresh chain state (denoise history, face tracking), joined in one video; the first 20 frames
+of each window run (and are in the video) but are not scored, the Lab summary is printed per window, and with
+several windows each gives one still. Windows must not overlap. It replaces `--start` and `--frames`. The video is tagged BT.709; view it
+at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
+partial video. Undo: remove the run's folder,
+named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`); never `q1-orig-d541558`.
