@@ -197,11 +197,15 @@ N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the com
 
 With `--seconds`, the schedule repeats (each pass shifted in time) until the time is filled. `--rate HZ` plays its
 frames at a fixed rate (same per-frame net plan). `--tiles N` empties and compiles into its own cache folder (`$D\ov-cache-rs\<net>-NPU-tilesN`, a cold
-compile before the loop) and prints each blob's FNV-1a hash. For the knob-live gate, compare it with a default run whose
-folder `$D\ov-cache-rs\<net>-NPU` was emptied first. `--workload` is set on the compiled model and read back. A knob that
-does not take (set refused, or read-back differs) prints KNOB NOT APPLIED, that net is not run and the run exits 1; an
-unreadable NPU_TILES only warns (judge it by the hash). `LOOP START` / `LOOP END`
-(unix seconds, also in the JSON) mark the measured window for lining up the power log. Undo: delete the cache folders.
+compile before the loop) and prints each blob as `name hash`. Knob-live gate for `--tiles`: run `--tiles 1` twice (the
+hashes must match, or compiles are not repeatable and the hash proves nothing), then `--tiles <NPU_MAX_TILES>`. Compare
+the hashes only, not the file names. Call the knob live only if the hashes differ and the per-frame median also moves.
+`--workload` is set on the compiled model and read back. A knob that does not take (set refused, or read-back differs)
+prints KNOB NOT APPLIED. Any net that is missing or not ready stops the run before the window (exit 1): a run with
+fewer nets than asked is never measured. An unreadable NPU_TILES only warns (judge it by the gate). Every run settles
+30 s after compile and warm-up, then prints `LOOP START` / `LOOP END` (unix seconds, also in the JSON) around the
+measured window for lining up the power log; the power figure's 30 s drop counts from LOOP START, and the JSON's
+`over_20ms_after_30s` drops the same 30 s. Undo: delete the cache folders.
 
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 

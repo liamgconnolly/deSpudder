@@ -466,6 +466,13 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     if !a.no_infer && reqs.is_empty() {
         return Err("no net is ready to run (see the lines above): nothing measured".into());
     }
+    // A partial set of nets draws less power and would rank as the best setting: never measure one.
+    if !FAILED.lock().unwrap().is_empty() {
+        return Err("a net asked for is not ready (see the lines above): nothing measured".into());
+    }
+    // Every run, control included, settles the same 30 s after compiles and warm-up before the window opens.
+    println!("settling {SETTLE_S} s before the measured window");
+    std::thread::sleep(Duration::from_secs(SETTLE_S));
     let mut ms = Vec::with_capacity(schedule.len());
     let mut ran: Vec<Vec<&str>> = Vec::with_capacity(schedule.len());
     let (c0, w0) = (cpu_seconds(), Instant::now());
@@ -500,6 +507,8 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     println!("LOOP END {loop_end:.3} (unix s), {wall:.1} s");
     let n = ms.len();
     let over = |x: f64| ms.iter().filter(|&&m| m > x).count();
+    // The power figure drops the window's first 30 s; this count does too, so one start-up stall cannot disqualify.
+    let over_20_after_30 = schedule.iter().zip(&ms).filter(|(f, m)| f.t_ns - t_first >= 30_000_000_000 && **m > 20.0).count();
     let (med, p99) = median_p99(&ms);
     let names: Vec<&str> = reqs.keys().copied().collect();
     println!(
@@ -511,7 +520,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     );
     let _ = write!(
         json,
-        "{{\"frames\": {n}, \"rate_hz\": {}, \"no_infer\": {}, \"loop_start_unix\": {loop_start:.3}, \"loop_end_unix\": {loop_end:.3}, \"wall_s\": {wall:.3}, \"knobs\": {{{knobs}}}, \"all\": {}, \"over_20ms\": {}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
+        "{{\"frames\": {n}, \"rate_hz\": {}, \"no_infer\": {}, \"loop_start_unix\": {loop_start:.3}, \"loop_end_unix\": {loop_end:.3}, \"wall_s\": {wall:.3}, \"knobs\": {{{knobs}}}, \"all\": {}, \"over_20ms\": {}, \"over_20ms_after_30s\": {over_20_after_30}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
         serde_json::json!(a.rate),
         a.no_infer,
         stats(&ms),
@@ -540,6 +549,9 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     json.push_str("]}");
     Ok(())
 }
+
+/// Seconds every h2 run waits after compile and warm-up, before LOOP START.
+const SETTLE_S: u64 = 30;
 
 fn main() -> Res<()> {
     eprintln!("ovbench built from {}", option_env!("GITHUB_SHA").unwrap_or("a local build"));
