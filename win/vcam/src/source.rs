@@ -27,6 +27,14 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::Security::IsTokenRestricted;
 use windows::core::*;
 
+/// Log a COM method's failure (Frame Server reports little): `what` names the call.
+fn logged<T>(what: &str, r: Result<T>) -> Result<T> {
+    if let Err(er) = &r {
+        log(&format!("{what} failed: {er}"));
+    }
+    r
+}
+
 fn e<T>(hr: HRESULT, why: &str) -> Result<T> {
     log(&format!("error {:#010x}: {why}", hr.0));
     Err(Error::new(hr, why))
@@ -91,6 +99,7 @@ unsafe fn dev_prop(a: &IMFAttributes, pid: u32) -> Option<Vec<u8>> {
         let mut size = buf.len() as u32;
         let r = CM_Get_Device_Interface_PropertyW(PCWSTR(w.as_ptr()), &key, &mut ty, Some(buf.as_mut_ptr()), &mut size, 0);
         if r != CR_SUCCESS {
+            log(&format!("device property {pid} not read from the interface: CONFIGRET {}", r.0));
             return None;
         }
         buf.truncate(size as usize);
@@ -169,7 +178,7 @@ impl Activator {
             let a = a.unwrap();
             a.SetUINT32(&MF_VIRTUALCAMERA_PROVIDE_ASSOCIATED_CAMERA_SOURCES, 1)?;
             a.SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &GUID::from_u128(CLSID_VCAM))?;
-            log("activator created");
+            log(&format!("activator created; command line: {}", windows::Win32::System::Environment::GetCommandLineW().to_string().unwrap_or_default()));
             Ok(Activator { attrs: a, source: Mutex::new(None) })
         }
     }
@@ -190,9 +199,9 @@ impl IMFActivate_Impl for Activator_Impl {
             }
             if s.is_none() {
                 dump(&self.attrs, "ActivateObject");
-                *s = Some(MediaSource::create(&self.attrs)?);
+                *s = Some(logged("create media source", MediaSource::create(&self.attrs))?);
             }
-            s.as_ref().unwrap().query(riid, ppv).ok()
+            logged(&format!("ActivateObject QueryInterface {:?}", *riid), s.as_ref().unwrap().query(riid, ppv).ok())
         }
     }
     fn ShutdownObject(&self) -> Result<()> {
@@ -351,6 +360,9 @@ impl MediaSource {
             MFCreateAttributes(&mut a, 8)?;
             let attrs = a.unwrap();
             act.CopyAllItems(&attrs)?;
+            for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU] {
+                let _ = attrs.DeleteItem(&GUID::from_u128(k)); // apps can read source attributes; keep the engine's to us
+            }
             let coll = MFCreateSensorProfileCollection()?;
             let p = MFCreateSensorProfile(&KSCAMERAPROFILE_Legacy, 0, PCWSTR::null())?;
             p.AddProfileFilter(0, w!("((RES==;FRT<=30,1;SUT==))"))?;
@@ -384,31 +396,8 @@ impl MediaSource {
     }
 }
 
-impl IMFMediaEventGenerator_Impl for MediaSource_Impl {
-    fn GetEvent(&self, flags: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
-        unsafe { self.queue.GetEvent(flags.0) }
-    }
-    fn BeginGetEvent(&self, cb: Ref<IMFAsyncCallback>, state: Ref<IUnknown>) -> Result<()> {
-        unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
-    }
-    fn EndGetEvent(&self, r: Ref<IMFAsyncResult>) -> Result<IMFMediaEvent> {
-        unsafe { self.queue.EndGetEvent(r.as_ref()) }
-    }
-    fn QueueEvent(&self, met: u32, ext: *const GUID, hr: HRESULT, v: *const PROPVARIANT) -> Result<()> {
-        unsafe { self.queue.QueueEventParamVar(met, ext, hr, v) }
-    }
-}
-
-impl IMFMediaSource_Impl for MediaSource_Impl {
-    fn GetCharacteristics(&self) -> Result<u32> {
-        self.stream()?;
-        Ok(MFMEDIASOURCE_IS_LIVE.0 as u32)
-    }
-    fn CreatePresentationDescriptor(&self) -> Result<IMFPresentationDescriptor> {
-        self.stream()?;
-        unsafe { self.descriptor.Clone() }
-    }
-    fn Start(&self, pd: Ref<IMFPresentationDescriptor>, fmt: *const GUID, _pos: *const PROPVARIANT) -> Result<()> {
+impl MediaSource {
+    unsafe fn start_inner(&self, pd: Ref<IMFPresentationDescriptor>, fmt: *const GUID, _pos: *const PROPVARIANT) -> Result<()> {
         unsafe {
             let _g = self.lock.lock().unwrap();
             if !fmt.is_null() && *fmt != GUID::zeroed() {
@@ -438,6 +427,36 @@ impl IMFMediaSource_Impl for MediaSource_Impl {
             let t = PROPVARIANT::from(MFGetSystemTime());
             self.queue.QueueEventParamVar(MESourceStarted.0 as u32, &GUID::zeroed(), S_OK, &t)
         }
+    }
+}
+
+impl IMFMediaEventGenerator_Impl for MediaSource_Impl {
+    fn GetEvent(&self, flags: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
+        unsafe { self.queue.GetEvent(flags.0) }
+    }
+    fn BeginGetEvent(&self, cb: Ref<IMFAsyncCallback>, state: Ref<IUnknown>) -> Result<()> {
+        unsafe { self.queue.BeginGetEvent(cb.as_ref(), state.as_ref()) }
+    }
+    fn EndGetEvent(&self, r: Ref<IMFAsyncResult>) -> Result<IMFMediaEvent> {
+        unsafe { self.queue.EndGetEvent(r.as_ref()) }
+    }
+    fn QueueEvent(&self, met: u32, ext: *const GUID, hr: HRESULT, v: *const PROPVARIANT) -> Result<()> {
+        unsafe { self.queue.QueueEventParamVar(met, ext, hr, v) }
+    }
+}
+
+impl IMFMediaSource_Impl for MediaSource_Impl {
+    fn GetCharacteristics(&self) -> Result<u32> {
+        self.stream()?;
+        Ok(MFMEDIASOURCE_IS_LIVE.0 as u32)
+    }
+    fn CreatePresentationDescriptor(&self) -> Result<IMFPresentationDescriptor> {
+        self.stream()?;
+        unsafe { self.descriptor.Clone() }
+    }
+    fn Start(&self, pd: Ref<IMFPresentationDescriptor>, fmt: *const GUID, pos: *const PROPVARIANT) -> Result<()> {
+        log("source Start");
+        logged("source Start", unsafe { self.start_inner(pd, fmt, pos) })
     }
     fn Stop(&self) -> Result<()> {
         unsafe {
@@ -477,15 +496,19 @@ impl IMFMediaSourceEx_Impl for MediaSource_Impl {
     }
     fn SetD3DManager(&self, m: Ref<IUnknown>) -> Result<()> {
         let s = self.stream()?;
-        match m.as_ref() {
-            Some(m) => s.set_manager(Some(m.cast()?)),
-            None => s.set_manager(None),
-        }
+        logged(
+            "SetD3DManager",
+            match m.as_ref() {
+                Some(m) => m.cast().and_then(|m| s.set_manager(Some(m))),
+                None => s.set_manager(None),
+            },
+        )
     }
 }
 
 impl IMFGetService_Impl for MediaSource_Impl {
-    fn GetService(&self, _s: *const GUID, _iid: *const GUID, _ppv: *mut *mut c_void) -> Result<()> {
+    fn GetService(&self, s: *const GUID, iid: *const GUID, _ppv: *mut *mut c_void) -> Result<()> {
+        unsafe { log(&format!("GetService {:?} {:?}: not supported", s.as_ref(), iid.as_ref())) };
         Err(MF_E_UNSUPPORTED_SERVICE.into())
     }
 }
@@ -495,7 +518,7 @@ impl IMFSampleAllocatorControl_Impl for MediaSource_Impl {
         if id != 0 {
             return Err(E_INVALIDARG.into());
         }
-        self.stream()?.set_allocator(alloc.ok()?.cast()?)
+        logged("SetDefaultAllocator", alloc.ok().and_then(|a| a.cast()).and_then(|a| self.stream()?.set_allocator(a)))
     }
     fn GetAllocatorUsage(&self, id: u32, input: *mut u32, usage: *mut MFSampleAllocatorUsage) -> Result<()> {
         if input.is_null() || usage.is_null() {
@@ -558,7 +581,7 @@ impl Transport {
 
     unsafe fn create(c: &Cfg) -> Result<Transport> {
         unsafe {
-            let sa = Sa::for_user(&c.sid, true).or_else(|_| Sa::for_user(&c.sid, false))?;
+            let sa = Sa::for_user(&c.sid, true)?;
             let wname = |s: String| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
             let n = wname(name(&c.suffix, "section"));
             let section = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa.sa), PAGE_READWRITE, 0, SECTION_BYTES as u32, PCWSTR(n.as_ptr()))?;
@@ -690,6 +713,8 @@ struct State {
     last_sent: u64,
     /// Deliver failures in a row, and whether the stream is paused (Frame Server pauses a shared stream).
     fails: u32,
+    /// The stream's media type while running (the allocator is re-initialised with it on a manager change).
+    ty: Option<IMFMediaType>,
     paused: bool,
     waiter: Option<(std::thread::JoinHandle<()>, HANDLE)>,
 }
@@ -747,6 +772,7 @@ impl MediaStream {
                         pending: VecDeque::new(),
                         last_sent: 0,
                         fails: 0,
+                        ty: None,
                         paused: false,
                         waiter: None,
                     }),
@@ -789,6 +815,13 @@ impl MediaStream {
                 let h = m.OpenDeviceHandle()?;
                 st.manager = Some((m, h));
             }
+            // A manager that arrives after Start: the allocator must make its samples again on the new device.
+            if st.running
+                && let (Some(a), Some(ty)) = (&st.allocator, &st.ty)
+            {
+                let _ = a.UninitializeSampleAllocator();
+                logged("InitializeSampleAllocator after a manager change", a.InitializeSampleAllocator(10, ty))?;
+            }
         }
         if let Some(t) = st.transport.as_mut() {
             t.mgr_tex = None;
@@ -800,13 +833,17 @@ impl MediaStream {
     fn start(&self, ty: &IMFMediaType) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
         unsafe {
-            let alloc = st.allocator.clone().ok_or_else(|| Error::new(MF_E_NOT_INITIALIZED, "no allocator"))?;
+            let alloc = match st.allocator.clone() {
+                Some(a) => a,
+                None => return e(MF_E_NOT_INITIALIZED, "stream start: Frame Server gave no sample allocator"),
+            };
             if !st.running {
                 let cfg = match st.cfg.clone() {
                     Some(c) => c,
                     None => return e(MF_E_NOT_INITIALIZED, "no engine config: is vcamctl running?"),
                 };
-                alloc.InitializeSampleAllocator(10, ty)?;
+                logged("InitializeSampleAllocator", alloc.InitializeSampleAllocator(10, ty))?;
+                st.ty = Some(ty.clone());
                 // A previous session's objects can linger a moment after Stop (the engine closing its handles): retry.
                 let mut tries = 0;
                 let t = loop {
@@ -861,6 +898,7 @@ impl MediaStream {
             let mut st = self.sh.st.lock().unwrap();
             st.running = false;
             st.paused = false;
+            st.ty = None;
             st.pending.clear();
             st.waiter.take()
         };
@@ -957,10 +995,19 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                 let dst = ID3D11Texture2D::from_raw(p);
                 let sub = dx.GetSubresourceIndex()?;
                 let mut pd = core::ptr::null_mut();
-                m.LockDevice(*h, &ID3D11Device::IID, &mut pd, true)?;
+                m.LockDevice(*h, &ID3D11Device::IID, &mut pd, false)?; // busy: a transient failure, retried next frame
                 let d = ID3D11Device::from_raw(pd);
                 let r = (|| -> Result<()> {
                     if t.mgr_tex.is_none() {
+                        // Once per stream and manager: what we copy into, and whether both devices share the adapter.
+                        let mut dd = D3D11_TEXTURE2D_DESC::default();
+                        dst.GetDesc(&mut dd);
+                        let luid = |x: &ID3D11Device| x.cast::<IDXGIDevice>().and_then(|g| g.GetAdapter()).and_then(|a| a.GetDesc()).map(|d| d.AdapterLuid);
+                        log(&format!(
+                            "GPU path: destination {}x{} format {} array {} bind {:#x} misc {:#x}; adapters: manager {:?}, ours {:?}",
+                            dd.Width, dd.Height, dd.Format.0, dd.ArraySize, dd.BindFlags, dd.MiscFlags,
+                            luid(&d).map(|l| (l.HighPart, l.LowPart)), luid(&t._dev).map(|l| (l.HighPart, l.LowPart))
+                        ));
                         let d1: ID3D11Device1 = d.cast()?;
                         t.mgr_tex = Some(t.tex_handles.iter().map(|h| d1.OpenSharedResource1(*h)).collect::<Result<Vec<_>>>()?);
                     }
@@ -969,9 +1016,20 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                     if !crate::keyed_acquire(&km, 0, 100)? {
                         return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
                     }
+                    // If the allocator's texture is itself keyed-mutex shared, hold it too while writing.
+                    let dkm = dst.cast::<IDXGIKeyedMutex>().ok();
+                    if let Some(k) = &dkm
+                        && !crate::keyed_acquire(k, 0, 100)?
+                    {
+                        let _ = km.ReleaseSync(0);
+                        return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
+                    }
                     let c = d.GetImmediateContext()?;
                     c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
                     c.Flush();
+                    if let Some(k) = &dkm {
+                        let _ = k.ReleaseSync(0);
+                    }
                     km.ReleaseSync(0)
                 })();
                 let _ = m.UnlockDevice(*h, false);

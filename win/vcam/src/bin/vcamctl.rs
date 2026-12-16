@@ -283,10 +283,12 @@ mod win {
                 // Not streaming: no frame timer, only a 1 s wake for the deadline.
                 let due = if opened.is_some() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
                 SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
-                let w = WaitForMultipleObjects(&[QUIT, start_evt, stop_evt, timer], false, 1000);
+                // Stop before Start: when an app closes and reopens fast, both are set, and the old Stop must not close
+                // the new session.
+                let w = WaitForMultipleObjects(&[QUIT, stop_evt, start_evt, timer], false, 1000);
                 match w.0 {
                     0 => break,
-                    1 => {
+                    2 => {
                         starts += 1;
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
                         match Opened::open(&suffix, &dev1, &ctx) {
@@ -303,7 +305,7 @@ mod win {
                             }
                         }
                     }
-                    2 => {
+                    1 => {
                         stops += 1;
                         eprintln!("source stopped");
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
@@ -478,6 +480,21 @@ mod win {
             reader.SetCurrentMediaType(stream, None, &ty).map_err(|e| format!("set NV12 1080p: {e}"))?;
 
             let t0 = Instant::now();
+            // ReadSample blocks: if no frame comes for 15 s, say where to look and stop.
+            static PROGRESS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            std::thread::spawn(|| {
+                let mut last = (usize::MAX, Instant::now());
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let p = PROGRESS.load(Ordering::Relaxed);
+                    if p != last.0 {
+                        last = (p, Instant::now());
+                    } else if last.1.elapsed() > Duration::from_secs(15) {
+                        eprintln!("no frame for 15 s after {p} frames: is vcamctl run going? See %ProgramData%\\deSpudder\\logs\\vcamsrc.log");
+                        std::process::exit(3);
+                    }
+                }
+            });
             let (mut got, mut dxgi, mut stamp_checked, mut stamp_ok, mut gaps) = (0usize, 0usize, 0usize, 0usize, 0usize);
             let mut times = vec![];
             let mut arrivals = vec![];
@@ -494,6 +511,7 @@ mod win {
                 let Some(sample) = sample else { continue };
                 first_ms.get_or_insert(t0.elapsed().as_secs_f64() * 1e3);
                 got += 1;
+                PROGRESS.store(got, Ordering::Relaxed);
                 times.push(ts);
                 arrivals.push(MFGetSystemTime());
                 let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;

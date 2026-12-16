@@ -13,10 +13,12 @@ pub struct Sa {
 }
 
 impl Sa {
-    /// Full access for SYSTEM, LocalService and `user_sid`; nobody else. With `label`, a medium mandatory label (no
+    /// Full access for SYSTEM, LocalService and `user_sid` (plus WRITE_RESTRICTED, which only satisfies the second,
+    /// restricted-SID check of a write-restricted token and grants no one access by itself); nobody else. With `label`, a medium mandatory label (no
     /// write-up), so the engine at medium integrity may open what the camera service (system integrity) creates.
     pub fn for_user(user_sid: &str, label: bool) -> windows::core::Result<Sa> {
-        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;{user_sid}){}", if label { "S:(ML;;NW;;;ME)" } else { "" });
+        // WR: a write-restricted service token (Frame Server may run with one) also checks its restricted SIDs.
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;{user_sid})(A;;GA;;;WR){}", if label { "S:(ML;;NW;;;ME)" } else { "" });
         let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut psd = PSECURITY_DESCRIPTOR::default();
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(w.as_ptr()), SDDL_REVISION_1, &mut psd, None)? };
