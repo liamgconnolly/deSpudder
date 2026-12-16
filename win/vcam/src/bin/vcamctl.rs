@@ -20,6 +20,8 @@
 //!       webcam (and with --enhance the engine) runs only while an app streams it. If the webcam is busy (another app
 //!       controls it) it is opened in Frame Server sharing mode when that app uses NV12 1080p30, else the app sees a
 //!       plain grey frame and the webcam is retried every 2 s. Ends on Ctrl+C, closing the console or signing out.
+//!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
+//!       session and puts the old value back when the session ends.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -59,6 +61,7 @@ mod win {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::Media::DirectShow::{IAMVideoProcAmp, VideoProcAmp_BacklightCompensation, VideoProcAmp_Flags_Manual};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Memory::*;
@@ -83,7 +86,11 @@ mod win {
         }
         let out: Option<String> = arg(&args, "--out")?;
         let (json, code) = match args.first().map(String::as_str) {
+            Some("run") | Some("serve") if arg::<i32>(&args, "--backlight")?.is_some_and(|b| b < 0) => {
+                return Err("--backlight takes a value of 0 or more (the webcam's range: mftool controls)".into());
+            }
             Some("run") => {
+                BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -109,13 +116,14 @@ mod win {
             }
             // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
             Some("serve") => {
+                BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance] [--device N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -1050,6 +1058,9 @@ mod win {
         }
     }
 
+    /// `--backlight N` (VideoProcAmp BacklightCompensation for our capture sessions); -1 leaves it alone.
+    static BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+
     /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
     const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);
 
@@ -1135,6 +1146,21 @@ mod win {
                 }
             };
             latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
+            // --backlight N: the webcam's backlight compensation for this capture session; the old value goes back below.
+            let backlight = BACKLIGHT.load(Ordering::Relaxed);
+            let vp: Option<IAMVideoProcAmp> = (backlight >= 0).then(|| src.cast().ok()).flatten();
+            let old_backlight = vp.as_ref().and_then(|vp| {
+                let (mut v, mut f) = (0, 0);
+                vp.Get(VideoProcAmp_BacklightCompensation.0, &mut v, &mut f).ok()?;
+                match vp.Set(VideoProcAmp_BacklightCompensation.0, backlight, VideoProcAmp_Flags_Manual.0) {
+                    Ok(()) => eprintln!("webcam: backlight compensation {v} -> {backlight} for this session"),
+                    Err(e) => eprintln!("webcam: backlight compensation not set: {e}"),
+                }
+                Some((v, f))
+            });
+            if backlight >= 0 && vp.is_none() {
+                eprintln!("webcam: no backlight compensation control (IAMVideoProcAmp) on this source");
+            }
             let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
             let r = (|| -> Res<u64> {
@@ -1187,6 +1213,12 @@ mod win {
                 }
                 Ok(got)
             })();
+            if let (Some(vp), Some((v, f))) = (&vp, old_backlight) {
+                match vp.Set(VideoProcAmp_BacklightCompensation.0, v, f) {
+                    Ok(()) => eprintln!("webcam: backlight compensation restored to {v}"),
+                    Err(e) => eprintln!("webcam: backlight compensation NOT restored to {v} ({e}): mftool camprops restore"),
+                }
+            }
             let _ = src.Shutdown();
             let _ = dev.ShutdownObject();
             r

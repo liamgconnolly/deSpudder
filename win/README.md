@@ -480,7 +480,9 @@ the loop to its ring texture written: input pass, pipeline, NV12 pass and copy),
 or above 250, input and output, every 4th pixel of every 4th row) and `enhance_face_y_in_median_p95` / `..._out_...`
 (mean luma over the AE face's core, 0..255, frames with a face). `mftool controls [--device N]` lists, read-only, the
 exposure controls the webcam offers (exposure, backlight compensation, gain, exposure priority, and the extended EV
-compensation, ROI, video HDR and face detection); run it while no app holds the camera. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
+compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
+webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
+when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
