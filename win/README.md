@@ -51,7 +51,7 @@ Delete the whole data folder `$D` when the round closes (after the report), unle
 
 ## Step 0 kit
 
-Run from a clone of this branch, in PowerShell. Everything lands in the private data folder
+Run from a clone of main, in PowerShell. Everything lands in the private data folder
 `%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else).
 The clone must NOT be inside the data folder, nor the data folder inside the clone (the laptop's clone is
 `%USERPROFILE%\Claude\deSpudder\repo`); `mftool record`, `--dump-inputs` and every Python harness refuse to run if it is:
@@ -96,7 +96,7 @@ The harness scripts also set it themselves.
 
        $run = gh run list -R liamgconnolly/deSpudder -w mftool -b main -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
-       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --format=%H -- win .github   # must match
+       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --first-parent --format=%H -- win .github   # must match
        & $D\bin\mftool.exe types      # webcam native media types (NV12 1920x1080 @ 30 must be listed)
        & $D\bin\mftool.exe decoders   # MJPEG decoder MFTs and their output subtypes (YUY2 vs NV12)
 
@@ -134,7 +134,7 @@ The camera must be free; its properties are not touched.
                                                # intervals run; camprops save first): brightness and noise
 
 Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's last commit touching
-`win` or `.github` (`git log -1 --format=%H -- win .github`).
+`win` or `.github` (`git log -1 --first-parent --format=%H -- win .github`).
 The first 60 frames (2 s) of every take are the camera's exposure settling: the recipes below skip them.
 
 `<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts
@@ -246,7 +246,7 @@ if present, else random bytes (ov_h1h2.py dumps only the f32 `<net>.bin`). The 3
 model: adopt one only after the face-agreement check on the recordings. Undo: delete `$D\models\prepared` (and the
 cache folders, as above).
 
-## H1 and H2, Python cross-check (ov_h1h2.py)
+## H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
 

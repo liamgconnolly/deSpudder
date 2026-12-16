@@ -62,7 +62,7 @@ These are the stages the pipeline is built from. Each exists as code; none is jo
 
 | Stage | Runs on | What it is for |
 |---|---|---|
-| Deblock and denoise | Arc GPU | removes compression blocks and grain, guided by optical flow so movement leaves no ghosts |
+| Deblock and denoise | Arc GPU | removes compression blocks and grain, guided by optical flow to limit ghosting on movement |
 | Colour and tone | NPU + GPU | a colour net (SVDLUT) predicts colour tables for each frame; the GPU applies them |
 | Face lighting | NPU + GPU | finds faces (YuNet) and lifts a face that is in shadow; lighting only, never retouching |
 | Sharpen | Arc GPU | restores detail after the clean-up |
@@ -85,7 +85,7 @@ flowchart LR
 ```
 
 1. **Capture:** the webcam delivers NV12 1080p30 through Media Foundation.
-2. **Clean (GPU):** deblocking and denoising guided by optical flow, so movement does not leave ghosts.
+2. **Clean (GPU):** deblocking and denoising guided by optical flow, to limit ghosting on movement.
 3. **Nets (NPU):** YuNet finds faces; SVDLUT, a colour and tone net, predicts colour tables from a thumbnail;
    Longpipe separates the person from the background; the MediaPipe palm detector and hand landmarks read gestures.
 4. **Finish (GPU):** colour tables, face lighting, sharpening, background blur or replacement, and reactions.
