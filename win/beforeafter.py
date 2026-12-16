@@ -23,12 +23,12 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
                                   grey ramp; the suffix names only what differs from the shipped net, and these join
                                   the flags above in one video (not with --no-svdlut)
   beforeafter-<take>-face-1.mp4   the same with the look's face step at N (--face N, -2..2 without 0: the face lift's
-                                  target 0.40 .. 0.55, default 0.45); it joins the flags above in the one extra video
+                                  target 0.40 .. 0.55, default 0.45, and its largest gain; suffix -face+1 for positive steps); it joins the flags above in the one extra video
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
-neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees, + is towards yellow; each for the
+neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees (+ is towards yellow) and face L* change; each for the
 whole chain and up to the colour net (denoise then net), so the net's tint shows apart from the later stages and
-face lift). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
+face lift; plus one line with the face lift's mean gain on the primary face). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
@@ -222,7 +222,7 @@ def main():
                 s.face = FaceProbe(s.face)
                 probes[k] = s.face
         runs[k], sees_face[k], net_at[k] = stages, face, (at[0] if svdlut else None)
-    # per version: lab_stats sums for the whole chain, then for the net's output alone; face lift gain sum, count
+    # per version: lab_stats sums for the whole chain, then up to the net; face lift gain sum, count
     lab = {k: np.zeros(2 * LAB_N + 2) for k in runs}
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
@@ -258,7 +258,7 @@ def main():
                     lab[k][:LAB_N] += lab_stats(rgb, x, tracker.face)
                     if after_net is not None:
                         lab[k][LAB_N:2 * LAB_N] += lab_stats(rgb, after_net, tracker.face)
-                    if k in probes and probes[k].gain is not None:
+                    if k in probes and sees_face[k] and probes[k].gain is not None:
                         lab[k][-2:] += probes[k].gain, 1
                 pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
                 try:
@@ -292,12 +292,12 @@ def main():
         for where, v in (("whole chain", w[:LAB_N]), ("up to the net", w[LAB_N:2 * LAB_N])):
             if where == "up to the net" and net_at[k] is None:
                 continue
-            face = (f"hue shift {v[4] / v[5]:+.1f} deg ({v[5]:.0f} px), L change {v[6] / max(v[7], 1):+.1f}"
-                    if v[5] and v[7] else "no face")
+            face = (f"hue shift " + (f"{v[4] / v[5]:+.1f} deg ({v[5]:.0f} px)" if v[5] else "n/a (no coloured skin)")
+                    + f", L change {v[6] / v[7]:+.1f}" if v[7] else "no face")
             print(f"lab {k or 'maf'}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
                   f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face {face}")
         g = w[-2:]
-        print(f"lab {k or 'maf'}: face lift mean gain " + (f"x{g[0] / g[1]:.3f} ({g[1]:.0f} frames)" if g[1] else "n/a (no face)"))
+        print(f"lab {k or 'maf'}: face lift mean gain " + (f"x{g[0] / g[1]:.3f} (primary face, {g[1]:.0f} sampled frames)" if g[1] else "n/a (no face, or the chain sees none)"))
     print(f"done: {n} frames ({with_face} with a tracked face), {len(runs)} chain(s), {len(stills)} stills; assumed: "
           f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private")
 

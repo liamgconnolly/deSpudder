@@ -279,9 +279,9 @@ most 2x either way) so greys stay grey. They join the flags above in the one ext
 `-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
 summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
 chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
-up to the colour net (denoise, then the net), plus the face's L* change and the face lift's mean gain (face-core linear luma after
-over before it). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
-0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, suffix e.g. `-face-1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
+up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
+mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
+0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
 (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it
