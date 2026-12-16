@@ -17,8 +17,9 @@ pub const ATTR_FORCE_CPU: u128 = ATTR_BASE + 3; // u32: 1 = ignore the D3D manag
 pub const ATTR_D3D_AWARE: u128 = ATTR_BASE + 4; // u32: 1 = the source reports MF_SA_D3D11_AWARE (experiment: does it bring SetD3DManager?)
 pub const ATTR_OWN_ALLOC: u128 = ATTR_BASE + 5; // u32: the source allocates its own GPU samples on its device (experiment): 1 legacy shared, 2 legacy shared + keyed mutex, 3 NT handle + keyed mutex
 pub const FRIENDLY_NAME: &str = "deSpudder probe";
-/// The own-allocator mode `vcamctl run` uses unless told otherwise (3: NT handle + keyed mutex, the one that delivered
-/// GPU frames on the laptop); also what a source made before any config arrived assumes.
+/// The own-allocator mode `vcamctl run` uses unless told otherwise (3: NT handle + keyed mutex; NT handles are what
+/// Frame Server can share with apps, and the keyed mutex orders our GPU write before the app's read); also what a source
+/// made before any config arrived assumes.
 pub const DEFAULT_OWN_MODE: u32 = 3;
 
 /// The engine's config for the installed (System-lifetime) camera, which no attributes reach: written by `vcamctl run`

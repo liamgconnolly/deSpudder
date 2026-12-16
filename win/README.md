@@ -314,8 +314,9 @@ sample count, not the buffer kind. Without a D3D manager the GPU copy needs Fram
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
 
 Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. Since the own-allocator
-run of 2026-12-16 (nt: 300/300 GPU frames to the app; plain and keyed failed with 0x80070057), `run` uses its own
-allocator in mode `nt` by default; `--frame-server-allocator` (or `--cpu`, `--d3d-aware`) goes back to Frame Server's
+run of 2026-12-16 (nt and nt-nomutex delivered GPU frames to the app; plain and keyed failed with 0x80070057), `run`
+uses its own allocator in mode `nt` by default (chosen for its keyed mutex, which orders our GPU write before the app's
+read; the latency of the two is to be re-measured on AC); `--frame-server-allocator` (or `--cpu`, `--d3d-aware`) goes back to Frame Server's
 system-memory samples. If the GPU copy cannot run, each frame falls back to the source's CPU copy into the same
 samples. `run --own-allocator`
 (not with `--cpu`, `--d3d-aware` or `--frame-server-allocator`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
