@@ -28,12 +28,14 @@ tray/                      GTK tray app (Linux)
   is tuned. Say how close (PSNR or max abs diff) and on which clip.
 - **Anything that touches the device:** drivers, system settings, camera controls, installed packages. State how to
   undo it before running it.
+- **Low power first (Liam, 2026-12-15).** Minimal added power draw is a top success criterion. Where power and raw
+  speed conflict, choose the lower-power design: the NPU's sub-ms latencies leave room to trade.
 - **Licensing:** keep GPL-3.0, upstream copyright and NOTICE; credit third-party models.
 
 ## Top-line reporting order
 
-Every result leads with, in this order: frame rate (fps), webcam-to-app latency (median ms), processing time per frame
-(median ms), CPU (% of one core), package power (W, if measured), then image quality against the reference (face
+Every result leads with, in this order: frame rate (fps), added package power (W over the bare-webcam baseline, if
+measured), webcam-to-app latency (median ms), processing time per frame (median ms), CPU (% of one core), then image quality against the reference (face
 brightness in a dark room, frame-to-frame noise), each beside the bare webcam and the previous build.
 
 ## Hard rules

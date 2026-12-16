@@ -14,3 +14,4 @@ there; read it too.
 ## This project
 - Liam's laptop runs Windows; upstream is Linux only. Plan for Windows first (2026-12-15).
 - Test on the real laptop and webcam, not in simulation (Liam, 2026-12-15).
+- A run recipe sent outside the README must name every option a tool defaults differently from the plan: `mftool intervals` defaulted to MJPG, exited 1 at once on this NV12-only webcam, and the first P1 power run was wasted (2026-12-15). Check exit codes after every device run.

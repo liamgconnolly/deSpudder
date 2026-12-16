@@ -1,0 +1,24 @@
+# Builds the Windows tools in win/ (mftool, ovbench) so the laptop can download the .exe files without installing Rust:
+#   see win/README.md
+name: mftool
+on:
+  push:
+    paths: ["win/**", ".github/workflows/mftool.yml"]  # every win/ commit gets a build, so built_from == HEAD
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        tool: [mftool, ovbench]
+    defaults:
+      run:
+        working-directory: win/${{ matrix.tool }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.tool }}
+          path: win/${{ matrix.tool }}/target/release/${{ matrix.tool }}.exe

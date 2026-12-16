@@ -1,0 +1,250 @@
+# Windows tools for round 1 (Framework 13 Pro, Core Ultra X9)
+
+Plan: `plans/R1-PLAN.md` in this repo (active round). Everything here stays out of `bench/` and the engine.
+Every install and state change is listed under "State changes and undo" below, with its undo.
+
+## State changes and undo
+
+| Change | Made by | Undo |
+|---|---|---|
+| `uv` installed | uv's installer (before Step 0) | `uv self uninstall` (or remove it the way it was installed) |
+| uv's package cache and the uv-managed Python 3.12 | `uv venv --python 3.12`, `uv sync` | `uv cache clean`; `uv python uninstall 3.12` |
+| `gh` (GitHub CLI) installed | winget / installer (before Step 0) | `winget uninstall GitHub.cli` (or Apps > Installed apps) |
+| `gh auth login`: a GitHub token in Windows Credential Manager | `gh auth login` | `gh auth logout` |
+| `$D\venv-step0` (OpenVINO, benchmark_app) | Step 0.1 | `Remove-Item -Recurse $D\venv-step0` |
+| `$D\venv-r1` (uv project environment) | `uv sync` | `Remove-Item -Recurse $D\venv-r1` |
+| `$D\models` (ONNX models, SVDLUT checkpoint) | fetch_models.py, export_svdlut.py | `Remove-Item -Recurse $D\models` |
+| `$D\bin` (mftool.exe, ovbench.exe, any portable ffmpeg) | `gh run download` | `Remove-Item -Recurse $D\bin` |
+| `$D\recordings` (raw takes; they show a face: private) | `mftool record` | delete when the round closes, unless told to keep |
+| `$D\inputs` (preprocessed frames from the takes; private) | `ov_h1h2.py --dump-inputs` | delete with the recordings |
+| `$D\bench-home` (bench's ~/.cache and ~/.local/share) | any Python harness (benchwin) | `Remove-Item -Recurse $D\bench-home` |
+| `$D\ov-cache`, `$D\ov-cache-rs` (compiled-model caches) | ov_h1h2.py / ov_h3.py, ovbench | `Remove-Item -Recurse $D\ov-cache, $D\ov-cache-rs` |
+| `$D\results` (numbers only, camprops.txt) | every tool | keep for the report; delete after |
+| Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
+| Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
+| Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
+| Power mode (manual) | nobody: checklist below | restore what was recorded |
+
+Before the run, write down (and after the run, set back), then set as the plan requires:
+- [ ] Settings > Bluetooth & devices > Cameras > (webcam) > Windows Studio Effects: every toggle (background, eye
+      contact, automatic framing, portrait light, ...), on or off. Then turn every one OFF for the run.
+- [ ] The same page's camera enhancements / basic settings (brightness, contrast, HDR, "basic camera" toggle). Then
+      set them to their defaults (no enhancement) for the run.
+- [ ] Settings > System > Power & battery > Power mode, and whether the laptop is on mains.
+- [ ] `& $D\bin\mftool.exe camprops save $D\results\camprops.txt` (camera properties, below).
+
+Delete the whole data folder `$D` when the round closes (after the report), unless told to keep it.
+
+## Step 0 kit
+
+Run from a clone of this branch, in PowerShell. Everything lands in the private data folder
+`%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else).
+The clone must NOT be inside the data folder, nor the data folder inside the clone (the laptop's clone is
+`%USERPROFILE%\Claude\deSpudder\repo`); `mftool record`, `--dump-inputs` and every Python harness refuse to run if it is:
+
+       $D = "$env:USERPROFILE\Projects\deSpudder"
+       $env:OPENVINO_TELEMETRY_OPTOUT = "1"   # OpenVINO otherwise sends usage telemetry to Google Analytics
+
+Set `OPENVINO_TELEMETRY_OPTOUT=1` in every shell that runs OpenVINO (it lasts for that shell only; nothing to undo).
+The harness scripts also set it themselves.
+
+1. OpenVINO venv with uv (Python 3.12; `benchmark_app` comes with the `openvino` wheel). No `Activate.ps1` (the default
+   execution policy blocks it, and changing the policy is a state change): call the venv's exes directly:
+
+       uv venv --python 3.12 $D\venv-step0
+       uv pip install --python $D\venv-step0\Scripts\python.exe -r win\requirements.txt
+       $py = "$D\venv-step0\Scripts\python.exe"; $ba = "$D\venv-step0\Scripts\benchmark_app.exe"
+       & $py -c "import openvino as ov; c = ov.Core(); print(ov.__version__, c.available_devices, c.get_property('NPU', 'FULL_DEVICE_NAME'))"
+
+   Undo: `Remove-Item -Recurse $D\venv-step0`.
+
+2. The four ready ONNX models, sha256-checked (prints `models OK`, exit code 0):
+
+       & $py win\fetch_models.py
+
+   They land in `$D\models`. Undo: delete that folder.
+
+3. `benchmark_app` on each model, NPU then GPU (compile yes/no and median latency; FP16 is the NPU and GPU default):
+
+       $m = "$D\models"
+       foreach ($d in "NPU", "GPU") {
+         & $ba -m $m\yunet.onnx -d $d -hint latency -shape "[1,3,640,640]"
+         & $ba -m $m\medium_matting_landscape.onnx -d $d -hint latency -shape "rgb[1,3,320,512]"
+         & $ba -m $m\palm_detection_mediapipe_2023feb.onnx -d $d -hint latency -shape "[1,192,192,3]"
+         & $ba -m $m\handpose_estimation_mediapipe_2023feb.onnx -d $d -hint latency -shape "[1,224,224,3]"
+       }
+
+   If Longpipe's input is not called `rgb`, use `-shape "[1,3,320,512]"`. A model that does not compile on NPU
+   is an early stop: report before anything else.
+
+4. `mftool.exe`, the Media Foundation probe. It is built by GitHub Actions on Windows, so the laptop needs no Rust:
+
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
+       gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
+       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --format=%H -- win .github   # must match
+       & $D\bin\mftool.exe types      # webcam native media types (NV12 1920x1080 @ 30 must be listed)
+       & $D\bin\mftool.exe decoders   # MJPEG decoder MFTs and their output subtypes (YUY2 vs NV12)
+
+   Close every app using the camera first (Teams, Zoom, the Camera app). `types` still ends with
+   `MJPG 1920x1080 @ 30 native: yes|NO`; since plan rev 11 (NV12 addendum) NO is expected and no longer a stop: Round 1
+   runs on NV12. The early stop is now a `native ... NV12 1920x1080 @ 30` line missing from the list.
+   Undo: delete `$D\bin`.
+
+To build it yourself instead (needs Rust with the MSVC toolchain): `cargo build --release` in `win\mftool`.
+
+## Steps 1-3 (Python side, uv project)
+
+The Python side (bench's reference code for H3, the SVDLUT export, the Python cross-check of H1/H2) is the uv project
+in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folder, then run everything with `uv run`:
+
+       $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"
+       uv sync --project win --locked
+       uv run --project win python win\fetch_models.py
+       uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
+
+`export_svdlut.py` downloads the PPR10K retoucher c checkpoint (sha256-pinned, as bench/setup.sh) into
+`$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
+checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.
+
+## Recordings (raw NV12, plan rev 11)
+
+The webcam gives no MJPEG on Windows, so takes are the driver's native NV12 1080p30, raw, with QPC arrival times.
+`mftool record` writes them only into `$D\recordings` (a bare file name, never a path); about 93 MB per second.
+The camera must be free; its properties are not touched.
+
+       & $D\bin\mftool.exe record 300 a        # (a) 10 s, no hand in view   -> $D\recordings\a.nv12 + a.json
+       & $D\bin\mftool.exe record 600 b        # (b) 20 s, two hands in view -> b.nv12 + b.json
+       & $D\bin\mftool.exe record 300 empty    # empty room, for H3's empty-room frames
+       & $D\bin\mftool.exe record 300 dark     # lights off, face in view, Windows stock camera settings (before any
+                                               # intervals run; camprops save first): brightness and noise
+
+Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's last commit touching
+`win` or `.github` (`git log -1 --format=%H -- win .github`).
+The first 60 frames (2 s) of every take are the camera's exposure settling: the recipes below skip them.
+
+`<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts
+NV12 to RGB with them, and says so when it has to assume BT.601 studio range), and per frame the QPC arrival time.
+Every tool below takes `<name>.nv12` wherever it takes a recording. Bare-webcam brightness and noise, with bench's
+definitions, on RGB from NV12 and on the Y plane directly:
+
+       uv run --project win python win\take_stats.py dark.nv12   # the plan's number: lights off, stock settings
+       uv run --project win python win\take_stats.py a.nv12      # lit, for comparison
+
+Each number is the mean over the n frames read (bench's run_chain reports its last frame). The `y` line is in
+video-range codes (16-235, clipped counts codes >= 235), so it is not comparable with the RGB line or upstream's 31.
+
+Delete the recordings (and `$D\inputs`) when the round closes, unless Liam says keep.
+
+## H4 interval log
+
+`mftool intervals` reads native NV12 1080p30 from the webcam through Media Foundation (no conversion) for N seconds and logs each frame's arrival
+time (QPC, kept in RAM, written at the end). It prints the camera properties it read, sets, and restores, then the median
+and max interval, the count over 50 ms and the H4 PASS/FAIL line. The camera must be free (close Teams, Zoom, Camera).
+Output goes to `$D\results`; a property the driver does not expose is reported as "not exposed by driver" (take is report-only).
+
+       New-Item -ItemType Directory -Force $D\results | Out-Null
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-lit-gated.csv  --subtype NV12 --exposure-priority off --sharpness0   # lights on
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-gated.csv --subtype NV12 --exposure-priority off --sharpness0   # lights off
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-dark-default.csv --subtype NV12                        # lights off, Windows defaults, no pass line
+
+CSV columns: index, qpc_ns (since first frame), mf_ts_ns, interval_ns, flags. Ctrl+C ends a take early and still restores
+the camera settings. `--device N` picks another camera (numbering as in `mftool types`).
+
+Also measured, not gated: YUY2 1080p30 through DirectShow (capture filter, Sample Grabber, Null Renderer, no graph clock),
+same CSV and summary, last line "YUY2 DirectShow (not gated): ...". `--exposure-priority` and `--sharpness0` work on it too.
+
+       & $D\bin\mftool.exe intervals 60 $D\results\h4-yuy2-dshow.csv --route dshow --exposure-priority off --sharpness0
+
+### Camera properties: save and restore
+
+Save every property the driver exposes (exposure priority, IAMCameraControl, IAMVideoProcAmp) before any gated take, and
+restore after it, and after any failed or interrupted run. `restore` runs standalone and sets back only the lines in the file.
+
+       & $D\bin\mftool.exe camprops save    $D\results\camprops.txt
+       & $D\bin\mftool.exe camprops restore $D\results\camprops.txt
+
+## H1 and H2, run of record (ovbench, Rust + openvino crate)
+
+`ovbench.exe` times the nets through the openvino crate, the runtime path the engine will use. It loads OpenVINO's C
+library from the uv environment's wheel, and is built on GitHub Actions like mftool:
+
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
+       gh run download $run -R liamgconnolly/deSpudder -n ovbench --dir $D\bin
+       $ov = "$D\venv-r1\Lib\site-packages\openvino\libs\openvino_c.dll"
+       $env:PATH = "$(Split-Path $ov);$env:PATH"   # openvino.dll and tbb12.dll sit beside openvino_c.dll (this shell only)
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU
+       & $D\bin\ovbench.exe --lib $ov h1 --device GPU
+
+H2 replays a schedule: gestures.Tracker's plan of which nets run on which frame of a recording, plus one real input
+per net. Make it once per recording with the Python harness on the CPU, then replay it on the NPU:
+
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\a.nv12 --seconds 300 --device CPU --no-pace --dump-inputs $D\inputs\a
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\b.nv12 --seconds 120 --device CPU --no-pace --dump-inputs $D\inputs\b --hands
+       $env:PATH = "$(Split-Path $ov);$env:PATH"   # as above, if this is a new shell
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule $D\results\h2-CPU-<time>.json --inputs $D\inputs\a --device NPU
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <phase B schedule> --inputs $D\inputs\b --device NPU --hands
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <phase A schedule> --inputs $D\inputs\a --device NPU --nets yunet,svdlut
+
+Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
+the round closes, with the recordings.
+
+## H1 and H2, Python cross-check (ov_h1h2.py)
+
+Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
+
+       uv run --project win python win\ov_h1h2.py h1 --device NPU                 # per net: compile, first inference, 1000 back to back, 300 paced
+       uv run --project win python win\ov_h1h2.py h1 --device GPU                 # Arc numbers for every net (K1)
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\a.nv12 --seconds 300                     # phase A, all five
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\b.nv12 --seconds 120 --hands             # phase B, p99 from the hands' entry
+       uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\a.nv12 --seconds 300 --nets yunet,svdlut  # default configuration
+
+Results (numbers only) go to `$D\results\h1-*.json` / `h2-*.json`. H2 precomputes every net's input for one loop of
+the take before the clock starts (about 10 MB of RAM per frame with all five nets: ~3 GB for (a), ~6 GB for (b)), then
+paces at the take's own timestamps, loops it to `--seconds`, and prints how many frames were submitted more than 5 ms
+late. Its CPU figure is process CPU time inside the timed windows / wall time. A requested net that is missing or does
+not compile exits 1, with a top-level `"failed"` list in the JSON (the plan's early stop). Package power is read separately (Windows energy counter or HWiNFO), against an idle baseline.
+
+## H3 agreement
+
+`ov_h3.py` compares OpenVINO FP16 (NPU by default) with fp32 onnxruntime on the CPU on recorded clips, using bench's
+own decode, preprocessing and metrics. Clips are names under `$D\recordings` (or paths); `START:STOP[:STEP]` picks
+source frames (the flicker set must be consecutive frames of recording (a)):
+
+       uv run --project win python win\ov_h3.py --faces b.nv12 60:600:2 --empty empty.nv12 60:300:12 --flicker a.nv12 60:90 [--device GPU]
+
+It prints one PASS / FAIL / NOT RUN line per check with n of the plan's requested count (200 face frames, about 40
+with a hand, about 20 empty-room frames, 30 consecutive flicker frames; the ranges above give 270, 20 spread over the
+take, and 30, all after the 2 s of exposure settling; YuNet is NOT RUN if fp32 sees a face in fewer than 100 of them), writes the numbers to
+`$D\results\h3-<time>.json`, and exits 0 only if every line passes. A set smaller than requested reads
+"PASS (n < plan)", never a plain PASS. A missing model file or a failed compile is a NOT RUN line (exit 1, listed under
+`"failed"` in the JSON), never a pass; so are Palm and Landmarks with fewer than 10 hand frames (the count is printed).
+
+## Raw MJPEG probe (done, kept for the record: no MJPG by any route, plan rev 11; read-only)
+
+Nothing here changes the camera, its driver settings or the registry. Close every app using the camera first.
+
+1. DirectShow route (kernel streaming via ksproxy, outside the Media Foundation frame server and its device MFT):
+
+       & $D\bin\mftool.exe dshow      # every format the capture pin offers; last line: "DirectShow: MJPG 1920x1080 @ 30: yes|no"
+       & $D\bin\mftool.exe types      # the frame-server route again, for comparison
+
+2. Second opinion with a portable ffmpeg in `$D\bin` (undo: delete `$D\bin\ffmpeg`):
+
+       gh release download -R BtbN/FFmpeg-Builds latest -p "ffmpeg-master-latest-win64-gpl.zip" -D $D\bin
+       Expand-Archive $D\bin\ffmpeg-master-latest-win64-gpl.zip $D\bin\ffmpeg; Get-FileHash $D\bin\ffmpeg-master-latest-win64-gpl.zip
+       $ff = (Get-ChildItem -Recurse $D\bin\ffmpeg -Filter ffmpeg.exe).DirectoryName
+       & $ff\ffmpeg.exe -hide_banner -f dshow -list_devices true -i dummy
+       & $ff\ffmpeg.exe -hide_banner -f dshow -list_options true -i video="<camera name from the line above>"
+
+3. If either route lists MJPG 1920x1080 at 30 fps, open it for 5 s (this records the camera, so it goes in
+   `recordings\` and is deleted after), then read the delivered codec and the frame intervals:
+
+       & $ff\ffmpeg.exe -hide_banner -f dshow -vcodec mjpeg -video_size 1920x1080 -framerate 30 -i video="<camera>" -t 5 -c copy $D\recordings\probe-mjpeg.mkv
+       & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,avg_frame_rate -of default=nw=1 $D\recordings\probe-mjpeg.mkv
+       $t = & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 $D\recordings\probe-mjpeg.mkv | ForEach-Object { [double]$_ }
+       $d = 1..($t.Count - 1) | ForEach-Object { ($t[$_] - $t[$_ - 1]) * 1000 } | Sort-Object
+       "frames $($t.Count)  median $($d[[int]($d.Count / 2)]) ms  max $($d[-1]) ms"
+       Remove-Item $D\recordings\probe-mjpeg.mkv
+
+   These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
+   If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
