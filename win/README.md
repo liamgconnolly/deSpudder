@@ -257,7 +257,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--model c|a|b|fivek] [--strength S] [--neutral]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -279,7 +279,9 @@ most 2x either way) so greys stay grey. They join the flags above in the one ext
 `-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
 summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
 chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
-the colour net's output alone. Each extra version adds up to half the run time, and is separate from `--blur`
+the colour net's output alone, plus the face's L* change and the face lift's mean gain (face-core linear luma after
+over before it). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
+0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, suffix e.g. `-face-1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
 (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it

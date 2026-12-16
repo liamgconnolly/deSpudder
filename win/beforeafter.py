@@ -2,7 +2,7 @@
 shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
-    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1]
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N]
         [--model c|a|b|fivek] [--strength S] [--neutral]
 
 Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
@@ -22,6 +22,8 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
                                   raw + S*(net - raw), --neutral divides out the tint each frame's colour table gives a
                                   grey ramp; the suffix names only what differs from the shipped net, and these join
                                   the flags above in one video (not with --no-svdlut)
+  beforeafter-<take>-face-1.mp4   the same with the look's face step at N (--face N, -2..2 without 0: the face lift's
+                                  target 0.40 .. 0.55, default 0.45); it joins the flags above in the one extra video
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
 neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees, + is towards yellow; each for the
@@ -90,21 +92,45 @@ class Net:
 
 def lab_stats(raw, out, face):
     """Against the raw frame (every 4th pixel): neutral b shift (raw C* < 5, 20 < L* < 90) as sum and count, chroma
-    of coloured pixels (raw C* > 15) out and raw sums, face hue shift (inner face box, raw C* > 8) sum and count."""
+    of coloured pixels (raw C* > 15) out and raw sums, face hue shift (inner face box, raw C* > 8) sum and count, face
+    L* change (inner face box) sum and count."""
     r = cv2.cvtColor(raw[::4, ::4].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
     o = cv2.cvtColor(np.clip(out[::4, ::4], 0, 1).astype(np.float32), cv2.COLOR_RGB2Lab)
     cr, co = np.hypot(r[..., 1], r[..., 2]), np.hypot(o[..., 1], o[..., 2])
     n = (cr < 5) & (r[..., 0] > 20) & (r[..., 0] < 90)
     c = cr > 15
-    s = [float((o[..., 2] - r[..., 2])[n].sum()), float(n.sum()), float(co[c].sum()), float(cr[c].sum()), 0.0, 0.0]
+    s = [float((o[..., 2] - r[..., 2])[n].sum()), float(n.sum()), float(co[c].sum()), float(cr[c].sum()), 0, 0, 0, 0]
     if face is not None:
         fx, fy, fw, fh = face
-        f = np.zeros(cr.shape, bool)
-        f[(fy + fh // 5) // 4: (fy + 4 * fh // 5) // 4, (fx + fw // 5) // 4: (fx + 4 * fw // 5) // 4] = True
-        f &= cr > 8
+        core = np.zeros(cr.shape, bool)
+        core[(fy + fh // 5) // 4: (fy + 4 * fh // 5) // 4, (fx + fw // 5) // 4: (fx + 4 * fw // 5) // 4] = True
+        f = core & (cr > 8)
         d = np.degrees(np.arctan2(o[..., 2], o[..., 1]) - np.arctan2(r[..., 2], r[..., 1]))
-        s[4:] = float(((d[f] + 180) % 360 - 180).sum()), float(f.sum())
+        s[4:] = (float(((d[f] + 180) % 360 - 180).sum()), float(f.sum()), float((o[..., 0] - r[..., 0])[core].sum()),
+                 float(core.sum()))
     return np.array(s)
+
+
+LAB_N = 8  # lab_stats' length
+
+
+class FaceProbe:
+    """Wraps MafTone's FaceTone: the gain its face lift applied this frame, as the mean linear luma of the face core
+    after over before (None without a face). `box` is set to the tracked face before each frame."""
+
+    def __init__(self, tone):
+        self.tone, self.box, self.gain = tone, None, None
+
+    def __call__(self, x, ctx):
+        y = self.tone(x, ctx)
+        self.gain = None
+        if self.box is not None:
+            fx, fy, fw, fh = self.box
+            sl = np.s_[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5]
+            before = float((chains.to_lin(x[sl]) @ chains.LUMA).mean())
+            if before > 1e-4:
+                self.gain = float((chains.to_lin(y[sl]) @ chains.LUMA).mean()) / before
+        return y
 
 
 def main():
@@ -120,6 +146,8 @@ def main():
                     "(PPR10K retoucher a/b/c, or fivek; the shipped net is c)")
     ap.add_argument("--strength", type=float, default=1.0, help="net strength S in [0, 2]: raw + S*(net - raw)")
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
+    ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
+                    "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
     ap.add_argument("--sat1", action="store_true", help="also write a version at saturation 1.0 (look color -2; "
                     "combines with --no-face and --no-svdlut into one version)")
     a = ap.parse_args()
@@ -152,7 +180,7 @@ def main():
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-face[+-][12])?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
     for f in out.iterdir():
         if old.fullmatch(f.name):
             f.unlink()
@@ -172,12 +200,14 @@ def main():
             sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
     # Variants: suffix -> (look, the chain sees faces, SVDLUT on, net). The flags below make one extra variant.
-    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1 + f"-net{a.model}" * (a.model != "c")
+    face_step = f"-face{a.face:+d}" if a.face else ""
+    look = {**({"color": -2} if a.sat1 else {}), **({"face": a.face} if a.face else {})} or None
+    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1 + face_step + f"-net{a.model}" * (a.model != "c")
              + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
     variants = {"": (None, True, True, None), **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur else {}),
-                **({plain: ({"color": -2} if a.sat1 else None, not a.no_face, not a.no_svdlut,
+                **({plain: (look, not a.no_face, not a.no_svdlut,
                             (a.model, a.strength, a.neutral) if net else None)} if plain else {})}
-    runs, sees_face, net_at = {}, {}, {}
+    runs, sees_face, net_at, probes = {}, {}, {}, {}
     for k, (look, face, svdlut, change) in variants.items():
         stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
         at = [i for i, s in enumerate(stages) if isinstance(s, chains.Model)]
@@ -186,9 +216,13 @@ def main():
             del stages[at[0]]
         elif change:
             stages[at[0]] = Net(*change)
+        for s in stages:
+            if isinstance(s, chains.MafTone):
+                s.face = FaceProbe(s.face)
+                probes[k] = s.face
         runs[k], sees_face[k], net_at[k] = stages, face, (at[0] if svdlut else None)
-    # per version: neutral b shift sum, count; chroma out, raw; face hue shift sum, count; the same after the net alone
-    lab = {k: np.zeros(12) for k in runs}
+    # per version: lab_stats sums for the whole chain, then for the net's output alone; face lift gain sum, count
+    lab = {k: np.zeros(2 * LAB_N + 2) for k in runs}
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
@@ -213,14 +247,18 @@ def main():
                 c0 = time.process_time()
                 after_net = None
                 for si, s in enumerate(stages):
+                    if k in probes:
+                        probes[k].box = tracker.face
                     x = s(x, ctx)
                     if si == net_at[k]:
                         after_net = x
                 t_cpu[k] += time.process_time() - c0
                 if j % 10 == 0:
-                    lab[k][:6] += lab_stats(rgb, x, tracker.face)
+                    lab[k][:LAB_N] += lab_stats(rgb, x, tracker.face)
                     if after_net is not None:
-                        lab[k][6:] += lab_stats(rgb, after_net, tracker.face)
+                        lab[k][LAB_N:2 * LAB_N] += lab_stats(rgb, after_net, tracker.face)
+                    if k in probes and probes[k].gain is not None:
+                        lab[k][-2:] += probes[k].gain, 1
                 pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
                 try:
                     encs[k].stdin.write(pair.tobytes())
@@ -250,12 +288,15 @@ def main():
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
     for k, w in lab.items():
-        for where, v in (("whole chain", w[:6]), ("net alone", w[6:])):
+        for where, v in (("whole chain", w[:LAB_N]), ("net alone", w[LAB_N:2 * LAB_N])):
             if where == "net alone" and net_at[k] is None:
                 continue
-            face = f"{v[4] / v[5]:+.1f} deg ({v[5]:.0f} px)" if v[5] else "no face"
+            face = (f"hue shift {v[4] / v[5]:+.1f} deg ({v[5]:.0f} px), L change {v[6] / max(v[7], 1):+.1f}"
+                    if v[5] and v[7] else "no face")
             print(f"lab {k or 'maf'}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
-                  f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face hue shift {face}")
+                  f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face {face}")
+        g = w[-2:]
+        print(f"lab {k or 'maf'}: face lift mean gain " + (f"x{g[0] / g[1]:.3f} ({g[1]:.0f} frames)" if g[1] else "n/a (no face)"))
     print(f"done: {n} frames ({with_face} with a tracked face), {len(runs)} chain(s), {len(stills)} stills; assumed: "
           f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private")
 
