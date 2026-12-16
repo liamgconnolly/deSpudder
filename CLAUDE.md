@@ -36,6 +36,8 @@ plans/                     closed round plans (R1, R2), kept for the record
   whole scene in normal light, not a flattering face in bad light. Lighting fixes are fine.
 - **No skin smoothing, beauty filters or face retouching, ever (Liam, 2026-12-16).**
 - **No webcam image in the repo.** Recordings and frames stay in the private data folder outside the tree.
+- **No whole-pipeline reference check exists yet** (the Linux replay harness is gone): stage tests only, until a
+  Windows replay check is built.
 - **Licensing:** keep GPL-3.0, upstream copyright and NOTICE; credit third-party models.
 
 ## Top-line reporting order

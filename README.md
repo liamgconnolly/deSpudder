@@ -152,8 +152,9 @@ What each needs:
 ## Roadmap
 
 - [x] All five nets compile and run on the Intel NPU through OpenVINO
-- [x] Windows virtual camera that an app can read
-- [x] GPU stages and net code free of the AMD and Linux layers
+- [x] Windows virtual camera that a test app can read
+- [x] AMD backend and Linux capture, output and packaging layers removed (tests, the reactions atlas lookup and
+      `bench/` are still Linux-bound)
 - [ ] Windows engine program: webcam in, GPU stages, nets, virtual camera out
 - [ ] Whole-pipeline replay check against the Python reference, on Windows
 - [ ] Measured frame rate, added power, latency and image quality on the laptop
