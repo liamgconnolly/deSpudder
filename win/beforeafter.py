@@ -1,9 +1,9 @@
 """Before/after look at one webcam take (plans: orchestrator Q1-PLAN rev 1). A CPU stand-in for the real engine: it
-shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
+shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT b | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--face N]
-        [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
+        [--model b|a|c|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
 Writes only to its own folder <data>\\results\\private\\<take>__<tag> (never committed, uploaded or shared; the tag is
 the extra version's suffix or "base", -blur, -only for --variant-only and the frame range, so earlier runs are kept):
@@ -15,8 +15,8 @@ the extra version's suffix or "base", -blur, -only for --variant-only and the fr
   beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut; a diagnostic, not a tuned
                                   look: the later stages were tuned with SVDLUT in front); with both flags, one video
                                   beforeafter-<take>-noface-nosvdlut.mp4 with both off
-  beforeafter-<take>-netb-s0.50-neutral.mp4  the same with the colour net changed: --model picks the SVDLUT checkpoint
-                                  (PPR10K retoucher a, b or c, or fivek; c ships), --strength S blends
+  beforeafter-<take>-netc-s0.50-neutral.mp4  the same with the colour net changed: --model picks the SVDLUT checkpoint
+                                  (PPR10K retoucher a, b or c, or fivek; b ships), --strength S blends
                                   raw + S*(net - raw), --neutral divides out the tint each frame's colour table gives a
                                   grey ramp; the suffix names only what differs from the shipped net, and these join
                                   the flags above in one video (not with --no-svdlut)
@@ -61,34 +61,8 @@ def encoder(path, w, h):
 
 
 FIVEK_SHA = "d4db6c5db125c271c71592c629375da92e4d6c975dbc5b8d637a3c66091bb6b1"  # bench/setup.sh
-NETS = {"c": "svdlut_ppr10k_c", "a": "svdlut_ppr10k_a", "b": "svdlut_ppr10k_b", "fivek": "svdlut_fivek"}
-
-
-class Net:
-    """The shipped chain's SVDLUT stage (chains.Model, same parameter smoothing) with another checkpoint, a strength
-    and an optional grey fix: the frame's colour table is evaluated on a grey ramp and each channel is scaled so the
-    ramp's output is grey on average. The ramp sits where nearly every pixel does in the bilateral grid (upstream's
-    integer x/y: only the last row and column differ)."""
-
-    def __init__(self, model, strength, neutral, ema=0.8):
-        import enhance_lut
-        import torch
-
-        self.torch, self.e = torch, enhance_lut.ENHANCERS[NETS[model]]()
-        self.strength, self.neutral, self.ema = strength, neutral, ema
-        g = torch.linspace(0.05, 0.95, 19)
-        self.ramp = torch.cat([g, g[-1:]]).expand(1, 3, 3, 20).contiguous()  # rows/col 0..18 are the plain position
-
-    def __call__(self, x, ctx):
-        torch, e = self.torch, self.e
-        t = torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None]
-        with torch.inference_mode():
-            p = e._smooth(e._predict(t), self.ema)
-            y = e._transform(t, p).clamp_(0, 1)[0].numpy().transpose(1, 2, 0)
-            if self.neutral:
-                grey = e._transform(self.ramp, p).clamp_(0, 1)[0, :, 0, :19].sum(1).numpy()  # per channel
-                y = np.clip(y * np.clip(grey.mean() / np.maximum(grey, 1e-6), 0.5, 2), 0, 1)  # bounded: a sane fix
-        return y if self.strength == 1 else x + self.strength * (y - x)  # 1: bit-exact with chains.Model
+NETS = {"a": "svdlut_ppr10k_a", "b": "svdlut_ppr10k_b", "c": "svdlut_ppr10k_c", "fivek": "svdlut_fivek"}
+SHIPPED = "b"  # bench/enhance_lut.SHIPPED_RETOUCHER (checked in main)
 
 
 def lab_stats(raw, out, face):
@@ -136,6 +110,8 @@ class FaceProbe:
 
 
 def main():
+    import enhance_lut
+    assert enhance_lut.SHIPPED_RETOUCHER == SHIPPED, "beforeafter.SHIPPED is out of date"
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("take")
     ap.add_argument("--start", type=int, default=0)
@@ -144,8 +120,8 @@ def main():
     ap.add_argument("--no-face", action="store_true", help="also write a version with no face-aimed processing (no face lift)")
     ap.add_argument("--no-svdlut", action="store_true", help="also write a version without the SVDLUT colour stage "
                     "(with --no-face: one version with both off)")
-    ap.add_argument("--model", choices=tuple(NETS), default="c", help="SVDLUT checkpoint for the extra version "
-                    "(PPR10K retoucher a/b/c, or fivek; the shipped net is c)")
+    ap.add_argument("--model", choices=tuple(NETS), default=SHIPPED, help="SVDLUT checkpoint for the extra "
+                    f"version (PPR10K retoucher a/b/c, or fivek; the shipped net is {SHIPPED})")
     ap.add_argument("--strength", type=float, default=1.0, help="net strength S in [0, 2]: raw + S*(net - raw)")
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
@@ -157,7 +133,7 @@ def main():
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
-    net = (a.model, a.strength, a.neutral) != ("c", 1.0, False)
+    net = (a.model, a.strength, a.neutral) != (SHIPPED, 1.0, False)
     if not 0 <= a.strength <= 2 or round(a.strength, 2) != a.strength:
         sys.exit("--strength must be in [0, 2] with at most 2 decimals (it names the output)")
     if net and a.no_svdlut:
@@ -195,7 +171,7 @@ def main():
         sys.exit(f"{cp.YUNET} missing (win\\fetch_models.py): without it no face is found and the face lift never runs")
     if any(w.startswith("(WARNING") for w in meta["assumed"]):
         sys.exit(f"the take's range is in doubt ({'; '.join(meta['assumed'])}): both halves would show wrong colours")
-    if net and a.model != "c":  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
+    if net and a.model != SHIPPED:  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
         from export_svdlut import CKPT_SHA, SVD
         from fetch_models import fetch
 
@@ -212,7 +188,7 @@ def main():
     # Variants: suffix -> (look, the chain sees faces, SVDLUT on, net). The flags below make one extra variant.
     face_step = f"-face{a.face:+d}" if a.face else ""
     look = {"face": a.face} if a.face else None
-    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != "c")
+    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != SHIPPED)
              + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
     variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
                 **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
@@ -239,7 +215,8 @@ def main():
             if not svdlut:
                 del stages[at[0]]
             elif change:
-                stages[at[0]] = Net(*change)
+                model, strength, neutral = change
+                stages[at[0]] = chains.Model(NETS[model], strength=strength, neutral=neutral)
             for s in stages:
                 if isinstance(s, chains.MafTone):
                     s.face = FaceProbe(s.face)

@@ -16,6 +16,8 @@
 //! segmentation_timing = "previous"  # "previous": a frame gets the previous segmentation's mask; "current": its own
 //! reactions = "off"         # "off" | "on"
 //! reactions_rate = 10       # integer 5 | 10 | 15 Hz while a hand is tracked; empty search stays at 2 Hz
+//! net_strength = 0          # the colour net's strength step -2..2: 0.5, 0.75, 1 (default), 1.25, 1.5
+//! net_neutral = "off"       # "off" | "on": scale the net's channels so greys stay grey
 //! ```
 //!
 //! A missing file or key means its default (0, "off", "", "full", "previous"). An unknown key, a non-integer step, a
@@ -25,7 +27,7 @@
 
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
-use cv_post::{Edge, LookParams, srgb_to_linear};
+use cv_post::{Edge, LookParams, NetMix, srgb_to_linear};
 use cv_pre::DenoiseParams;
 use half::f16;
 use serde::de::{DeserializeOwned, IntoDeserializer, value};
@@ -41,6 +43,8 @@ const ROOM: [f64; 5] = [0.45, 0.55, 0.669, 0.80, 1.0];
 const FACE: [f32; 5] = [0.40, 0.425, 0.45, 0.50, 0.55];
 /// Saturation by `color` step.
 const COLOR: [f32; 5] = [0.8, 0.9, 1.0, 1.1, 1.2];
+/// The colour net's strength by `net_strength` step: output = x + strength (net(x) - x).
+const NET_STRENGTH: [f32; 5] = [0.5, 0.75, 1.0, 1.25, 1.5];
 /// Unsharp amount by `sharpness` step.
 const SHARPNESS: [f32; 5] = [0.0, 0.3, 0.6, 0.8, 1.0];
 /// The anchor never darkens by more than this factor (it cannot bind at the default target: p95 <= 1).
@@ -156,6 +160,23 @@ impl Reactions {
     }
 }
 
+/// Whether the colour net's channels are scaled so a grey ramp stays grey (`cv_post::NetMix::neutral`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetNeutral {
+    #[default]
+    Off,
+    On,
+}
+impl NetNeutral {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
 /// Validated landmark rate, separate from the -2..2 look steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReactionsRate(u32);
@@ -219,6 +240,11 @@ pub struct Look {
     pub reactions: Reactions,
     #[serde(deserialize_with = "reactions_rate")]
     pub reactions_rate: ReactionsRate,
+    /// The colour net's strength.
+    #[serde(deserialize_with = "step")]
+    pub net_strength: i8,
+    #[serde(deserialize_with = "one_of")]
+    pub net_neutral: NetNeutral,
 }
 
 fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
@@ -300,6 +326,7 @@ impl Look {
             sharpen_amount: at(&SHARPNESS, self.sharpness),
             warmth: warmth_gains(self.warmth),
             edge: edge(self.edge),
+            net: NetMix { strength: at(&NET_STRENGTH, self.net_strength), neutral: self.net_neutral == NetNeutral::On },
         }
     }
 
@@ -318,7 +345,7 @@ impl fmt::Display for Look {
         write!(
             f,
             "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} edge {} segmentation {} \
-             segmentation_timing {} reactions {} reactions_rate {}",
+             segmentation_timing {} reactions {} reactions_rate {} net_strength {} net_neutral {}",
             self.room,
             self.face,
             self.color,
@@ -331,7 +358,9 @@ impl fmt::Display for Look {
             self.segmentation.name(),
             self.segmentation_timing.name(),
             self.reactions.name(),
-            self.reactions_rate.hz()
+            self.reactions_rate.hz(),
+            self.net_strength,
+            self.net_neutral.name()
         )?;
         if !self.background_image.as_os_str().is_empty() {
             write!(f, " image {}", self.background_image.display())?;
@@ -635,7 +664,7 @@ mod tests {
         assert_eq!(
             l.to_string(),
             "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 edge 0 segmentation full \
-             segmentation_timing previous reactions off reactions_rate 10"
+             segmentation_timing previous reactions off reactions_rate 10 net_strength 0 net_neutral off"
         );
         let bg = Look {
             background: BackgroundMode::Image,
@@ -649,7 +678,7 @@ mod tests {
         assert_eq!(
             bg.to_string(),
             "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 edge 2 segmentation light \
-             segmentation_timing current reactions off reactions_rate 10 image /b/c.cvbg"
+             segmentation_timing current reactions off reactions_rate 10 net_strength 0 net_neutral off image /b/c.cvbg"
         );
     }
 
@@ -713,6 +742,11 @@ mod tests {
         assert_eq!(face, [0.40, 0.425, 0.45, 0.50, 0.55]);
         let color: Vec<f32> = (-2..=2).map(|s| p(0, 0, s, 0).saturation).collect();
         assert_eq!(color, [0.8, 0.9, 1.0, 1.1, 1.2]);
+        let net: Vec<f32> = (-2..=2).map(|s| Look { net_strength: s, ..Look::default() }.params().net.strength).collect();
+        assert_eq!(net, [0.5, 0.75, 1.0, 1.25, 1.5]);
+        let on = Look::parse("net_neutral = \"on\"\nnet_strength = -1\n").unwrap();
+        assert_eq!(on.params().net, NetMix { strength: 0.75, neutral: true });
+        assert!(Look::parse("net_neutral = \"yes\"\n").is_err() && Look::parse("net_strength = 3\n").is_err());
         let sharp: Vec<f32> = (-2..=2).map(|s| p(0, 0, 0, s).sharpen_amount).collect();
         assert_eq!(sharp, [0.0, 0.3, 0.6, 0.8, 1.0]);
         assert!((-2..=2).all(|s| p(s, s, s, s).anchor_floor == 0.4));

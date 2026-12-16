@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 const NETS: [(&str, &str, f64); 5] = [
     // name, file, upstream cadence period (s)
     ("yunet", "yunet.onnx", 2.0 / 30.0),
-    ("svdlut", "svdlut_ppr10k_c_backbone.onnx", 1.0 / 30.0),
+    ("svdlut", "svdlut_ppr10k_b_backbone.onnx", 1.0 / 30.0),
     ("longpipe", "medium_matting_landscape.onnx", 1.0 / 30.0),
     ("palm", "palm_detection_mediapipe_2023feb.onnx", 0.5),
     ("landmarks", "handpose_estimation_mediapipe_2023feb.onnx", 0.1),

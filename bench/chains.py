@@ -448,6 +448,7 @@ LOOK = {
     "sharpness": (0.0, 0.3, 0.6, 0.8, 1.0),  # unsharp amount
     "warmth": (-0.07, -0.035, 0.0, 0.035, 0.07),  # white-balance tilt t: linear gains (1 + t, 1, 1 - t), see look_params
     # noise reduction, (a_max, k, b) per step, see denoise_params; the shipped step is the middle one
+    "net_strength": (0.5, 0.75, 1.0, 1.25, 1.5),  # the colour net's x + strength (net(x) - x), Model
     "denoise": ((0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)),
     "blur": (6.0, 9.0, 13.0, 19.0, 28.0),  # background blur (Light .. Strong): Gaussian sigma in 1080p pixels, background.py
     # the background's edge (Tighter .. Softer), (eps, r, lo, hi): the guided filter's eps and box radius (at 1/4
@@ -459,7 +460,7 @@ LOOK = {
 # `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light"); `segmentation_timing`: the mask
 # of the previous frame, warped to this one ("previous"), or the frame waits for its own ("current"): background.TIMING.
 LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light"),
-                "segmentation_timing": ("previous", "current")}
+                "segmentation_timing": ("previous", "current"), "net_neutral": ("off", "on")}
 LOOK_PATHS = ("background_image",)
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
 FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
@@ -505,7 +506,8 @@ def look_params(look=None):
         norm = float(LUMA[0]) * r + float(LUMA[1]) + float(LUMA[2]) * b
         gains = [r / norm, 1 / norm, b / norm]
     return dict(anchor_target=room, anchor_floor=ANCHOR_FLOOR, face_target=face, face_max_gain=max_gain,
-                saturation=look_value(look, "color"), sharpen_amount=look_value(look, "sharpness"), warmth_gains=gains)
+                saturation=look_value(look, "color"), sharpen_amount=look_value(look, "sharpness"), warmth_gains=gains,
+                net_strength=look_value(look, "net_strength"), net_neutral=look_value(look, "net_neutral") == "on")
 
 
 def denoise_params(look=None):
@@ -816,13 +818,20 @@ class Background:
 
 class Model:
     """A pretrained enhancer from enhance_lut.py. ema smooths the
-    predicted parameters of LUT/grid models across frames."""
+    predicted parameters of LUT/grid models across frames.
 
-    def __init__(self, name, ema=0.8):
+    For SVDLUT, `strength` blends x + strength (y - x) with the net's input x, and `neutral` first evaluates the frame's
+    colour table on a grey ramp and scales each channel (by 0.5 to 2) so the ramp's output is grey on average, then
+    clamps (the engine's cv_post::NetMix). The ramp sits where nearly every pixel does in the bilateral grid (upstream's
+    integer x/y: only the last row and column differ). Strength 1 without neutral is the plain net, bit for bit."""
+
+    def __init__(self, name, ema=0.8, strength=1.0, neutral=False):
         import torch
         self.torch = torch
         self.e = importlib.import_module("enhance_lut").ENHANCERS[name]()
-        self.ema = ema
+        self.ema, self.strength, self.neutral = ema, strength, neutral
+        g = torch.linspace(0.05, 0.95, 19)
+        self.ramp = torch.cat([g, g[-1:]]).expand(1, 3, 3, 20).contiguous()  # rows/col 0..18 are the plain position
 
     def __call__(self, x, ctx):
         taps = ctx.get("taps")
@@ -831,13 +840,22 @@ class Model:
             if taps is not None and hasattr(self.e, "backbone"):  # SVDLUT: the tensor the backbone sees
                 an = importlib.import_module("enhance_lut")._analysis(t, self.e.size, self.e.antialias)
                 taps["svdlut_an224"] = an[0].permute(1, 2, 0).numpy()
-            y = self.e(t, ema=self.ema)
-        return y[0].numpy().transpose(1, 2, 0)
+            if not self.neutral:
+                y = self.e(t, ema=self.ema)[0].numpy().transpose(1, 2, 0)
+            else:
+                e = self.e
+                p = e._smooth(e._predict(t), self.ema)
+                y = e._transform(t, p).clamp_(0, 1)[0].numpy().transpose(1, 2, 0)
+                grey = e._transform(self.ramp, p).clamp_(0, 1)[0, :, 0, :19].sum(1).numpy()  # per channel
+                y = np.clip(y * np.clip(grey.mean() / np.maximum(grey, 1e-6), 0.5, 2), 0, 1)
+        return y if self.strength == 1 else x + np.float32(self.strength) * (y - x)
 
 
-def SVDLUT_SHIPPED():
-    """SVDLUT PPR10K with the shipped retoucher (`enhance_lut.SVDLUT_SHIPPED`)."""
-    return Model(importlib.import_module("enhance_lut").SVDLUT_SHIPPED)
+def SVDLUT_SHIPPED(look=None):
+    """SVDLUT PPR10K with the shipped retoucher (`enhance_lut.SVDLUT_SHIPPED`) under the look's net strength and
+    neutral."""
+    return Model(importlib.import_module("enhance_lut").SVDLUT_SHIPPED, strength=look_value(look, "net_strength"),
+                 neutral=look_value(look, "net_neutral") == "on")
 
 
 SHIPPED_CHAIN = "14_maf"
@@ -849,11 +867,11 @@ CHAINS = {  # name -> (camera configuration clip, stage factories, caption)
     "2_cam_flat": ("tuned_flat", [], "tuned + contrast 22, sat 54"),
     "2b_cam_slow": ("slow_flat", [], "flat, dynamic fps on (camera's long exposure)"),
     SHIPPED_CHAIN: ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, MafTone, ShadowToe, AdaptiveSharpen],
-                    "SVDLUT c | anchor | face-only lift | sat 1.0"),
+                    "SVDLUT b | anchor | face-only lift | sat 1.0"),
 }
 
 
-LOOK_STAGES = (AdaptiveDenoise, MafTone, AdaptiveSharpen)  # the stages that take the look
+LOOK_STAGES = (AdaptiveDenoise, SVDLUT_SHIPPED, MafTone, AdaptiveSharpen)  # the stages that take the look
 
 
 def build_stages(name, look=None):

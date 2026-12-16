@@ -182,6 +182,6 @@ ENHANCERS: dict[str, Callable[[], Enhancer]] = {
 
 # The PPR10K retoucher the engine ships: the shipped chain (chains.SHIPPED_CHAIN), net_ref.Svdlut, the backbone ONNX
 # export (win/export_svdlut.py) and the heads export (bench/export_heads.py) all read it from here.
-SHIPPED_RETOUCHER = "c"
+SHIPPED_RETOUCHER = "b"  # Liam's pick by eye in low light (Q2, 2026-12-16); upstream shipped c
 SVDLUT_SHIPPED = f"svdlut_ppr10k_{SHIPPED_RETOUCHER}"
 SVDLUT_SHIPPED_CKPT = _ppr10k_ckpt(SHIPPED_RETOUCHER)

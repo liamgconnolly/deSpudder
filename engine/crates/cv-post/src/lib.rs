@@ -104,6 +104,24 @@ pub struct LookParams {
     pub warmth: [f32; 3],
     /// The background matte's edge.
     pub edge: Edge,
+    /// How the colour net's output is used.
+    pub net: NetMix,
+}
+
+/// How the colour net's (SVDLUT's) output is used (`look.toml` `net_strength`, `net_neutral`; bench/chains.py
+/// `Model`): with `neutral`, each channel is scaled (by 0.5 to 2) so the frame's table keeps a grey ramp grey on
+/// average, then clamped; the result is blended as `x + strength (y - x)` with the net's input `x`. The default
+/// (strength 1, no neutral) is bit-identical to the plain net.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetMix {
+    pub strength: f32,
+    pub neutral: bool,
+}
+
+impl Default for NetMix {
+    fn default() -> NetMix {
+        NetMix { strength: 1.0, neutral: false }
+    }
 }
 
 /// The background matte's edge (`look.toml` `edge`, Tighter -2 .. Softer 2): GuideAB's eps and box radius at 480x270
@@ -134,6 +152,7 @@ impl Default for LookParams {
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
             edge: Edge::default(),
+            net: NetMix::default(),
         }
     }
 }
@@ -366,7 +385,7 @@ impl PostChain {
         p: &PostParams,
     ) -> Result<(Option<Plan>, [Option<MaskBuild>; FACE_SLOTS], [Option<FaceSlot>; FACE_SLOTS])> {
         check_size(input, WIDTH, HEIGHT)?;
-        self.tables.set(p.gtab, p.ltab, p.bias)?;
+        self.tables.set(p.gtab, p.ltab, p.bias, self.look.net)?;
         self.timings = PostTimings::default();
         // The background's CPU half (fallible: the hand-off's checks, the images at its mode change).
         let plan = match &p.background {

@@ -8,7 +8,7 @@ use common::{Golden, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
     Edge, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState,
-    ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
+    ShadowToe, Sharpen, SvdlutApply, NetMix, WIDTH, face_fade,
 };
 
 const TAKE: &str = "20261206-145214";
@@ -30,6 +30,7 @@ fn fixture_look(g: &Golden) -> LookParams {
         sharpen_amount: f("sharpen_amount") as f32,
         warmth: [0, 1, 2].map(|i| w[i].as_f64().unwrap() as f32),
         edge: Edge::default(),
+        net: NetMix::default(), // shortcut: the look fixture predates net_strength/net_neutral; W1 re-renders it with them
     };
     // Guards the fixture itself: every tunable is away from the default.
     let d = LookParams::default();
@@ -78,7 +79,7 @@ fn look_stages_match_golden() {
         let stage = |img: &cv_gpu::Image, golden: &str| psnr(&download_rgb(&gpu, img).unwrap(), &g.spatial(f, golden));
         let input = |name: &str| upload_rgb(&gpu, &g.spatial(f, name), w, h).unwrap();
         let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
-        let db_svd = stage(svdlut.run(&gpu, &input("pre"), gtab, ltab, bias).unwrap(), "svdlut");
+        let db_svd = stage(svdlut.run(&gpu, &input("pre"), gtab, ltab, bias, NetMix::default()).unwrap(), "svdlut");
         let db_tone = stage(
             tone.run(&gpu, &input("svdlut"), faces[f], opt(lg[f]).unwrap_or(0.0), exposure[f] as f32).unwrap(),
             "facetone",

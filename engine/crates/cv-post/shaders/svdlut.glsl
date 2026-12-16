@@ -14,6 +14,7 @@ const int GV = 17;   // gtab vertices
 // Written by SvdlutTables::set (src/svdlut.rs).
 layout(binding = SVDLUT_TABLES, std430) readonly buffer Tables {
     vec4 bias;                      // (b0, b1, b2, 0)
+    vec4 mixp;                      // (neutral gain r, g, b, strength): (1, 1, 1, 1) is the plain net
     vec4 lt[3 * LV * LV];           // ltab as [pair][v][u] -> (c0, c1, c2, 0)
     float gt[3 * 3 * GV * GV];      // gtab as [c][k][v][u], torch's layout
 } t;
@@ -57,5 +58,8 @@ vec3 svdlut(ivec2 p, vec3 x, uint w, uint h) {
     vec3 lut = lut_pair(0, img.r, img.g) + lut_pair(1, img.r, img.b) + lut_pair(2, img.g, img.b);
 
     vec3 o = g0 + (gx + gy) + lut + t.bias.xyz;
-    return px16(clamp(o, 0.0, 1.0)).rgb;
+    // Gains of exactly 1 and a strength of exactly 1 leave the plain net's value bit for bit.
+    vec3 y = clamp(clamp(o, 0.0, 1.0) * t.mixp.rgb, 0.0, 1.0);
+    if (t.mixp.w != 1.0) y = x + t.mixp.w * (y - x);
+    return px16(y).rgb;
 }

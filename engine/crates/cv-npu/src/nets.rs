@@ -86,7 +86,7 @@ pub struct Nets {
 
 /// The prepared files, and YuNet's outputs in graph order (its keypoints, last, are not read).
 const YUNET: &str = "yunet.u8.640x640.onnx";
-const BACKBONE: &str = "svdlut_ppr10k_c_backbone.u8.onnx";
+const BACKBONE: &str = "svdlut_ppr10k_b_backbone.u8.onnx";
 const SEG: &str = "medium_matting_landscape.u8.onnx";
 const PALM: &str = "palm_detection_mediapipe_2023feb.u8.onnx";
 const LANDMARKS: &str = "handpose_estimation_mediapipe_2023feb.u8.onnx";

@@ -29,7 +29,7 @@ from fetch_models import MODELS, models_dir, sha256  # noqa: E402
 # (seg_eval); palm and landmarks u8 / 255, NHWC (gestures).
 NETS = {
     "yunet.onnx": (None, "NCHW"),
-    "svdlut_ppr10k_c_backbone.onnx": (255.0, "NCHW"),
+    "svdlut_ppr10k_b_backbone.onnx": (255.0, "NCHW"),
     "medium_matting_landscape.onnx": (255.0, "NCHW"),
     "palm_detection_mediapipe_2023feb.onnx": (255.0, "NHWC"),
     "handpose_estimation_mediapipe_2023feb.onnx": (255.0, "NHWC"),
