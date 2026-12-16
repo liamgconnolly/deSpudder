@@ -1,6 +1,6 @@
 """Export the shipped SVDLUT backbone (ResNet-18 of PPR10K retoucher enhance_lut.SHIPPED_RETOUCHER, fc = Identity)
-to ONNX for OpenVINO: input `x` float32 [1,3,224,224] (oracle.analysis224 of the pre-chain output, NCHW),
-output `features` float32 [1,512]. Heads, EMA and the LUT stay on the host (oracle.Svdlut).
+to ONNX for OpenVINO: input `x` float32 [1,3,224,224] (bench/net_ref.analysis224 of the pre-chain output, NCHW),
+output `features` float32 [1,512]. Heads, EMA and the LUT stay on the host (net_ref.Svdlut, cv_npu::Svdlut).
 
     python win\\export_svdlut.py [DEST]      DEST defaults to <data>\\models: DESPUDDER_DATA, else %USERPROFILE%\\Projects\\deSpudder
 

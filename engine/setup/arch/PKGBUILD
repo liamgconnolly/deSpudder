@@ -17,9 +17,8 @@ depends=(
   'libcap'              # setcap, run by the install scriptlet
   'libdrm'
   'libva'               # VA-API JPEG decode (libva, libva-drm)
-  'mesa'                # radeonsi_drv_video.so, the VA driver for VCN
+  'mesa'                # Mesa's VA-API drivers
   'vulkan-icd-loader'   # libvulkan, loaded at runtime
-  'vulkan-radeon'       # RADV
   'kmod'                # modinfo and modprobe, for clearvideo-setup-camera
   'python>=3.11'        # the tray (tomllib)
   'python-gobject'      # the tray

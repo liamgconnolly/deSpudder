@@ -4,7 +4,7 @@
 //!
 //! [`init`] must run first thing in `main`, while the process is single-threaded: it takes the socket address out of
 //! the environment, so no child process (ffmpeg, vainfo, ...) inherits it and talks to systemd as the service. The
-//! sends come much later, after Vulkan and XRT have started threads, where unsetting a variable would race their
+//! sends come much later, after Vulkan and OpenVINO have started threads, where unsetting a variable would race their
 //! `getenv`; so they use the address `init` kept.
 
 use std::ffi::{OsStr, OsString};
@@ -28,7 +28,7 @@ pub fn init() {
         let socket = std::env::var_os("NOTIFY_SOCKET");
         if socket.is_some() {
             // SAFETY: `init` runs first in `main`, before the process starts any thread (it is called before argument
-            // parsing, Vulkan, XRT or the writer threads), so nothing can read the environment concurrently.
+            // parsing, Vulkan, OpenVINO or the writer threads), so nothing can read the environment concurrently.
             unsafe { std::env::remove_var("NOTIFY_SOCKET") };
         }
         socket.filter(|s| !s.is_empty())

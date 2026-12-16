@@ -13,7 +13,7 @@ engine/crates/cv-camera    webcam capture (V4L2, Linux)            -> needs a Wi
 engine/crates/cv-gpu       Vulkan + VA-API decode/convert (RADV)    -> Vulkan should carry to Arc; VA-API is Linux only
 engine/crates/cv-pre       GPU pre-processing: deblock, denoise, optical flow
 engine/crates/cv-post      GPU finishing: colour LUTs, face lighting, sharpen, background, reactions
-engine/crates/cv-npu       the nets: being rewritten on OpenVINO (Intel NPU); still calls the removed AMD shim
+engine/crates/cv-npu      the five nets on OpenVINO (Intel NPU): Nets::open, Nets::run, float decoders
 engine/crates/cv-output    v4l2loopback output (Linux)              -> needs a Windows camera output
 engine/setup/              Arch packaging, systemd unit, loopback installer (Linux)
 bench/                     Python prototype of the whole pipeline: the reference the engine must match stage by stage

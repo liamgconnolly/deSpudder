@@ -22,9 +22,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Publish the camera on the loopback device while an application is reading it. The NPU build is the one
-    /// present at start (the user's ./build-npu.sh install, else the package's); a newer one is used from the next
-    /// restart.
+    /// Publish the camera on the loopback device while an application is reading it. The nets are the prepared
+    /// models present at start (`cv_npu::models_dir`); newer ones are used from the next restart.
     Run {
         /// Record per-frame timings and scalars (sigma, nlf/rej, face box and detection, face-core median, log
         /// gain, toe black point, tables) to this JSONL file, plus a summary line (after a 60-frame warm-up) when
@@ -52,10 +51,10 @@ enum Command {
         look: Option<PathBuf>,
         /// Debugging: also write the engine's person-segmentation inputs, the masks computed from them and the
         /// pre-chain outputs they came from into this directory (with a background mode in --look), to check them
-        /// against cv2 and the NPU's integer oracle.
+        /// against cv2 and the fp32 Longpipe.
         #[arg(long, value_name = "DIR")]
         dump_seg: Option<PathBuf>,
-        /// Debugging: sampled pre outputs and hand inputs for the integer parity driver.
+        /// Debugging: sampled pre outputs and hand inputs for the parity driver.
         #[arg(long, value_name = "DIR")]
         dump_hands: Option<PathBuf>,
         /// With --dump-seg: only the first N frames (default: all).

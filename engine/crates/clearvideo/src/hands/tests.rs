@@ -668,3 +668,48 @@ fn recorded_take_replays_events_decoders_and_next_roi_coefficients() {
         "replayed {next} samples: {events} events, {coeff_count} coefficients ({coeff_differences} differ by one Q16 LSB)"
     );
 }
+
+/// The palm and landmark decoders against bench/gestures.py on the synthetic outputs of cv-npu's
+/// `tests/decoder_ref.py` (`$CV_NPU_REF`; skipped without it).
+#[test]
+fn decoders_match_bench_on_synthetic_outputs() {
+    use std::{fs, path::PathBuf};
+    let Some(dir) = std::env::var_os("CV_NPU_REF").map(PathBuf::from) else {
+        eprintln!("SKIP: set CV_NPU_REF to a directory written by cv-npu's tests/decoder_ref.py");
+        return;
+    };
+    let read = |name: &str| fs::read(dir.join(format!("{name}.bin"))).unwrap();
+    let f32s = |name: &str| read(name).as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect::<Vec<_>>();
+    let refs: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("ref.json")).unwrap()).unwrap();
+    let coeffs: HandCoeffs = serde_json::from_value(refs["palm_coeffs"].clone()).unwrap();
+    assert_eq!(coeffs, palm_coeffs(1920, 1080));
+    let (boxes, logits) = (f32s("palm_boxes"), f32s("palm_logits"));
+    let mut palm_err = 0f64;
+    for (case, want) in refs["palms"].as_array().unwrap().iter().enumerate() {
+        let want: Vec<Vec<f64>> = serde_json::from_value(want.clone()).unwrap();
+        let b: &[[f32; 18]; 2016] = boxes[case * 2016 * 18..][..2016 * 18].as_chunks::<18>().0.try_into().unwrap();
+        let l: &[f32; 2016] = logits[case * 2016..][..2016].try_into().unwrap();
+        let ours: Vec<_> = decode_palms(b, l, coeffs).into_iter().flatten().collect();
+        assert_eq!(ours.len(), want.len(), "palm case {case}");
+        for (o, w) in ours.iter().zip(&want) {
+            let o: Vec<f64> = o.bbox.iter().chain(o.keypoints.as_flattened()).chain([&o.score]).copied().collect();
+            palm_err = o.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(palm_err, f64::max);
+        }
+    }
+    let (raw, presence) = (f32s("lm_raw"), f32s("lm_presence"));
+    let lm_coeffs: Vec<i32> = read("lm_coeffs").as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
+    let mut hand_err = 0f64;
+    for (case, want) in refs["hands"].as_array().unwrap().iter().enumerate() {
+        let want: Vec<f64> = serde_json::from_value(want.clone()).unwrap();
+        let c = &lm_coeffs[case * 6..][..6];
+        let h = decode_landmarks(
+            raw[case * 63..][..63].try_into().unwrap(),
+            presence[case],
+            [[c[0], c[1], c[2]], [c[3], c[4], c[5]]],
+        );
+        let ours: Vec<f64> = h.points.as_flattened().iter().chain([&h.presence]).copied().collect();
+        hand_err = ours.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(hand_err, f64::max);
+    }
+    println!("palm decode max abs diff {palm_err:.2e}, landmark decode {hand_err:.2e} (1080p px)");
+    assert!(palm_err <= 1e-9 && hand_err <= 1e-9);
+}
