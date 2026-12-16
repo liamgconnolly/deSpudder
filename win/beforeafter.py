@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchwin  # noqa: E402  (paths, stubs, private-folder guard; before any bench module)
 
 os.environ.setdefault("CLEARVIDEO_WEIGHTS", str(benchwin.MODELS / "weights"))
+import camera_probe as cp  # noqa: E402
 import chains  # noqa: E402
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -61,6 +62,12 @@ def main():
     n = stop - a.start
     if n < 1:
         sys.exit("no frames in that range")
+    # bench looks for YuNet under its own (redirected) home; fetch_models.py puts it in <data>\models (as take_stats.py)
+    cp.YUNET = benchwin.MODELS / "yunet.onnx"
+    if not cp.YUNET.exists():
+        sys.exit(f"{cp.YUNET} missing (win\\fetch_models.py): without it no face is found and the face lift never runs")
+    if any(w.startswith("(WARNING") for w in meta["assumed"]):
+        sys.exit(f"the take's range is in doubt ({'; '.join(meta['assumed'])}): both halves would show wrong colours")
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
@@ -81,6 +88,7 @@ def main():
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
     tracker = chains.FaceTracker()
+    with_face = 0
     t_cpu, t0 = dict.fromkeys(runs, 0.0), time.perf_counter()
     done = False
     try:
@@ -90,6 +98,7 @@ def main():
             if j % chains.FACE_EVERY == 0:
                 tracker.observe(chains.faces_of(rgb))
             tracker.settle()
+            with_face += tracker.face is not None
             for k, stages in runs.items():
                 ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
                 x = rgb.astype(np.float32) / 255
@@ -125,7 +134,8 @@ def main():
                 p.unlink(missing_ok=True)
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
-    print(f"done: {n} frames, {len(runs)} chain(s), {len(stills)} stills, outputs in <data>\\results\\private")
+    print(f"done: {n} frames ({with_face} with a tracked face), {len(runs)} chain(s), {len(stills)} stills; assumed: "
+          f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private")
 
 
 if __name__ == "__main__":
