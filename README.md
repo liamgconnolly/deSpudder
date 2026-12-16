@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/logo.svg" width="160" alt="deSpudder logo: a happy pixel-art potato hopping out of a webcam">
+<img src="docs/logo.svg" width="160" alt="deSpudder logo: a floating white glove pulling a pixel-art potato out of a webcam">
 
 # deSpudder
 
