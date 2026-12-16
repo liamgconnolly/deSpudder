@@ -1,6 +1,6 @@
 [project]
-# Round 1 Python side: bench/ reference code (H3 agreement, brightness and noise stats), the SVDLUT ONNX export and
-# the Python cross-check of H1/H2. Run with uv only: see README.md.
+# Windows Python side: OpenVINO and benchmark_app (Step 0), bench/ reference code (H3 agreement, brightness and noise
+# stats), the SVDLUT ONNX export and the Python cross-check of H2. Run with uv only: see README.md.
 name = "despudder-win"
 version = "0.1.0"
 requires-python = "==3.12.*"

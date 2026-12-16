@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-import benchwin  # first: stubs and data paths
+import benchwin  # first: data paths
 import cv2
 import numpy as np
 

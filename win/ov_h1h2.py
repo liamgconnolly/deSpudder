@@ -1,14 +1,10 @@
-"""Round 1 H1 and H2 on OpenVINO (plans/R1-PLAN.md).
+"""Round 1 H2 on OpenVINO (plans/R1-PLAN.md); H1 is ovbench's (the run of record).
 
-    python win\\ov_h1h2.py h1 [--device NPU] [--nets yunet,svdlut,longpipe,palm,landmarks]
     python win\\ov_h1h2.py h2 --clip <take.nv12> --seconds 300 [--device NPU] [--nets ...]
     python win\\ov_h1h2.py h2 --clip <take.nv12> --seconds 120 --hands      (phase B: p99 from the hands' entry)
     python win\\ov_h1h2.py h2 --clip <rec> --seconds 300 --device CPU --no-pace --dump-inputs <dir>
         (the schedule and inputs the Rust harness replays: its JSON's per_frame lists the nets due on each frame)
 
-H1, per net: cold compile (its cache dir deleted first) and the first inference after it, warm-cache compile and its
-first inference, then 100 warm-up + 1000 timed runs back to back and 300 runs paced at the net's cadence: median and
-p99 ms, EXECUTION_DEVICES, process CPU time / wall time.
 H2: the recording replayed at its own timestamps (looped to --seconds). Each frame runs the nets due at upstream's
 cadences (YuNet every 2nd frame, SVDLUT and Longpipe every frame, palm and landmarks as gestures.Tracker plans them)
 from this one thread; the timed window is submit of the first request to the last result (queue wait included).
@@ -19,7 +15,6 @@ NOT RUN or does not compile. Numbers only go to <data>/results.
 """
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -42,7 +37,6 @@ FILES = {
     "palm": G.PALM_FILE,
     "landmarks": G.HAND_FILE,
 }
-PERIOD_S = {"yunet": 2 / 30, "svdlut": 1 / 30, "longpipe": 1 / 30, "palm": 0.5, "landmarks": 0.1}  # upstream cadences
 FPS = 30
 
 
@@ -53,13 +47,6 @@ def stats(ms) -> dict:
     return {"n": int(a.size), "median": float(np.median(a)), "p99": float(np.percentile(a, 99)), "max": float(a.max())}
 
 
-def random_input(compiled, rng):
-    port = compiled.inputs[0]
-    shape = list(port.get_partial_shape().to_shape())
-    scale = 255.0 if shape == [1, 3, 640, 640] else 1.0  # YuNet takes 0-255; the rest 0-1
-    return rng.random(shape, dtype=np.float32) * scale
-
-
 def high_res_timer() -> str:
     """Python 3.11+ sleeps with a high-resolution waitable timer on Windows; timeBeginPeriod(1) as well, recorded."""
     if sys.platform == "win32":
@@ -68,68 +55,6 @@ def high_res_timer() -> str:
         ok = ctypes.windll.winmm.timeBeginPeriod(1) == 0
         return f"python {sys.version.split()[0]}, timeBeginPeriod(1) {'ok' if ok else 'failed'}"
     return f"python {sys.version.split()[0]}"
-
-
-def h1(args) -> dict:
-    rng = np.random.default_rng(0)
-    out = {"failed": []}
-    for net in args.nets:
-        model = benchwin.MODELS / FILES[net]
-        if not model.exists():
-            print(f"{net}: NOT RUN ({model} missing)")
-            out[net] = {"error": "model missing"}
-            out["failed"].append(net)
-            continue
-        cache = benchwin.DATA / "ov-cache" / f"{net}-{args.device}"
-        shutil.rmtree(cache, ignore_errors=True)
-        r = {}
-        try:
-            t = time.perf_counter()
-            c = compile_model(model, args.device, cache)
-            r["cold_compile_ms"] = (time.perf_counter() - t) * 1e3
-        except Exception as e:  # a net that will not compile is a result, not a crash
-            print(f"{net}: COMPILE FAILED on {args.device}: {e}")
-            out[net] = {"error": f"compile failed: {e}"}
-            out["failed"].append(net)
-            continue
-        x = random_input(c, rng)
-        req = c.create_infer_request()
-        t = time.perf_counter()
-        req.infer({0: x})
-        r["first_infer_cold_ms"] = (time.perf_counter() - t) * 1e3
-        del req, c
-        t = time.perf_counter()
-        c = compile_model(model, args.device, cache)
-        r["warm_cache_compile_ms"] = (time.perf_counter() - t) * 1e3
-        r["execution_devices"] = execution_devices(c)
-        req = c.create_infer_request()
-        t = time.perf_counter()
-        req.infer({0: x})
-        r["first_infer_warm_ms"] = (time.perf_counter() - t) * 1e3
-        for _ in range(100):
-            req.infer({0: x})
-        ms, c0, w0 = [], time.process_time(), time.perf_counter()
-        for _ in range(1000):
-            t = time.perf_counter_ns()
-            req.infer({0: x})
-            ms.append((time.perf_counter_ns() - t) / 1e6)
-        r["back_to_back"] = stats(ms) | {"cpu_pct": 100 * (time.process_time() - c0) / (time.perf_counter() - w0)}
-        period = PERIOD_S[net]
-        ms, c0, w0 = [], time.process_time(), time.perf_counter()
-        next_t = time.perf_counter()
-        for _ in range(300):
-            next_t += period
-            t = time.perf_counter_ns()
-            req.infer({0: x})
-            ms.append((time.perf_counter_ns() - t) / 1e6)
-            time.sleep(max(0.0, next_t - time.perf_counter()))
-        r["paced"] = stats(ms) | {"period_ms": period * 1e3,
-                                  "cpu_pct": 100 * (time.process_time() - c0) / (time.perf_counter() - w0)}
-        out[net] = r
-        print(f"{net:10s} {args.device}: cold {r['cold_compile_ms']:.0f} ms, back-to-back median "
-              f"{r['back_to_back']['median']:.2f} p99 {r['back_to_back']['p99']:.2f}, paced median "
-              f"{r['paced']['median']:.2f} p99 {r['paced']['p99']:.2f} ms  [{', '.join(r['execution_devices'])}]")
-    return out
 
 
 def decode_clip(clip: Path):
@@ -314,7 +239,7 @@ def h2(args) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["h1", "h2"])
+    ap.add_argument("mode", choices=["h2"])
     ap.add_argument("--device", default="NPU")
     ap.add_argument("--nets", default="yunet,svdlut,longpipe,palm,landmarks")
     ap.add_argument("--clip", type=Path)
@@ -335,7 +260,7 @@ def main() -> int:
             "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if args.mode == "h2":
         meta |= {"clip": args.clip.name, "seconds": args.seconds, "hands": args.hands}
-    res = (h1 if args.mode == "h1" else h2)(args)
+    res = h2(args)
     failed = res.pop("failed")  # requested nets NOT RUN or not compiled: the plan's early stop, exit 1
     out = benchwin.DATA / "results" / f"{args.mode}-{args.device}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
