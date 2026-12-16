@@ -348,6 +348,9 @@ fn load_schedule(path: &Path, seconds: Option<f64>, rate: Option<f64>) -> Res<Ve
     // until the time is filled, so a run is never shorter than asked. The per-frame plan is what matters.
     let step = if t.len() > 1 { (t[t.len() - 1] - t[0]) / (t.len() as i64 - 1) } else { 33_333_333 };
     let pass = t.last().copied().unwrap_or(0) - t.first().copied().unwrap_or(0) + step;
+    if frames.is_empty() || (rate.is_none() && pass <= 0) {
+        return Err("schedule has no frames or no increasing t_ns".into());
+    }
     let mut out = vec![];
     for i in 0.. {
         let (k, j) = (i / frames.len().max(1), i % frames.len().max(1));
@@ -459,6 +462,9 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
         }
         reqs.insert(n.name, v);
         compiled_keep.push(c);
+    }
+    if !a.no_infer && reqs.is_empty() {
+        return Err("no net is ready to run (see the lines above): nothing measured".into());
     }
     let mut ms = Vec::with_capacity(schedule.len());
     let mut ran: Vec<Vec<&str>> = Vec::with_capacity(schedule.len());
