@@ -328,6 +328,11 @@ from vcamsrc.log, the run JSON and consume's JSON:
 opened on the app's device too); only the misc flags do. "stream stopped" reports how many samples went out before the
 GPU copy was known done (the wait is bounded at 10 ms).
 
+To find where a latency tail comes from: "stream stopped" also gives the median, p99 and max time from the engine's
+stamp to the hand-over to Frame Server, and consume's JSON adds `read_wait_p99_ms` (time blocked in ReadSample) and
+`app_work_p99_ms` (consume's own time between frames). A large `engine_to_app_p99_ms` with a small hand-over p99
+points at Frame Server or the app side, not the source.
+
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
 

@@ -585,6 +585,8 @@ struct Transport {
     /// gpu_done's event (own allocator only; auto-reset, made on first use) and how many copies it gave up waiting on.
     done_evt: HANDLE,
     done_late: u64,
+    /// Per sample sent: engine stamp to the sample's hand-over to Frame Server (100 ns), for the stop line's tail.
+    sent_lat: Vec<i64>,
     /// The ring could not be opened on the sample's device (another adapter?): use the CPU copy for this stream.
     gpu_off: bool,
 }
@@ -670,7 +672,7 @@ impl Transport {
             // The Transport owns the handles and view from here.
             g.0.clear();
             g.1 = None;
-            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, done_evt: HANDLE::default(), done_late: 0, gpu_off: false };
+            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, done_evt: HANDLE::default(), done_late: 0, gpu_off: false, sent_lat: vec![] };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
             h.width.store(W, Ordering::Relaxed);
@@ -971,12 +973,18 @@ impl MediaStream {
         if let Some(t) = st.transport.take() {
             let h = t.hdr();
             log(&format!(
-                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}{}",
+                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}; engine stamp to hand-over to Frame Server {}{}",
                 h.read_count.load(Ordering::Relaxed),
                 h.gpu_samples.load(Ordering::Relaxed),
                 h.cpu_samples.load(Ordering::Relaxed),
                 st.requests,
                 h.write_seq.load(Ordering::Relaxed),
+                {
+                    let mut v = t.sent_lat.clone();
+                    v.sort_unstable();
+                    let at = |q: usize| v[(v.len() * q / 100).min(v.len() - 1)] as f64 / 1e4;
+                    if v.is_empty() { "n/a".to_string() } else { format!("median {:.2} ms, p99 {:.2} ms, max {:.2} ms", at(50), at(99), at(100)) }
+                },
                 if own { format!(", sent before the GPU copy was known done {}", t.done_late) } else { String::new() }
             ));
             drop(t);
@@ -1459,6 +1467,9 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
             sample.SetUnknown(&MFSampleExtension_Token, tok)?;
         }
         sh.queue.QueueEventParamUnk(MEMediaSample.0 as u32, &GUID::zeroed(), S_OK, &sample)?;
+        if t.sent_lat.len() < 1_000_000 {
+            t.sent_lat.push(MFGetSystemTime() - time);
+        }
         let h = t.hdr();
         h.read_count.fetch_add(1, Ordering::Release);
         h.last_read_time.store(time, Ordering::Release);
