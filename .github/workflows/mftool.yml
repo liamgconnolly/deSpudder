@@ -18,10 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      # Flat artifact: every file at the top, as the README recipes expect.
+      - run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/*.exe, target/release/*.dll, *.ps1 dist -ErrorAction SilentlyContinue
+        shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.tool }}
-          path: |
-            win/${{ matrix.tool }}/target/release/*.exe
-            win/${{ matrix.tool }}/target/release/*.dll
-            win/${{ matrix.tool }}/*.ps1
+          path: win/${{ matrix.tool }}/dist/*

@@ -31,7 +31,6 @@ mod win {
     use vcamsrc::keyed_acquire;
     use vcamsrc::proto::*;
     use vcamsrc::sec::{Sa, current_user_sid};
-    use windows::Win32::Devices::Properties::*;
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D11::*;
@@ -232,17 +231,7 @@ mod win {
             cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
-            let prop = |pid: u32, ty: DEVPROPTYPE, data: &[u8]| {
-                let key = DEVPROPKEY { fmtid: GUID::from_u128(ATTR_BASE), pid };
-                if let Err(e) = cam.AddProperty(&key, ty, data) {
-                    eprintln!("AddProperty {pid}: {e}");
-                }
-            };
-            let wbytes = |s: &str| wide(s).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
-            prop(2, DEVPROP_TYPE_STRING, &wbytes(&suffix));
-            prop(3, DEVPROP_TYPE_STRING, &wbytes(&sid));
-            prop(4, DEVPROP_TYPE_UINT32, &session.to_le_bytes());
-            prop(5, DEVPROP_TYPE_UINT32, &(cpu as u32).to_le_bytes());
+            // No AddProperty route: on the laptop it was refused (Access denied) and the attributes reached the source.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
 
@@ -420,7 +409,9 @@ mod win {
         unsafe { consume_inner(gpu, frames).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn find_camera() -> Result<Option<IMFMediaSource>> {
+    /// Windows lists a virtual camera as "<name> (Windows Virtual Camera)": match the name as a prefix. Returns the
+    /// source, or every name it saw.
+    unsafe fn find_camera() -> Result<std::result::Result<IMFMediaSource, Vec<String>>> {
         unsafe {
             let mut a = None;
             MFCreateAttributes(&mut a, 1)?;
@@ -430,28 +421,46 @@ mod win {
             let mut n = 0u32;
             MFEnumDeviceSources(&a, &mut list, &mut n)?;
             let acts = core::slice::from_raw_parts_mut(list, n as usize);
-            let mut found = None;
+            let (mut found, mut names) = (None, vec![]);
             for act in acts.iter_mut() {
                 if let Some(act) = act.take() {
                     let mut p = windows::core::PWSTR::null();
                     let mut len = 0u32;
-                    if found.is_none() && act.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut p, &mut len).is_ok() {
+                    if act.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut p, &mut len).is_ok() {
                         let name = p.to_string().unwrap_or_default();
                         CoTaskMemFree(Some(p.0 as *const _));
-                        if name == FRIENDLY_NAME {
-                            found = Some(act.ActivateObject::<IMFMediaSource>()?);
+                        if found.is_none() && name.starts_with(FRIENDLY_NAME) {
+                            eprintln!("opening \"{name}\"");
+                            found = Some(act.ActivateObject::<IMFMediaSource>());
                         }
+                        names.push(name);
                     }
                 }
             }
             CoTaskMemFree(Some(list as *const _));
-            Ok(found)
+            match found {
+                Some(src) => Ok(Ok(src?)),
+                None => Ok(Err(names)),
+            }
         }
     }
 
     unsafe fn consume_inner(gpu: bool, frames: usize) -> std::result::Result<(Vec<(&'static str, String)>, i32), String> {
         unsafe {
-            let src = find_camera().map_err(|e| e.to_string())?.ok_or(format!("no camera named \"{FRIENDLY_NAME}\" (is vcamctl run going?)"))?;
+            // The camera can take a moment to appear after vcamctl registers it: look for up to 10 s.
+            let mut tries = 0;
+            let src = loop {
+                match find_camera().map_err(|e| e.to_string())? {
+                    Ok(s) => break s,
+                    Err(names) if tries >= 10 => {
+                        return Err(format!("no camera named \"{FRIENDLY_NAME}...\" (is vcamctl run going?); cameras seen: {names:?}"));
+                    }
+                    Err(_) => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            };
             let mut a = None;
             MFCreateAttributes(&mut a, 2).map_err(|e| e.to_string())?;
             let a = a.unwrap();
