@@ -285,6 +285,7 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
        .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
        .\vcamctl.exe run --own-allocator --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
+       # against it, once each: consume --gpu, then consume without --gpu (most apps; Frame Server must read GPU samples back)
        powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
 
 Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
@@ -301,10 +302,20 @@ multithread-protected; if it is not, the log says "not multithread-protected" an
 
 Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. `run --own-allocator`
 (not with `--cpu` or `--d3d-aware`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
-its own device (log: "GetAllocatorUsage will answer: custom", "own GPU allocator", then "first sample: DXGI buffer
-true, D3D manager true" and "GPU path"). If Frame Server refuses that, the stream fails to start and the log says why:
-drop the flag. Pair it with `consume --gpu`, whose JSON gives the app's adapter LUID and how its first GPU texture was
-made (`first_dxgi_texture`).
+its own device; in this mode "D3D manager true (ours)" in the log is our manager, not Frame Server's. Read the outcome
+from vcamsrc.log, the run JSON and consume's JSON:
+
+| What you see | Meaning |
+|---|---|
+| no "GetAllocatorUsage called" line | Frame Server never asked: the run says nothing about custom allocators |
+| "allocator offered by Frame Server: ignored" too | Frame Server asked and still handed its allocator over: note whether the stream runs |
+| a Start error on the "own GPU allocator" line | our allocator failed locally (the error is on that line) |
+| source GPU samples > 0 but consume reads fewer frames or fails | Frame Server took our samples but could not forward them (suspect the share-handle kind first) |
+| consume --gpu: DXGI frames > 0 and `first_dxgi_texture` misc has 0x2 | the app got our shared texture: success. misc without 0x2, or no DXGI frames: memory, or a texture the app's own pipeline made |
+
+"on the app's device" in `first_dxgi_texture` does not tell these apart (a texture shared from another process is
+opened on the app's device too); only the misc flags do. "stream stopped" reports how many samples went out before the
+GPU copy was known done (the wait is bounded at 10 ms).
 
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
