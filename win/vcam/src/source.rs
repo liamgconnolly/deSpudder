@@ -585,7 +585,7 @@ struct Transport {
     /// gpu_done's event (own allocator only; auto-reset, made on first use) and how many copies it gave up waiting on.
     done_evt: HANDLE,
     done_late: u64,
-    /// Per sample sent: engine stamp to the sample's hand-over to Frame Server (100 ns), for the stop line's tail.
+    /// Per sample sent: engine stamp to the sample being queued on our event queue (100 ns), for the stop line's tail.
     sent_lat: Vec<i64>,
     /// The ring could not be opened on the sample's device (another adapter?): use the CPU copy for this stream.
     gpu_off: bool,
@@ -973,7 +973,7 @@ impl MediaStream {
         if let Some(t) = st.transport.take() {
             let h = t.hdr();
             log(&format!(
-                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}; engine stamp to hand-over to Frame Server {}{}",
+                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}; engine stamp to sample queued {}{}",
                 h.read_count.load(Ordering::Relaxed),
                 h.gpu_samples.load(Ordering::Relaxed),
                 h.cpu_samples.load(Ordering::Relaxed),
