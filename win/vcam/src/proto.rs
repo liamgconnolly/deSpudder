@@ -15,10 +15,11 @@ pub const ATTR_SID: u128 = ATTR_BASE + 1; // string: the engine user's SID (S-1-
 pub const ATTR_SESSION: u128 = ATTR_BASE + 2; // u32: the engine's session id
 pub const ATTR_FORCE_CPU: u128 = ATTR_BASE + 3; // u32: 1 = ignore the D3D manager, deliver system-memory samples
 pub const ATTR_D3D_AWARE: u128 = ATTR_BASE + 4; // u32: 1 = the source reports MF_SA_D3D11_AWARE (experiment: does it bring SetD3DManager?)
+pub const ATTR_OWN_ALLOC: u128 = ATTR_BASE + 5; // u32: the source allocates its own GPU samples on its device (experiment): 1 legacy shared, 2 legacy shared + keyed mutex, 3 NT handle + keyed mutex
 pub const FRIENDLY_NAME: &str = "deSpudder probe";
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"DSPD");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const W: u32 = 1920;
 pub const H: u32 = 1080;
 pub const RING: usize = 3;
@@ -53,6 +54,9 @@ pub struct Header {
     /// Samples delivered as GPU (DXGI) buffers and as system-memory buffers.
     pub gpu_samples: AtomicU64,
     pub cpu_samples: AtomicU64,
+    /// Frames the source never sent: a newer one was ready when the app asked (newest wins), or its delivery failed.
+    pub newer_skips: AtomicU64,
+    pub deliver_fails: AtomicU64,
 }
 
 pub const SECTION_BYTES: usize = 4096;

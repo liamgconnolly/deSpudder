@@ -22,6 +22,5 @@ bench-home/
 *.png
 *.jpg
 *.jpeg
-
 win/vkprobe/target/
 win/vcam/target/

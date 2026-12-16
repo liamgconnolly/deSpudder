@@ -298,7 +298,7 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 ## Round 2 Stage 0: virtual camera probe (vcam, plans/R2-PLAN.md)
 
 `vcamsrc.dll` is our media source, loaded by the camera service; `vcamctl.exe` is the engine side. It only ever moves
-dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened. Logs and results
+dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened (Stage A's `--webcam`, below, opens it). Logs and results
 hold counts, names and times only. No screenshots or screen viewing while a preview is open.
 
        gh run download <run id> -n vcam -D $D\bin\vcam                       # vcamsrc.dll, vcamctl.exe, vcam.ps1
@@ -308,6 +308,9 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
        .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
        .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
+       .\vcamctl.exe run --own-allocator [plain|keyed|nt|nt-nomutex] --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
+       .\vcamctl.exe enum --out $D\results\vcam-enum.json  # while run is up: the cameras as Chromium enumerates them
+       # against it, once each: consume --gpu, then consume without --gpu (most apps; Frame Server must read GPU samples back)
        powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
 
 Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
@@ -321,6 +324,28 @@ Frame Server called `SetD3DManager`, and on the GPU path which device it copies 
 ..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
 sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
+
+Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. `run --own-allocator`
+(not with `--cpu` or `--d3d-aware`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
+its own device: `plain` (default) legacy shared textures without a mutex, `keyed` legacy shared with a keyed mutex
+(MF_SA_D3D11_SHARED), `nt` NT-handle shared with a keyed mutex from a pool of our own (MF's allocator cannot make those), `nt-nomutex`
+the same pool without the mutex; the "first sample" line's `sharing:` part says whether an NT handle
+(CreateSharedHandle) or a legacy one (GetSharedHandle) can be made from the texture Frame Server gets;
+the log's "own allocator mode" line names it, and each "stream started" line numbers the session; in this mode "D3D manager true (ours: own allocator)" in the log is our manager, not Frame Server's. Read the outcome
+from vcamsrc.log, the run JSON and consume's JSON:
+
+| What you see | Meaning |
+|---|---|
+| no "GetAllocatorUsage called" line | Frame Server never asked: the run says nothing about custom allocators |
+| "allocator offered by Frame Server: ignored" too | Frame Server asked and still handed its allocator over: note whether the stream runs |
+| a Start error on the "own GPU allocator" line | our allocator failed locally (the error is on that line) |
+| run JSON `source_gpu_samples` > 0 but consume's `frames_read` < `frames_asked` or `pass` false | Frame Server took our samples but could not forward them (suspect the share-handle kind first) |
+| consume --gpu: `dxgi_samples` > 0 and `first_dxgi_texture` misc has 0x2 | the app got our shared texture: success. misc without 0x2, or no DXGI frames: memory, or a texture the app's own pipeline made |
+
+"on the app's device" in `first_dxgi_texture` does not tell these apart (a texture shared from another process is
+opened on the app's device too); only the misc flags do. "stream stopped" reports how many samples went out before the
+GPU copy was known done (the wait is bounded at 10 ms).
+
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
 
@@ -361,3 +386,77 @@ Shaders: `win/vkprobe/shaders/*.comp` (GLSL) are checked in as SPIR-V words in `
 runner has no glslc. After editing a shader, regenerate from `win/vkprobe` (bash, glslc from shaderc):
 
        { echo '// @generated from shaders/*.comp by the command under "vkprobe v2" in win/README.md (CI'"'"'s windows-latest has no glslc).'; for s in write check; do echo "pub static ${s^^}: &[u32] = &["; glslc -fshader-stage=compute --target-env=vulkan1.3 -O -mfmt=num shaders/$s.comp -o -; echo "];"; done; } > src/shaders.rs
+
+## Round 2 Stage A: the real webcam through the virtual camera (vcamctl run --webcam)
+
+Same install, undo and artifact as Stage 0 (above). `run --webcam` passes the real webcam's frames through the virtual
+camera unchanged: native NV12 1920x1080 30 fps, read with Media Foundation only while an app streams the probe camera
+(the webcam is off otherwise, except up to 2 s after an app pauses, and a reader stuck in the driver stays open until
+`run` exits). Windows' "Let desktop apps access your camera" must be on. No frame is saved anywhere; the JSON holds
+counts, times and the webcam's name only.
+
+       .\vcamctl.exe run --webcam --seconds 120 --out $D\results\vcamA-run.json            # terminal 1, normal user
+       .\vcamctl.exe consume --frames 300 --out $D\results\vcamA-cpu.json                  # terminal 2
+       .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcamA-gpu.json
+
+`--device N` picks the Nth camera that is not the probe (default 0; this numbering differs from mftool's while the probe
+is registered; the console lists the cameras seen). The engine still
+draws the sample-time stamp (a strip of black/white 16x16 blocks along the top-left edge; "unchanged" means apart from it) so `consume` can check every
+frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
+check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_buffer_layout` (pitch and bytes of the first
+frame), `webcam_frames_captured`, `webcam_capture_to_arrival_median_ms` (camera capture time to arrival in vcamctl, from
+the `webcam_samples_with_capture_time` frames that carry it), `cpu_percent_of_one_core` (all of vcamctl over the whole run, idle time included: use a `--seconds` run that
+streams throughout), and
+`arrival_to_ring_median_ms` (from ReadSample returning a frame in vcamctl to its write into the ring, written frames
+only). Only the newest frame is written: a frame is dropped when a newer one arrives first (`webcam_frames_captured`
+minus `frames_written`) or the source holds the slot (`frames_skipped_slot_busy`). vcamctl copies each frame once on the
+CPU (into a staging texture; the GPU copies it into the ring); the source adds one more if it takes its CPU path.
+A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's
+own delay is not included. If the webcam errors or fails to open, `run` ends at once with `end_reason` "webcam failed"
+and the reason on the console (a silent stall does not end it).
+
+## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
+
+A CPU stand-in for the engine: upstream's shipped chain 14_maf at the default look, offline, on one take. It shows the
+look only (about 1 s per frame on CPU), not speed or power. Outputs go to `$D\results\private` only and never leave
+the laptop; delete them with the take unless Liam says keep. Prints numbers only.
+
+       & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
+       uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
+
+Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
+side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
+tracked face (0 means the face lift never ran) and what colour range was assumed. Tell Liam before he looks: upstream
+tuned 14_maf on a deliberately flat camera setup (low contrast and saturation, sharpening off), and this take is at
+Windows defaults, so the right half may look more saturated and sharper than upstream intended. `--no-face` also writes `beforeafter-<take>-noface.mp4` (and its stills): the same chain with its face-aimed step off
+(the face-only lift never runs), for Liam's rule of 2026-12-16 (no skin smoothing or face retouching). It is not free
+of everything that can change skin: the SVDLUT colour stage (trained on PPR10K portrait retouches) and the denoise still
+run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
+`beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
+tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
+were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
+default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
+`-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
+from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
+or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
+raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
+most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
+`-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
+summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
+chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
+up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
+mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
+0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
+(no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
+segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
+video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<take>__<tag>`,
+the tag being the extra version's suffix (or `base`), `-blur`, `-only` and the frame range, so earlier runs are never deleted
+(a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and
+pairs raw against the extra version alone, halving the run. `--windows 300:80,1500:80,2700:80` renders only those
+runs of frames, each from fresh chain state (denoise history, face tracking), joined in one video; the first 20 frames
+of each window run (and are in the video) but are not scored, the Lab summary is printed per window, and with
+several windows each gives one still. Windows must not overlap. It replaces `--start` and `--frames`. The video is tagged BT.709; view it
+at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
+partial video. Undo: remove the run's folder,
+named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`); never `q1-orig-d541558`.
