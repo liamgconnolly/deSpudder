@@ -1,0 +1,47 @@
+# Builds the engine's tests and the replay example for Windows, so the laptop runs them without Rust or glslc:
+#   see win/README.md, "Reference fixtures and the whole-pipeline replay check"
+name: engine
+on:
+  push:
+    paths: ["engine/**", ".github/workflows/engine.yml"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      # glslc (shaderc) for the shaders the crates compile at build time
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: shaderc
+          create-args: shaderc
+          condarc: |
+            channels: [conda-forge]
+      - run: echo "$env:MAMBA_ROOT_PREFIX\envs\shaderc\Library\bin" >> $env:GITHUB_PATH
+        shell: pwsh
+      - run: glslc --version
+      - run: cargo build --release --locked --example replay
+      # Every test binary under a stable name, <crate>-<test target>.exe (unit tests: <crate>-lib.exe)
+      - run: cargo test --release --locked --workspace --no-run --message-format=json > build.jsonl
+      - run: |
+          import json, pathlib, shutil
+          dist = pathlib.Path("dist"); dist.mkdir(exist_ok=True)
+          for line in open("build.jsonl", encoding="utf-8"):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+                  t = m["target"]
+                  crate = t["src_path"].replace("\\", "/").split("/crates/")[1].split("/")[0]
+                  name = "lib" if "lib" in t["kind"] else t["name"]
+                  shutil.copy(m["executable"], dist / f"{crate}-{name}.exe")
+          shutil.copy("target/release/examples/replay.exe", dist / "replay.exe")
+          print("\n".join(sorted(p.name for p in dist.iterdir())))
+        shell: python
+      - run: Get-FileHash dist/* | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath dist/SHA256.txt
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-tests
+          path: engine/dist/*

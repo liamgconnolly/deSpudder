@@ -187,17 +187,24 @@ Then (about 8 minutes per take):
        uv run --project win python bench\golden.py --background --take dark
 
 `golden.py` converts each take to RGB once, with the range and matrix in its `.json` (as beforeafter.py does), and
-stores that input beside the fixtures, so bench and the engine see the same pixels. Engine checks, in `engine\`:
+stores that input beside the fixtures, so bench and the engine see the same pixels. The engine's checks are built on
+GitHub Actions (workflow `engine`, artifact `engine-tests`: every test binary as `<crate>-<test>.exe`, plus
+`replay.exe`), so the laptop needs neither Rust nor glslc:
 
-       cargo test --release -p cv-pre --test chain -- --nocapture              # the pre-chain on every take
-       cargo test --release -p clearvideo --test alloc face_frames_do_not_allocate -- --nocapture
-       cargo test --release -p cv-pre --test stages --test fused             # the stage tests these takes cover
-       cargo test --release -p cv-post --test golden --test look --test pack --test fused -- --skip multiface
-       cargo test --release -p cv-post --test background                     # still and dark (multi-synth-a skipped)
-       cargo test --release -p cv-npu      # its golden checks also need CV_NPU_OPENVINO and CV_NPU_REF (see its tests)
-       cargo test --release -p clearvideo --test look_golden
-       cargo build --release --example replay                # writes its output only under the fixture cache
-       uv run --project win python engine\crates\clearvideo\tools\e2e.py     # (repo root) whole pipeline vs bench
+       gh run download -R liamgconnolly/deSpudder -w engine -b <branch> -n engine-tests --dir $D\bin\engine
+       $E = "$D\bin\engine"
+       & $E\cv-pre-chain.exe --nocapture                                  # the pre-chain on every take
+       & $E\clearvideo-alloc.exe face_frames_do_not_allocate --nocapture   # a real face, no allocation
+       & $E\cv-pre-stages.exe; & $E\cv-pre-fused.exe                    # the stage tests these takes cover
+       & $E\cv-post-golden.exe --skip multiface; & $E\cv-post-look.exe; & $E\cv-post-pack.exe; & $E\cv-post-fused.exe
+       & $E\cv-post-background.exe                                       # still and dark (multi-synth-a skipped)
+       & $E\clearvideo-look_golden.exe
+       & $E\cv-npu-svdlut.exe; & $E\cv-npu-nets.exe   # their golden checks also need CV_NPU_OPENVINO and CV_NPU_REF
+       uv run --project win python engine\crates\clearvideo\tools\e2e.py --bin $E\replay.exe   # whole pipeline vs bench
+
+`gh run download` picks the branch's latest run: check its commit (`gh run list -w engine -b <branch>`) is the one
+under test. `replay.exe` writes its output only under the fixture cache. With Rust and glslc installed, the same
+tests run with `cargo test --release -p <crate> --test <name>` in `engine\`.
 
 Not covered yet: the synthetic multi-face takes (`bench\multiface_synth.py` needs more source takes), the gesture
 fixtures and the tests that start bench's Python through `systemd-run`. Undo: delete `$D\bench-home\.cache\clearvideo`
