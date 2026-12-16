@@ -304,18 +304,25 @@ file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should 
 
 Same install, undo and artifact as Stage 0 (above). `run --webcam` passes the real webcam's frames through the virtual
 camera unchanged: native NV12 1920x1080 30 fps, read with Media Foundation only while an app streams the probe camera
-(the webcam is off otherwise). No frame is saved anywhere; the JSON holds counts and times only.
+(the webcam is off otherwise, except up to 2 s after an app pauses, and a reader stuck in the driver stays open until
+`run` exits). Windows' "Let desktop apps access your camera" must be on. No frame is saved anywhere; the JSON holds
+counts, times and the webcam's name only.
 
        .\vcamctl.exe run --webcam --seconds 120 --out $D\results\vcamA-run.json            # terminal 1, normal user
        .\vcamctl.exe consume --frames 300 --out $D\results\vcamA-cpu.json                  # terminal 2
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcamA-gpu.json
 
-`--device N` picks the Nth camera that is not the probe (default 0; a miss lists the names seen). The engine still
+`--device N` picks the Nth camera that is not the probe (default 0; this numbering differs from mftool's while the probe
+is registered; the console lists the cameras seen). The engine still
 draws the sample-time stamp (a strip of black/white 16x16 blocks along the top-left edge; "unchanged" means apart from it) so `consume` can check every
 frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
-check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_frames_captured`, and
+check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_buffer_layout` (pitch and bytes of the first
+frame), `webcam_frames_captured`, `webcam_capture_to_arrival_median_ms` (camera capture time to arrival in vcamctl, from
+the `webcam_samples_with_capture_time` frames that carry it), `cpu_percent_of_one_core` (all of vcamctl), and
 `arrival_to_ring_median_ms` (from ReadSample returning a frame in vcamctl to its write into the ring, written frames
-only). Only the newest frame is written: if the source holds a slot, frames are dropped (`frames_skipped_slot_busy`).
+only). Only the newest frame is written: a frame is dropped when a newer one arrives first (`webcam_frames_captured`
+minus `frames_written`) or the source holds the slot (`frames_skipped_slot_busy`). vcamctl copies each frame once on the
+CPU (into a staging texture; the GPU copies it into the ring); the source adds one more if it takes its CPU path.
 A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's
-own delay is not included. If the webcam stops or errors, `run` ends at once with `end_reason` "webcam failed" and the
-reason on the console.
+own delay is not included. If the webcam errors or fails to open, `run` ends at once with `end_reason` "webcam failed"
+and the reason on the console (a silent stall does not end it).

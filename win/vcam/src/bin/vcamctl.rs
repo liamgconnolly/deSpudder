@@ -263,9 +263,8 @@ mod win {
             // Stage A: the webcam capture for the current streaming session, what it delivered, and the delay from a
             // frame's arrival to its write into the ring.
             let mut cap: Option<Capture> = None;
-            let (mut cam_frames, mut cam_name, mut cam_used) = (0u64, String::new(), 0u64);
+            let (mut cams, mut cam_used) = (CamStats::default(), 0u64);
             let mut to_ring: Vec<i64> = vec![];
-            let mut frame = vec![0u8; W as usize * H as usize * 3 / 2]; // swapped with the capture thread's buffer
             let mut last_tick = Instant::now();
 
             let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
@@ -291,7 +290,9 @@ mod win {
                 }
                 // Not streaming: no frame timer, only a 1 s wake for the deadline.
                 let due = if opened.is_some() && webcam.is_none() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
-                SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
+                if cap.is_none() {
+                    SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
+                }
                 // With the webcam, a frame's arrival paces the writes instead of the timer.
                 let tick = cap.as_ref().map_or(timer, |c| c.evt);
                 // Stop before Start: when an app closes and reopens fast, both are set, and the old Stop must not close
@@ -302,25 +303,27 @@ mod win {
                     2 => {
                         starts += 1;
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
-                        cam_frames += cap.take().map_or(0, Capture::finish);
+                        // The webcam first, so the ring is held only once frames can flow (the source refuses a new
+                        // session while the old names are open); a capture still running (a resume) is kept.
+                        if let Some((d, _)) = webcam
+                            && !cap.as_ref().is_some_and(|c| c.alive.load(Ordering::Acquire))
+                        {
+                            end_capture(&mut cap, &mut cams);
+                            match Capture::start(d) {
+                                Ok(c) => {
+                                    cam_used = 0;
+                                    cap = Some(c);
+                                }
+                                Err(er) => {
+                                    end_reason = "webcam failed";
+                                    eprintln!("webcam: {er}");
+                                    break;
+                                }
+                            }
+                        }
                         match Opened::open(&suffix, &dev1, &ctx) {
                             Ok(o) => {
                                 eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
-                                if let Some((d, _)) = webcam {
-                                    match Capture::start(d) {
-                                        Ok(c) => {
-                                            eprintln!("webcam: {}", c.name);
-                                            cam_used = 0;
-                                            cam_name = c.name.clone();
-                                            cap = Some(c);
-                                        }
-                                        Err(er) => {
-                                            end_reason = "webcam failed";
-                                            eprintln!("webcam: {er}");
-                                            break;
-                                        }
-                                    }
-                                }
                                 last_reads = (0, Instant::now());
                                 seq = 0;
                                 next = MFGetSystemTime();
@@ -329,6 +332,7 @@ mod win {
                             Err(er) => {
                                 open_errors += 1;
                                 eprintln!("could not open the source's objects: {er}");
+                                end_capture(&mut cap, &mut cams); // the webcam stays off while nothing streams
                             }
                         }
                     }
@@ -336,12 +340,12 @@ mod win {
                         stops += 1;
                         eprintln!("source stopped");
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
-                        cam_frames += cap.take().map_or(0, Capture::finish);
+                        end_capture(&mut cap, &mut cams);
                     }
                     3 => {
                         next += FRAME_100NS;
                         if cap.as_ref().is_some_and(|c| !c.alive.load(Ordering::Acquire)) {
-                            cam_frames += cap.take().map_or(0, Capture::finish); // prints why
+                            end_capture(&mut cap, &mut cams); // prints why
                             end_reason = "webcam failed";
                             break;
                         }
@@ -359,35 +363,37 @@ mod win {
                             stale_closes += 1;
                             eprintln!("no reads for 2 s: closing the shared objects");
                             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
-                            cam_frames += cap.take().map_or(0, Capture::finish);
+                            end_capture(&mut cap, &mut cams);
                             continue;
                         }
                         let (time, wrote) = match (&cap, webcam) {
                             // Stage A: the newest webcam frame, once; its time is its arrival here (MF system time).
                             (Some(c), Some((_, clean))) => {
-                                // Swap the frame out so the capture thread is never held up by our write.
-                                let time = {
+                                // Take the sample out so the capture thread is never held up by our write.
+                                let (time, smp, spitch) = {
                                     let mut l = c.latest.lock().unwrap_or_else(|p| p.into_inner());
                                     if l.n == cam_used {
                                         continue;
                                     }
                                     cam_used = l.n;
-                                    std::mem::swap(&mut l.data, &mut frame);
-                                    l.time
+                                    (l.time, l.sample.take(), l.pitch)
                                 };
+                                let Some(smp) = smp else { continue };
                                 let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
-                                    for row in 0..H as usize * 3 / 2 {
-                                        y[row * pitch..row * pitch + W as usize].copy_from_slice(&frame[row * W as usize..(row + 1) * W as usize]);
-                                    }
+                                    copy_sample(&smp.0, spitch, y, pitch)?;
                                     if !clean {
                                         stamp(y, pitch, time);
                                     }
+                                    Ok(())
                                 });
                                 (time, r)
                             }
                             _ => {
                                 let time = MFGetSystemTime();
-                                (time, write_frame(&ctx, &staging, o, time, |y, pitch| dummy(y, pitch, seq, time)))
+                                (time, write_frame(&ctx, &staging, o, time, |y, pitch| {
+                                    dummy(y, pitch, seq, time);
+                                    Ok(())
+                                }))
                             }
                         };
                         match wrote {
@@ -413,7 +419,7 @@ mod win {
                 }
             }
             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
-            cam_frames += cap.take().map_or(0, Capture::finish);
+            end_capture(&mut cap, &mut cams);
             let removed = cam.Remove().map(|_| true).unwrap_or_else(|e| {
                 eprintln!("IMFVirtualCamera::Remove: {e}");
                 false
@@ -435,9 +441,16 @@ mod win {
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
                 ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
-                ("webcam", q(&cam_name)),
+                ("webcam", q(&cams.name)),
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
-                ("webcam_frames_captured", cam_frames.to_string()),
+                ("webcam_buffer_layout", q(&cams.layout)),
+                ("webcam_frames_captured", cams.frames.to_string()),
+                ("webcam_samples_with_capture_time", cams.with_capture_time.to_string()),
+                ("webcam_capture_to_arrival_median_ms", format!("{:.3}", {
+                    cams.delays.sort_unstable();
+                    cams.delays.get(cams.delays.len() / 2).map_or(0.0, |&v| v as f64 / 1e4)
+                })),
+                ("cpu_percent_of_one_core", format!("{:.2}", cpu_pct(t0.elapsed().as_secs_f64()))),
                 ("arrival_to_ring_median_ms", format!("{:.3}", {
                     to_ring.sort_unstable();
                     to_ring.get(to_ring.len() / 2).map_or(0.0, |&v| v as f64 / 1e4)
@@ -454,6 +467,13 @@ mod win {
                 ("camera_removed", removed.to_string()),
             ])
         }
+    }
+
+    /// This process's user + kernel CPU time over `wall_s`, as a percentage of one core.
+    fn cpu_pct(wall_s: f64) -> f64 {
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.map_or(0.0, |_| (ft(k) + ft(u)) / wall_s.max(1e-9) * 100.0)
     }
 
     /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
@@ -473,13 +493,14 @@ mod win {
     /// Fills the staging texture (NV12, `fill` gets the mapped bytes and the row pitch), then copies it into the ring
     /// slot for the next write_seq under its keyed mutex and publishes it with sample time `time`.
     /// Ok(false): the slot's keyed mutex was busy for 100 ms and the frame was dropped.
-    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, time: i64, fill: impl FnOnce(&mut [u8], usize)) -> Res<bool> {
+    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, time: i64, fill: impl FnOnce(&mut [u8], usize) -> Res<()>) -> Res<bool> {
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m)).map_err(|e| e.to_string())?;
             let pitch = m.RowPitch as usize;
-            fill(core::slice::from_raw_parts_mut(m.pData as *mut u8, pitch * H as usize * 3 / 2), pitch);
+            let r = fill(core::slice::from_raw_parts_mut(m.pData as *mut u8, pitch * H as usize * 3 / 2), pitch);
             ctx.Unmap(staging, 0);
+            r?;
 
             let hd = o.hdr();
             let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
@@ -501,13 +522,38 @@ mod win {
 
     // ------------------------------------------------------------ webcam capture (Stage A)
 
-    /// The newest webcam frame: NV12 W x H packed with no row padding, its arrival time (MF system time, 100 ns), and
-    /// how many frames have arrived.
+    /// A webcam sample handed from the capture thread to the main loop (MF samples are free-threaded).
+    struct SendSample(IMFSample);
+    unsafe impl Send for SendSample {}
+
+    /// The newest webcam frame, kept as the reader's sample (no copy until it goes into the staging texture), with its
+    /// row pitch, arrival time (MF system time, 100 ns) and how many frames have arrived; plus what the run reports.
     #[derive(Default)]
     struct Latest {
-        data: Vec<u8>,
+        sample: Option<SendSample>,
+        pitch: usize,
         time: i64,
         n: u64,
+        /// Arrival minus the capture time the camera stamped (MFSampleExtension_DeviceReferenceSystemTime), per frame.
+        delays: Vec<i64>,
+        with_capture_time: u64,
+        layout: String,
+    }
+
+    /// What the webcam sessions of one run delivered.
+    #[derive(Default)]
+    struct CamStats {
+        frames: u64,
+        delays: Vec<i64>,
+        with_capture_time: u64,
+        layout: String,
+        name: String,
+    }
+
+    fn end_capture(cap: &mut Option<Capture>, st: &mut CamStats) {
+        if let Some(c) = cap.take() {
+            c.finish(st);
+        }
     }
 
     /// The real webcam, read on its own thread for one streaming session (opened on the source's Start, closed on its
@@ -529,7 +575,7 @@ mod win {
         unsafe fn start(dev_n: usize) -> Res<Capture> {
             unsafe {
                 let evt = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
-                let latest = Arc::new(Mutex::new(Latest { data: vec![0; W as usize * H as usize * 3 / 2], ..Default::default() }));
+                let latest = Arc::new(Mutex::new(Latest::default()));
                 let (stop, alive) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
                 let (tx, rx) = mpsc::channel();
                 let (done_tx, done) = mpsc::channel();
@@ -544,7 +590,8 @@ mod win {
                 let mut c = Capture { name: String::new(), latest, evt, stop, alive, done, finished: false };
                 // Opening a camera can stall: don't let it hang the run (the camera must still be removed at the end).
                 match rx.recv_timeout(Duration::from_secs(10)) {
-                    Ok(Ok(name)) => {
+                    Ok(Ok((name, names))) => {
+                        eprintln!("webcam: {name} (cameras other than the probe: {names:?})");
                         c.name = name;
                         Ok(c)
                     }
@@ -573,12 +620,21 @@ mod win {
             }
         }
 
-        /// Stops the reader and returns how many frames it delivered, printing why it ended if that was an error.
-        fn finish(mut self) -> u64 {
-            self.shutdown().unwrap_or_else(|er| {
+        /// Stops the reader and adds what it delivered to `st`, printing why it ended if that was an error.
+        fn finish(mut self, st: &mut CamStats) {
+            let r = self.shutdown();
+            let mut l = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+            st.frames += r.unwrap_or_else(|er| {
                 eprintln!("webcam: {er}");
-                self.latest.lock().unwrap_or_else(|p| p.into_inner()).n
-            })
+                l.n
+            });
+            st.delays.append(&mut l.delays);
+            st.with_capture_time += l.with_capture_time;
+            if st.layout.is_empty() {
+                st.layout = std::mem::take(&mut l.layout);
+            }
+            st.name = self.name.clone();
+            l.sample = None;
         }
     }
 
@@ -590,7 +646,33 @@ mod win {
         }
     }
 
-    fn capture_thread(dev_n: usize, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<String>>) -> Res<u64> {
+    /// Copies a webcam sample's NV12 rows (at `pitch`) into the mapped staging texture (at `dpitch`): the one CPU copy
+    /// of a frame in vcamctl.
+    unsafe fn copy_sample(sample: &IMFSample, pitch: usize, dst: &mut [u8], dpitch: usize) -> Res<()> {
+        unsafe {
+            let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
+            let b2 = buf.cast::<IMF2DBuffer2>().ok();
+            let mut ptr = core::ptr::null_mut();
+            match &b2 {
+                Some(b) => {
+                    let (mut p, mut start, mut len) = (0i32, core::ptr::null_mut(), 0u32);
+                    b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut ptr, &mut p, &mut start, &mut len).map_err(|e| e.to_string())?;
+                }
+                None => buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?,
+            }
+            let w = W as usize;
+            for r in 0..H as usize * 3 / 2 {
+                dst[r * dpitch..r * dpitch + w].copy_from_slice(core::slice::from_raw_parts(ptr.add(r * pitch), w));
+            }
+            match &b2 {
+                Some(b) => b.Unlock2D(),
+                None => buf.Unlock(),
+            }
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    fn capture_thread(dev_n: usize, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut a = None;
@@ -612,7 +694,8 @@ mod win {
                     s
                 });
                 let nm = nm.unwrap_or_default();
-                if !nm.starts_with(FRIENDLY_NAME) {
+                // An unnamed device could be our own probe: never pick it.
+                if !nm.is_empty() && !nm.starts_with(FRIENDLY_NAME) {
                     names.push(nm);
                     devs.push(d);
                 }
@@ -659,7 +742,7 @@ mod win {
                     return Err(er);
                 }
             };
-            let _ = ready.send(Ok(names[dev_n].clone()));
+            let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
             let r = (|| -> Res<u64> {
                 let mut got = 0u64;
@@ -672,38 +755,36 @@ mod win {
                         return Err(format!("webcam stream ended (flags {f:#x})"));
                     }
                     let Some(sample) = sample else { continue };
+                    let cap_t = sample.GetUINT64(&MFSampleExtension_DeviceReferenceSystemTime).ok();
+                    // Check the layout here (no copy): rows may be padded, and chroma must follow the 1080 luma rows.
                     let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
-                    // Rows may be padded: copy W bytes of each row at the buffer's pitch when it says what that is.
-                    let (w, rows) = (W as usize, H as usize * 3 / 2);
-                    let copy = |src: *const u8, pitch: usize| {
-                        let mut l = latest.lock().unwrap();
-                        for r in 0..rows {
-                            l.data[r * w..(r + 1) * w].copy_from_slice(core::slice::from_raw_parts(src.add(r * pitch), w));
-                        }
-                        l.time = arrived;
-                        l.n += 1;
-                    };
-                    match buf.cast::<IMF2DBuffer2>() {
+                    let (pitch, len, two_d) = match buf.cast::<IMF2DBuffer2>() {
                         Ok(b2) => {
                             let (mut ptr, mut pitch, mut start, mut len) = (core::ptr::null_mut(), 0i32, core::ptr::null_mut(), 0u32);
                             b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut ptr, &mut pitch, &mut start, &mut len).map_err(|e| e.to_string())?;
-                            // Chroma must follow the 1080 luma rows directly (no padded height) for the copy below.
-                            if pitch < W as i32 || len as usize != pitch as usize * rows {
-                                let _ = b2.Unlock2D();
-                                return Err(format!("webcam frame layout: pitch {pitch}, {len} bytes (need pitch >= {W} and pitch x {rows})"));
-                            }
-                            copy(ptr, pitch as usize);
                             let _ = b2.Unlock2D();
+                            (pitch, len as usize, true)
                         }
-                        Err(_) => {
-                            let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
-                            buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
-                            if len as usize != bytes {
-                                let _ = buf.Unlock();
-                                return Err(format!("webcam frame has {len} bytes, expected {bytes}"));
+                        Err(_) => (W as i32, buf.GetCurrentLength().map_err(|e| e.to_string())? as usize, false),
+                    };
+                    let rows = H as usize * 3 / 2;
+                    if pitch < W as i32 || len < pitch as usize * rows || (!two_d && len != bytes) {
+                        return Err(format!("webcam frame layout: pitch {pitch}, {len} bytes, 2D {two_d} (need pitch >= {W} and >= pitch x {rows} bytes)"));
+                    }
+                    {
+                        let mut l = latest.lock().unwrap_or_else(|p| p.into_inner());
+                        if l.layout.is_empty() {
+                            l.layout = format!("pitch {pitch}, {len} bytes, 2D buffer {two_d}");
+                        }
+                        l.sample = Some(SendSample(sample));
+                        l.pitch = pitch as usize;
+                        l.time = arrived;
+                        l.n += 1;
+                        if let Some(c) = cap_t {
+                            l.with_capture_time += 1;
+                            if l.delays.len() < 1_000_000 {
+                                l.delays.push(arrived - c as i64);
                             }
-                            copy(ptr, w);
-                            let _ = buf.Unlock();
                         }
                     }
                     got += 1;
