@@ -284,13 +284,13 @@ mean gain on the primary face (face-core linear luma after over before it; n/a w
 0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
 (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
-video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<tag>`,
-the take name plus the extra version's suffix, `-blur`, `-only` and the frame range, so earlier runs are never deleted
+video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<take>__<tag>`,
+the tag being the extra version's suffix (or `base`), `-blur`, `-only` and the frame range, so earlier runs are never deleted
 (a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and
 pairs raw against the extra version alone, halving the run. `--windows 300:80,1500:80,2700:80` renders only those
 runs of frames, each from fresh chain state (denoise history, face tracking), joined in one video; the first 20 frames
-of each window run but are not scored, the Lab summary is printed per window, and each window gives one still. It
-replaces `--start` and `--frames`. The video is tagged BT.709; view it
+of each window run (and are in the video) but are not scored, the Lab summary is printed per window, and with
+several windows each gives one still. Windows must not overlap. It replaces `--start` and `--frames`. The video is tagged BT.709; view it
 at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
-partial video. Undo:
-`Remove-Item -Recurse $D\results\private`.
+partial video. Undo: remove the run's folder,
+named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`); never `q1-orig-d541558`.

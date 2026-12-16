@@ -5,8 +5,8 @@ anchor | face-only lift | shadow toe | sharpen, default look), not its speed or 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N]
         [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
-Writes only to its own folder <data>\\results\\private\\<tag> (never committed, uploaded or shared; the tag is the take,
-the extra version's suffix, -blur, -only for --variant-only and the frame range, so earlier runs are kept):
+Writes only to its own folder <data>\\results\\private\\<take>__<tag> (never committed, uploaded or shared; the tag is
+the extra version's suffix or "base", -blur, -only for --variant-only and the frame range, so earlier runs are kept):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
   beforeafter-<take>-blur.mp4     the same with background blur on (--blur; needs the segmentation model)
   beforeafter-<take>-noface.mp4   the same with the face-aimed step off (--no-face: the chain sees no face, so the
@@ -25,7 +25,7 @@ the extra version's suffix, -blur, -only for --variant-only and the frame range,
                                   the flags above in one video (not with --no-svdlut)
   beforeafter-<take>-face-1.mp4   the same with the look's face step at N (--face N, -2..2 without 0: the face lift's
                                   target 0.40 .. 0.55, default 0.45, and its largest gain; suffix -face+1 for positive steps); it joins the flags above in the one extra video
-  beforeafter-<take><suffix>-<frame>.png  3 stills per video (one per window with --windows), side by side
+  beforeafter-<take><suffix>-<frame>.png  3 stills per video (one per window when there are several), side by side
 --variant-only skips the base chain (and --blur): raw against the extra version only. --windows renders only those
 runs of frames, each from fresh chain state, joined in one video; the first 20 of each run but are not scored, and
 the Lab summary is per window.
@@ -163,8 +163,8 @@ def main():
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
     net = (a.model, a.strength, a.neutral) != ("c", 1.0, False)
-    if not 0 <= a.strength <= 2:
-        sys.exit("--strength must be in [0, 2]")
+    if not 0 <= a.strength <= 2 or round(a.strength, 2) != a.strength:
+        sys.exit("--strength must be in [0, 2] with at most 2 decimals (it names the output)")
     if net and a.no_svdlut:
         sys.exit("--model, --strength and --neutral change the SVDLUT stage: they do not combine with --no-svdlut")
     if a.windows and (a.start or a.frames is not None):
@@ -185,6 +185,8 @@ def main():
             sys.exit("--windows: expected START:COUNT[,START:COUNT...]")
         if any(len(w) != 2 or w[0] < 0 or w[1] <= WARMUP or w[0] + w[1] > meta["frames"] for w in wins):
             sys.exit(f"--windows: each COUNT must exceed {WARMUP} and each window fit the take's {meta['frames']} frames")
+        if any(s0 + c0 > s1 for (s0, c0), (s1, _) in zip(sorted(wins), sorted(wins)[1:])):
+            sys.exit("--windows: windows must not overlap")
         warm = WARMUP
     else:
         stop = meta["frames"] if a.frames is None else min(meta["frames"], a.start + a.frames)
@@ -206,7 +208,7 @@ def main():
         sha = FIVEK_SHA if a.model == "fivek" else CKPT_SHA[a.model]
         if not fetch(benchwin.MODELS / "weights" / "svdlut" / f"{f}.pth", f"{SVD}/{f}.pth", sha):
             sys.exit(f"the {a.model} checkpoint is missing or does not match its pinned sha256")
-    if a.blur:
+    if a.blur and not a.variant_only:
         import background
 
         if not background.QNET.exists():
@@ -224,9 +226,11 @@ def main():
     if not variants:
         sys.exit("--variant-only needs a version to render: add --no-face, --sat1, --face, --model, --strength, ...")
     # Each run writes into its own folder, named by what it rendered; earlier runs' folders are never touched.
-    tag = take.stem + plain + "-blur" * (a.blur and not a.variant_only) + "-only" * a.variant_only + (
+    tag = take.stem + "__" + (plain[1:] or "base") + "-blur" * (a.blur and not a.variant_only) + "-only" * a.variant_only + (
         "-w" + "-".join(f"{s}x{c}" for s, c in wins) if a.windows else
         f"-f{wins[0][0]}x{wins[0][1]}" if a.start or a.frames is not None else "")
+    if tag.startswith("q1-orig"):  # the laptop keeps Q1's first outputs there
+        sys.exit(f"refusing to write into {tag}: rename the take")
     out = benchwin.private(benchwin.DATA / "results" / "private" / tag)
     out.mkdir(parents=True, exist_ok=True)
 
