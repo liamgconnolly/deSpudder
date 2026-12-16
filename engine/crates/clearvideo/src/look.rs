@@ -26,7 +26,7 @@
 use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
-use cv_post::{Edge, LookParams, srgb_to_linear};
+use cv_post::{Edge, LookParams};
 use cv_pre::DenoiseParams;
 use half::f16;
 use serde::de::{DeserializeOwned, IntoDeserializer, value};
@@ -38,16 +38,12 @@ use std::path::{Path, PathBuf};
 
 /// Anchor target (linear-luma p95, darken only; 1.0 never darkens) by `room` step.
 const ROOM: [f64; 5] = [0.45, 0.55, 0.669, 0.80, 1.0];
-/// FaceTone target (sRGB) by `face` step.
-const FACE: [f32; 5] = [0.40, 0.425, 0.45, 0.50, 0.55];
 /// Saturation by `color` step.
 const COLOR: [f32; 5] = [1.0, 1.1, 1.2, 1.3, 1.4];
 /// Unsharp amount by `sharpness` step.
 const SHARPNESS: [f32; 5] = [0.0, 0.3, 0.6, 0.8, 1.0];
 /// The anchor never darkens by more than this factor (it cannot bind at the default target: p95 <= 1).
 const ANCHOR_FLOOR: f64 = 0.4;
-/// The face's largest gain never exceeds this (linear light).
-const FACE_GAIN_CAP: f64 = 4.0;
 /// Tilt of the linear white-balance gains per `warmth` step: (1 + t, 1, 1 - t) with t = step * WARMTH_STEP, then
 /// normalised by LUMA . gains so a neutral grey keeps its luma.
 const WARMTH_STEP: f64 = 0.035;
@@ -292,16 +288,9 @@ impl Look {
 
     /// The post-chain parameters of these steps. The default look gives `LookParams::default()` exactly.
     pub fn params(&self) -> LookParams {
-        let (room, face) = (at(&ROOM, self.room), at(&FACE, self.face));
-        // A darker room must not dim the face: its largest gain grows with the anchor's darkening and with the face
-        // target (exactly 2.0 at the default look).
-        let lin = |v: f32| srgb_to_linear(v) as f64;
-        let face_max_gain = (2.0 * (ROOM[2] / room).max(1.0) * lin(face) / lin(FACE[2])).min(FACE_GAIN_CAP);
         LookParams {
-            anchor_target: room,
+            anchor_target: at(&ROOM, self.room),
             anchor_floor: ANCHOR_FLOOR,
-            face_target: face,
-            face_max_gain,
             saturation: at(&COLOR, self.color),
             sharpen_amount: at(&SHARPNESS, self.sharpness),
             warmth: warmth_gains(self.warmth),
@@ -764,8 +753,6 @@ mod tests {
         let p = |room, face, color, sharpness| Look { room, face, color, sharpness, ..Look::default() }.params();
         let room: Vec<f64> = (-2..=2).map(|s| p(s, 0, 0, 0).anchor_target).collect();
         assert_eq!(room, [0.45, 0.55, 0.669, 0.80, 1.0]);
-        let face: Vec<f32> = (-2..=2).map(|s| p(0, s, 0, 0).face_target).collect();
-        assert_eq!(face, [0.40, 0.425, 0.45, 0.50, 0.55]);
         let color: Vec<f32> = (-2..=2).map(|s| p(0, 0, s, 0).saturation).collect();
         assert_eq!(color, [1.0, 1.1, 1.2, 1.3, 1.4]);
         let sharp: Vec<f32> = (-2..=2).map(|s| p(0, 0, 0, s).sharpen_amount).collect();
@@ -790,33 +777,5 @@ mod tests {
         // chains.look_params for warmth = 2 (the golden-look fixture).
         let want = [1.059_586_4f32, 0.990_267_63, 0.920_948_9];
         assert!(gains(2).iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", gains(2));
-    }
-
-    /// min(4, 2 * max(1, 0.669 / room) * lin(face) / lin(0.45)), spelled out in f64 from the sRGB definition.
-    fn max_gain(room: f64, face: f64) -> f64 {
-        let lin = |v: f64| ((v + 0.055) / 1.055).powf(2.4);
-        (2.0 * (0.669 / room).max(1.0) * lin(face) / lin(0.45)).min(4.0)
-    }
-
-    #[test]
-    fn a_darker_room_does_not_dim_the_face() {
-        let gain = |room, face| Look { room, face, ..Look::default() }.params().face_max_gain;
-        assert_eq!(gain(0, 0), 2.0);
-        // A brighter room never lowers the gain below the face target's own (max(1, ...)).
-        assert!((gain(2, 0) - 2.0).abs() < 1e-12);
-        assert!(gain(-1, 0) > gain(0, 0) && gain(-2, 0) > gain(-1, 0));
-        for (room, face) in [(-2, 0), (-1, -2), (0, 2), (-2, 1), (-2, 2), (1, -1)] {
-            let (r, f) = (ROOM[(room + 2) as usize], FACE[(face + 2) as usize] as f64);
-            let want = max_gain(r, f);
-            assert!(
-                (gain(room, face) - want).abs() < 1e-5 * want,
-                "room {room} face {face}: {} vs {want}",
-                gain(room, face)
-            );
-        }
-        // The cap: the darkest room with the brightest face target.
-        assert_eq!(gain(-2, 2), 4.0);
-        // The value bench/chains.py look_params gives for room=-2, face=1 (the golden-look fixture).
-        assert!((gain(-2, 1) - 3.729472852041388).abs() < 1e-5);
     }
 }

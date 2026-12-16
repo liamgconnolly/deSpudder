@@ -17,6 +17,14 @@
 // block (RUN = LO), so an invocation loads its 3x2 texel neighbourhood once.
 
 #include "common.glsl"
+// The toe's state follows the other bindings.
+#if (defined(BG_BLUR) || defined(BG_IMAGE)) && defined(REACTIONS)
+#define TOE_BIND 6
+#elif defined(BG_BLUR) || defined(BG_IMAGE) || defined(REACTIONS)
+#define TOE_BIND 4
+#else
+#define TOE_BIND 2
+#endif
 #include "toe.glsl"
 #include "pack.glsl"
 #if defined(BG_BLUR) || defined(BG_IMAGE)
@@ -56,8 +64,6 @@ layout(push_constant) uniform P {
     float thr;
     float amount;
     float k[R + 1];   // kernel taps by distance from the centre
-    float b;          // the toe's black point (no toe when b <= TOE_BLACK) and its b_eff (toe.glsl)
-    float b_eff;
 #ifdef BACKGROUND
     uint has_mask;    // 0: no mask, the whole frame is background (coef is not read)
     float edge_lo;    // the edge's alpha remap (background.glsl edge_remap)
@@ -80,7 +86,7 @@ int reflect101(int i, int n) {
 
 // The toe's output at q.
 vec3 toed(ivec2 q) {
-    return shadow_toe(imageLoad(src, q).rgb, pc.b, pc.b_eff);
+    return shadow_toe(imageLoad(src, q).rgb, toe_state.b, toe_state.b_eff);
 }
 
 void main() {

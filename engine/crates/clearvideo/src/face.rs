@@ -8,7 +8,24 @@
 use crate::pipeline::{HEIGHT, WIDTH};
 use cv_camera::Camera;
 use cv_npu::Face;
-use cv_post::{Birth, FACE_SLOTS, FaceSlot};
+/// Faces tracked at once.
+pub const FACE_SLOTS: usize = 4;
+
+/// How a slot's face starts on the frame it is born: `First`, the session's first face; `Later`, any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Birth {
+    First,
+    Later,
+}
+
+/// One tracked face: its `[x, y, w, h]` box, its ramp (1 normally, below 1 while it fades out) and `birth` on the
+/// frame it was born.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSlot {
+    pub rect: [u32; 4],
+    pub ramp: f64,
+    pub birth: Option<Birth>,
+}
 use std::f64::consts::PI;
 use std::io::ErrorKind;
 

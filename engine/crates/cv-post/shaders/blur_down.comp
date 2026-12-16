@@ -7,6 +7,7 @@
 // group's texels in shared memory), then one per texel sums its block.
 
 #include "common.glsl"
+#define TOE_BIND 3
 #include "toe.glsl"
 #include "background.glsl"
 
@@ -22,8 +23,6 @@ layout(binding = 1, rg32f) uniform readonly image2D coef;    // (A, B), 480x270
 layout(binding = 2, rgba32f) uniform writeonly image2D dst;
 
 layout(push_constant) uniform P {
-    float b;         // the toe's black point and b_eff (toe.glsl)
-    float b_eff;
     uint has_mask;   // 0: no mask, w = 1 (coef is not read)
 } pc;
 
@@ -39,7 +38,7 @@ void main() {
     }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    vec3 v = shadow_toe(imageLoad(src, p).rgb, pc.b, pc.b_eff);
+    vec3 v = shadow_toe(imageLoad(src, p).rgb, toe_state.b, toe_state.b_eff);
     float w = 1.0;
     if (pc.has_mask != 0u) {
         int x0, x1, y0, y1;

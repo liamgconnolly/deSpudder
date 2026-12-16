@@ -2,8 +2,7 @@
 //! (`SvdlutTables`), the chain's histograms of its output (`SvdlutStats`), and `SvdlutApply`, its pass of its own (the
 //! stage the golden tests check). The chain has no SVDLUT image: the passes that read its output apply it themselves.
 
-use crate::tone::face_core;
-use crate::{FACE_SLOTS, GTAB_LEN, LTAB_LEN, check_size, groups, put_f32, shaders};
+use crate::{GTAB_LEN, LTAB_LEN, check_size, groups, put_f32, shaders};
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
@@ -94,13 +93,12 @@ impl SvdlutApply {
     }
 }
 
-/// The linear-luma histograms the chain takes of the SVDLUT output, applying the tables to the pre-chain output in the
+/// The linear-luma histogram the chain takes of the SVDLUT output, applying the tables to the pre-chain output in the
 /// pass (shaders/svdlut_hist.comp): the highlight anchor's p95 over the frame at stride 8 (what `LumaPercentile::linear`
-/// takes of the SVDLUT image) and each face slot's face-core median (what `FaceStat` takes).
+/// takes of the SVDLUT image).
 pub(crate) struct SvdlutStats {
     pipe: Pipeline,
     anchor: Hist,
-    face: [Hist; FACE_SLOTS],
     w: u32,
     h: u32,
 }
@@ -114,7 +112,6 @@ impl SvdlutStats {
                 28,
             )?,
             anchor: Hist::new(gpu)?,
-            face: [Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?],
             w,
             h,
         })
@@ -144,25 +141,13 @@ impl SvdlutStats {
         self.record(cmd, input, tables, &self.anchor, [0, 0, self.w, self.h], 8);
     }
 
-    /// Face slot `slot`'s histogram of the core of `face` (`[x, y, w, h]`) in `input` under `tables`.
-    pub(crate) fn record_face<'a>(
-        &'a self,
-        cmd: &mut Cmd<'a>,
-        input: &'a Image,
-        tables: &'a SvdlutTables,
-        slot: usize,
-        face: [u32; 4],
-    ) {
-        self.record(cmd, input, tables, &self.face[slot], face_core(face, self.w, self.h), 1);
+    /// The anchor's histogram, for the GPU state pass (`StatePass::record_exposure`).
+    pub(crate) fn anchor(&self) -> &Hist {
+        &self.anchor
     }
 
     /// The p95 of the anchor's histogram (after the submission completed); resets it.
     pub(crate) fn anchor_p95(&mut self) -> Result<f32> {
         self.anchor.take_quantile(0.95).context("empty luma histogram")
-    }
-
-    /// The median of face slot `slot`'s histogram (after the submission completed); resets it.
-    pub(crate) fn face_median(&mut self, slot: usize) -> Result<f32> {
-        self.face[slot].take_quantile(0.5).context("the face core is empty")
     }
 }

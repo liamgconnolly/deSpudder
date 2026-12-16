@@ -6,6 +6,7 @@
 // one pixel, then one per texel sums its block.
 
 #include "common.glsl"
+#define TOE_BIND 2
 #include "toe.glsl"
 #include "background.glsl"
 
@@ -17,16 +18,11 @@ layout(local_size_x = GW, local_size_y = GH) in;
 layout(binding = 0, rgba16f) uniform readonly image2D src;   // the final pass's input (MafTone's output)
 layout(binding = 1, r32f) uniform writeonly image2D dst;
 
-layout(push_constant) uniform P {
-    float b;       // the toe's black point and b_eff (toe.glsl)
-    float b_eff;
-} pc;
-
 shared float ys[GH][GW];
 
 void main() {
     ivec2 l = ivec2(gl_LocalInvocationID.xy);
-    ys[l.y][l.x] = luma601(shadow_toe(imageLoad(src, ivec2(gl_GlobalInvocationID.xy)).rgb, pc.b, pc.b_eff));
+    ys[l.y][l.x] = luma601(shadow_toe(imageLoad(src, ivec2(gl_GlobalInvocationID.xy)).rgb, toe_state.b, toe_state.b_eff));
     barrier();
     int t = int(gl_LocalInvocationIndex);
     if (t >= (GW / LO) * (GH / LO)) return;

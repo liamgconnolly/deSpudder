@@ -36,7 +36,7 @@
 
 mod hands;
 
-use crate::face::{FaceTracker, SlotState};
+use crate::face::{FACE_SLOTS, FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Reactions, Segmentation, SegmentationTiming, load_cvbg};
 use crate::signals;
 use crate::state::BackgroundState;
@@ -44,7 +44,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use cv_gpu::{Buffer, DecodeTimings, Decoder, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Faces, Npu, SEG_ALPHA_BYTES, SEG_IN_ROW, Seg, SegLib, Svdlut};
 use cv_post::{
-    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
+    Background, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
 };
 use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
@@ -112,10 +112,6 @@ pub struct FaceInfo {
     pub state: SlotState,
     /// 1 while found or held, then falling to 0 as the face fades out.
     pub ramp: f64,
-    /// FaceTone's face-core median (linear luma) of this face; None while it fades out.
-    pub median: Option<f32>,
-    /// This face's EMA'd log gain (before the ramp); None before its first measurement.
-    pub log_gain: Option<f32>,
 }
 
 /// The background of the last frame (`Scalars::background`, None while it is off).
@@ -161,10 +157,6 @@ pub struct Scalars {
     pub sigma: f32,
     /// The scene's brightness this frame: np.percentile(y[::8, ::8], 95) of the pre-chain's deblocked sRGB luma.
     pub scene_p95: f32,
-    /// The face lift's fade for it (1 in a lit scene, 0 in a near-black one) and the largest face gain that leaves
-    /// (the look's `face_max_gain` at fade 1, no lift at 0).
-    pub face_fade: f64,
-    pub face_max_gain: f64,
     /// sigma_med and threshold of this frame's deblock.
     pub deblock_sigma: f32,
     pub deblock_t: f32,
@@ -181,10 +173,7 @@ pub struct Scalars {
     /// This frame's face detection: None = not run (not its turn, or the NPU is down), Some(None) = the primary was
     /// not matched (no face scored >= 0.6, or only others), Some(Some(score)) = the score of its detection.
     pub detection: Option<Option<f32>>,
-    /// FaceTone's face-core median (linear luma) of the primary on this frame; None without a primary or while it
-    /// fades out.
-    pub face_median: Option<f32>,
-    /// FaceTone's and ShadowToe's EMA state.
+    /// The anchor's and ShadowToe's EMA state.
     pub post: PostState,
     /// The look the post-chain used (the tunables in force).
     pub look: LookParams,
@@ -395,23 +384,19 @@ impl Pipeline {
         let e = self.enhance.as_ref()?;
         let (deblock_sigma, deblock_t) = e.pre.deblock_sigma_t();
         let calib = e.pre.calib();
-        let (medians, post) = (e.post.face_medians(), e.post.state());
+        let post = e.post.state();
         let faces = std::array::from_fn(|i| {
             e.face.slots()[i].as_ref().map(|s| FaceInfo {
                 id: s.id(),
                 rect: s.rect(),
                 state: s.state(),
                 ramp: s.ramp(),
-                median: medians[i],
-                log_gain: post.log_gain[i],
             })
         });
         let primary = e.face.primary();
         Some(Scalars {
             sigma: e.sigma,
             scene_p95: e.scene_p95,
-            face_fade: e.post.face_fade(),
-            face_max_gain: e.post.face_max_gain(),
             deblock_sigma,
             deblock_t,
             nlf: calib.nlf,
@@ -421,7 +406,6 @@ impl Pipeline {
             primary,
             primary_switch: e.face.switched(),
             detection: e.detection,
-            face_median: primary.and_then(|p| medians[p]),
             post,
             look: *e.post.look(),
             npu_ok: e.backbone_ms.is_some(),
@@ -788,10 +772,9 @@ impl Enhance {
         self.sigma = pre.sigma;
         self.scene_p95 = pre.scene_p95;
         self.face_used = self.face.primary_rect();
-        let faces = self.face.post_faces();
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
-        let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
+        let params = PostParams { gtab, ltab, bias, sigma: pre.sigma, background };
         self.post.run_packed(gpu, pre.image, &params, out)
     }
 }

@@ -292,9 +292,8 @@ impl Recorder {
         if let Some(p) = t.post {
             write!(
                 w,
-                ",\"post\":{{\"face_mask\":{:.3},\"face_stat\":{:.3},\"anchor_pct\":{:.3},\"facetone\":{:.3},\
-                 \"sharpen\":{:.3}",
-                p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.sharpen
+                ",\"post\":{{\"anchor_pct\":{:.3},\"tone\":{:.3},\"state\":{:.3},\"sharpen\":{:.3}",
+                p.anchor_pct, p.tone, p.state, p.sharpen
             )?;
             // The background passes, when any ran (the final pass's composite is in `sharpen`).
             let b = p.background;
@@ -346,14 +345,11 @@ fn stages(w: &mut impl Write, name: &str, ts: &Timestamps) -> io::Result<()> {
 }
 
 /// The last frame's scalars as JSON fields, each with a leading comma (nothing in the bypass): `sigma` (sigma_med),
-/// `scene_p95` (the deblocked luma's p95, sRGB [0, 1]), `face_fade` (the face lift's fade for it: 1 lit, 0 in a
-/// near-black scene) and `face_max_gain` (the largest face gain it leaves),
-/// `deblock_sigma`, `deblock_t`, `nlf` and `rej` (8 luma bands), `face` (the `[x, y, w, h]` box of the AE primary
+/// `scene_p95` (the deblocked luma's p95, sRGB [0, 1]), `deblock_sigma`, `deblock_t`, `nlf` and `rej` (8 luma bands), `face` (the `[x, y, w, h]` box of the AE primary
 /// the post-chain used, or null), `face_detect` (detection ran on this frame), `faces` (every tracked face, see
 /// [`faces`]), `primary` (its id) and `primary_switch`, `face_score` (the primary's detection score; null: not run,
-/// or not matched), `face_median` (the primary's face-core median, linear luma), `log_gain` (its EMA'd log gain),
-/// `exposure` (the EMA-smoothed linear anchor multiplier; null before the first frame), `toe_bp` (ShadowToe's black
-/// point), `look` (the tunables in force: anchor target, face target and largest gain, saturation, sharpen amount and
+/// or not matched), `exposure` (the EMA-smoothed linear anchor multiplier; null before the first frame), `toe_bp` (ShadowToe's black
+/// point), `look` (the tunables in force: anchor target, saturation, sharpen amount and
 /// the linear warmth gains), `npu_ok` (the tables come from this frame's backbone dispatch), `bias`, `gtab`/`ltab`
 /// as {min, max, mean}, and while a background mode is on `background` (see [`background`]).
 pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
@@ -361,7 +357,7 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
         return Ok(());
     };
     write!(w, ",\"sigma\":{},\"deblock_sigma\":{},\"deblock_t\":{}", s.sigma, s.deblock_sigma, s.deblock_t)?;
-    write!(w, ",\"scene_p95\":{},\"face_fade\":{},\"face_max_gain\":{}", s.scene_p95, s.face_fade, s.face_max_gain)?;
+    write!(w, ",\"scene_p95\":{}", s.scene_p95)?;
     for (key, v) in [("nlf", &s.nlf), ("rej", &s.rej)] {
         write!(w, ",\"{key}\":[{}", v[0])?;
         for x in &v[1..] {
@@ -377,8 +373,6 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     faces(w, &s.faces, s.primary, s.primary_switch)?;
     let fields = [
         ("face_score", s.detection.flatten()),
-        ("face_median", s.face_median),
-        ("log_gain", s.primary.and_then(|p| s.post.log_gain[p])),
         ("exposure", s.post.exposure),
         ("toe_bp", s.post.bp),
     ];
@@ -391,10 +385,8 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     let l = &s.look;
     write!(
         w,
-        ",\"look\":{{\"anchor\":{},\"face\":{},\"face_max_gain\":{},\"saturation\":{},\"sharpen\":{},\"warmth\":[{},{},{}]}}",
+        ",\"look\":{{\"anchor\":{},\"saturation\":{},\"sharpen\":{},\"warmth\":[{},{},{}]}}",
         l.anchor_target,
-        l.face_target,
-        l.face_max_gain,
         l.saturation,
         l.sharpen_amount,
         l.warmth[0],
@@ -508,8 +500,7 @@ fn background(w: &mut impl Write, b: &BackgroundScalars) -> io::Result<()> {
 }
 
 /// `,"faces":[{...}, ...],"primary":id,"primary_switch":bool`: the tracked faces (at most 4, by slot) with their id,
-/// box, state (`tracked`, `held`, `ramping`), gain ramp, face-core median and EMA'd log gain (null: not measured), and
-/// the primary's id (null: none). At most about 150 bytes per face.
+/// box, state (`tracked`, `held`, `ramping`) and gain ramp, and the primary's id (null: none). At most about 150 bytes per face.
 fn faces(w: &mut impl Write, faces: &[Option<FaceInfo>], primary: Option<usize>, switched: bool) -> io::Result<()> {
     w.write_all(b",\"faces\":[")?;
     for (n, (slot, f)) in faces.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))).enumerate() {
@@ -522,12 +513,6 @@ fn faces(w: &mut impl Write, faces: &[Option<FaceInfo>], primary: Option<usize>,
             f.state.name(),
             f.ramp as f32
         )?;
-        for (key, v) in [("median", f.median), ("log_gain", f.log_gain)] {
-            match v {
-                Some(v) => write!(w, ",\"{key}\":{v}")?,
-                None => write!(w, ",\"{key}\":null")?,
-            }
-        }
         w.write_all(b"}")?;
     }
     match primary.and_then(|p| faces[p].as_ref()) {
@@ -611,8 +596,6 @@ mod tests {
                 rect: [1920, 1080, 1920, 1080],
                 state: crate::face::SlotState::Ramping,
                 ramp: 0.123_456_78,
-                median: Some(-1e-45),
-                log_gain: Some(-1e-45),
             })
         };
         let mut out = Vec::new();
