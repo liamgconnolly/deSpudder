@@ -132,19 +132,13 @@ impl Golden {
         out.copy_from_slice(&v[8 * i..8 * i + 8]);
         out
     }
+}
 
-    pub fn packets(&self) -> Vec<Vec<u8>> {
-        let data = std::fs::read(self.root.join(self.meta["mjpeg"].as_str().unwrap())).unwrap();
-        let mut out = Vec::new();
-        let mut pos = 0;
-        for s in self.meta["packet_sizes"].as_array().unwrap() {
-            let n = s.as_u64().unwrap() as usize;
-            out.push(data[pos..pos + n].to_vec());
-            pos += n;
-        }
-        assert_eq!(out.len(), self.frames, "{}: packet count vs frames; re-render with bench/golden.py", self.take);
-        out
-    }
+/// A synthetic 1080p frame on the 8-bit grid (values k/255, `upload_rgb`'s input), different for every `i`: for the
+/// tests that check behaviour or allocation, not pixel values against a fixture.
+pub fn synthetic_frame(i: usize) -> Vec<f32> {
+    let (w, h) = (W as usize, H as usize);
+    (0..w * h * 3).map(|k| ((k / 3 % w + 2 * (k / 3 / w) + 5 * i + 80 * (k % 3)) % 256) as f32 / 255.0).collect()
 }
 
 fn channels(f: Fmt) -> usize {
@@ -230,38 +224,4 @@ pub fn psnr(a: &[f32], b: &[f32]) -> f64 {
 pub fn max_abs_u8(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
-}
-
-/// chains.frame_noise between two consecutive u8 RGB outputs (luma via chains.LUMA in f32).
-pub fn frame_noise(prev_rgb: &[u8], rgb: &[u8]) -> f64 {
-    let luma = |c: &[u8; 3]| c[0] as f32 * 0.2126 + c[1] as f32 * 0.7152 + c[2] as f32 * 0.0722;
-    let mut d: Vec<f32> = prev_rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(rgb.as_chunks::<3>().0)
-        .map(|(a, b)| (luma(b) - luma(a)).abs())
-        .collect();
-    let n = d.len();
-    // np.percentile(d, 90), linear interpolation between order statistics
-    let pos = 0.9 * (n - 1) as f64;
-    let lo = pos.floor() as usize;
-    let (_, &mut a, rest) = d.select_nth_unstable_by(lo, f32::total_cmp);
-    let b = if lo + 1 < n { rest.iter().copied().fold(f32::INFINITY, f32::min) } else { a };
-    let p90 = a as f64 + (b as f64 - a as f64) * (pos - lo as f64);
-    let (mut s, mut c) = (0.0f64, 0usize);
-    for &v in &d {
-        if v as f64 <= p90 {
-            s += v as f64;
-            c += 1;
-        }
-    }
-    s / c as f64 * (std::f64::consts::PI / 2.0).sqrt() / std::f64::consts::SQRT_2
-}
-
-/// Where the B1 validation artifacts go.
-pub fn out_dir() -> PathBuf {
-    let d = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/clearvideo/b1");
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }

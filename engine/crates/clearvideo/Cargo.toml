@@ -8,7 +8,6 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
 half.workspace = true
 serde.workspace = true
 toml.workspace = true

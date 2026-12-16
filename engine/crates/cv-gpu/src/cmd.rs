@@ -1,7 +1,5 @@
 //! Command recording: dispatch with a barrier after it, copies, timestamps, submit and wait.
 
-#[cfg(target_os = "linux")]
-use crate::decoder::Imported;
 use crate::gpu::{Dev, Gpu, MAX_TIMESTAMPS, Slot};
 use crate::resources::{Bind, Buffer, BufferInner, Image, ImageInner, Pipeline, PipelineInner, Res, color_range};
 use anyhow::{Result, bail, ensure};
@@ -19,11 +17,9 @@ pub(crate) enum Keep {
     Image(Arc<ImageInner>),
     Buffer(Arc<BufferInner>),
     Pipeline(Arc<PipelineInner>),
-    #[cfg(target_os = "linux")]
-    Imported(Arc<Imported>),
 }
 
-/// A descriptor as the dispatch needs it. Internal resources (imported dma-buf images) go through this too.
+/// A descriptor as the dispatch needs it.
 #[derive(Clone, Copy)]
 pub(crate) enum Bound {
     None,
@@ -180,12 +176,7 @@ impl<'a> Cmd<'a> {
         self.dispatch_bound(p, &bound[..res.len()], push, groups);
     }
 
-    /// Hold `k` until this submission completes.
-    pub(crate) fn keep(&mut self, k: Keep) {
-        self.slot().keep.push(k);
-    }
-
-    /// `dispatch` on raw descriptors; the caller keeps the bound resources alive through `keep`.
+    /// `dispatch` on raw descriptors; the caller keeps the bound resources alive.
     pub(crate) fn dispatch_bound(&mut self, p: &Pipeline, bound: &[Bound], push: &[u8], groups: [u32; 3]) {
         let pi = &*p.inner;
         assert_eq!(
@@ -344,60 +335,6 @@ impl<'a> Cmd<'a> {
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(img.inner.image),
-        );
-    }
-
-    /// First use of an imported dma-buf image: UNDEFINED -> GENERAL, released to the foreign producer (the VA-API
-    /// decoder). Between frames the image is always in this state: GENERAL, owned by `QUEUE_FAMILY_FOREIGN_EXT`.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn init_foreign(&mut self, img: &Arc<Imported>) {
-        self.slot().keep.push(Keep::Imported(img.clone()));
-        // The first use takes the image on this queue family (implicitly); the layout transition happens here,
-        // then a plain GENERAL -> GENERAL release, the same as after every frame.
-        self.image_barrier(
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(img.image),
-        );
-        self.release_foreign(img);
-    }
-
-    /// Acquire an imported dma-buf image from the foreign producer: invalidates the device caches for it so
-    /// shaders read what the decoder wrote. Pair with `release_foreign` after the last read.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn acquire_foreign(&mut self, img: &Arc<Imported>) {
-        self.slot().keep.push(Keep::Imported(img.clone()));
-        self.image_barrier(
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .dst_queue_family_index(self.dev.qfam)
-                .image(img.image),
-        );
-    }
-
-    /// Release an imported dma-buf image back to the foreign producer after the last shader read, so the next
-    /// decode may overwrite it.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn release_foreign(&mut self, img: &Arc<Imported>) {
-        self.image_barrier(
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(self.dev.qfam)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .image(img.image),
         );
     }
 

@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::{H, TAKES, W, golden};
-use cv_gpu::{Decoder, Gpu, Mem};
+use common::{H, W, synthetic_frame};
+use cv_gpu::{Gpu, Mem, upload_rgb};
 use cv_pre::{FACE_BYTES, PreChain};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -44,24 +44,23 @@ static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn steady_state_frames_do_not_allocate() {
-    let g = golden(TAKES[0]);
-    let packets = g.packets();
     let gpu = Gpu::new().unwrap();
-    let mut dec = Decoder::new(&gpu, W, H).unwrap();
+    // Four distinct synthetic frames, uploaded before the count, in turn.
+    let images: Vec<_> = (0..4).map(|i| upload_rgb(&gpu, &synthetic_frame(i), W, H).unwrap()).collect();
+    let frames = 30;
     let mut chain = PreChain::new(&gpu).unwrap();
     let mut face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
-    let mut frame = |(i, pkt): (usize, &Vec<u8>)| {
-        let img = dec.decode(&gpu, pkt).unwrap();
-        let out = chain.run(&gpu, img, i.is_multiple_of(2).then_some(&face)).unwrap();
+    let mut frame = |i: usize| {
+        let out = chain.run(&gpu, &images[i % images.len()], i.is_multiple_of(2).then_some(&face)).unwrap();
         std::hint::black_box((out.rgb224[0], out.sigma));
         std::hint::black_box((chain.timestamps(), face.mapped()[0]));
     };
     // Warm-up: the first frame takes the short path; command slots and their scratch lists are created on first use.
-    packets[..3].iter().enumerate().for_each(&mut frame);
+    (0..3).for_each(&mut frame);
     let before = ALLOCATIONS.with(Cell::get);
-    let n = packets.len() - 3;
-    packets.iter().enumerate().skip(3).for_each(&mut frame);
+    let n = frames - 3;
+    (3..frames).for_each(&mut frame);
     let allocations = ALLOCATIONS.with(Cell::get) - before;
-    println!("{allocations} heap allocations in {n} steady-state PreChain frames ({})", g.take);
+    println!("{allocations} heap allocations in {n} steady-state PreChain frames (synthetic)");
     assert_eq!(allocations, 0);
 }

@@ -20,15 +20,9 @@ pub(crate) struct Slot {
     pub keep: Vec<crate::cmd::Keep>,
 }
 
-/// Extension entry points and capabilities for importing VA-API surfaces as dma-buf images.
-pub(crate) struct DmabufImport {
-    pub render_minor: u32,
-}
-
 pub(crate) struct Dev {
     pub _entry: Entry,
     pub instance: Instance,
-    pub phys: vk::PhysicalDevice,
     pub device: Device,
     pub queue: Mutex<vk::Queue>,
     pub qfam: u32,
@@ -49,7 +43,6 @@ pub(crate) struct Dev {
     pub name: String,
     /// The queue was created with VK_KHR_global_priority HIGH (the process holds CAP_SYS_NICE).
     pub high_priority: bool,
-    pub dmabuf: Option<DmabufImport>,
 }
 
 impl Dev {
@@ -233,29 +226,7 @@ impl Gpu {
         if !has_ext(&exts, ash::khr::push_descriptor::NAME) {
             bail!("the device lacks VK_KHR_push_descriptor");
         }
-        let mut enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
-        let dmabuf_exts = [
-            ash::khr::external_memory_fd::NAME,
-            ash::ext::external_memory_dma_buf::NAME,
-            ash::ext::image_drm_format_modifier::NAME,
-            ash::ext::queue_family_foreign::NAME,
-            ash::ext::physical_device_drm::NAME,
-        ];
-        let dmabuf_ok = dmabuf_exts.iter().all(|n| has_ext(&exts, n));
-        if dmabuf_ok {
-            enabled.extend(dmabuf_exts.iter().map(|n| n.as_ptr()));
-        }
-
-        let mut render_minor = None;
-        if dmabuf_ok {
-            let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-            // SAFETY: valid physical device; the extension is supported.
-            unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
-            if drm.has_render != 0 {
-                render_minor = Some(drm.render_minor as u32);
-            }
-        }
+        let enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
 
         // A HIGH global-priority queue when this process may have one, so its work wins over desktop apps' work.
         // The driver lists HIGH for the family only when the process may use it (on Linux, CAP_SYS_NICE); otherwise
@@ -337,7 +308,6 @@ impl Gpu {
                 push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
                 _entry: entry,
                 instance,
-                phys,
                 device,
                 queue: Mutex::new(queue),
                 qfam,
@@ -351,7 +321,6 @@ impl Gpu {
                 submits: AtomicU64::new(0),
                 name,
                 high_priority,
-                dmabuf: render_minor.map(|render_minor| DmabufImport { render_minor }),
             }
         };
         Ok(Gpu { dev: Arc::new(dev) })

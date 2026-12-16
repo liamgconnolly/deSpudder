@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 /// Face detection runs on every `FACE_EVERY`-th frame (15 Hz at the camera's 30 fps), from the first frame after a
 /// reset: the prototype's frames 0, 2, 4, ... (`chains.run_chain`), which the end-to-end metric reproduces.
 pub const FACE_EVERY: u32 = 2;
-/// The source time (ns) of frame `index` of an offline run: the recording's frames are at 30 fps.
+/// The source time (ns) of frame `index` of a replay: the recording's frames are at 30 fps.
 pub fn frame_ns(index: u64) -> u64 {
     index * 1_000_000_000 / 30
 }
@@ -220,7 +220,7 @@ impl Slot {
 ///   widest remaining at once when its slot frees. A primary that missed the last round or is fading is not taken over,
 ///   whatever the challenger's timer says: the timer restarts, counting from the primary's return.
 ///
-/// Time is source time: the frame's capture timestamp live, `frame_index * 1e9 / 30` offline. It stops while the
+/// Time is source time: the frame's capture timestamp live, `frame_index * 1e9 / 30` in a replay. It stops while the
 /// detector is down (`tick`'s `up`), so an NPU outage holds the faces as it always did.
 #[derive(Debug, Default)]
 pub struct FaceTracker {

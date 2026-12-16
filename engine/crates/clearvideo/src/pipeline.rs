@@ -1,6 +1,6 @@
-//! The per-frame image path: camera JPEG in, final working image out.
+//! The per-frame image path: decoded camera frame in, final working image out.
 //!
-//! decode → `PreChain::submit` (one GPU submission: the pre-chain and every net input of the frame) → the nets due on
+//! frame → `PreChain::submit` (one GPU submission: the pre-chain and every net input of the frame) → the nets due on
 //! the frame in one `Nets::run` (one NPU wait): the backbone on the 224² input → `Svdlut` (heads, EMA 0.8, tables);
 //! YuNet on the 640×360 luma (every 2nd frame, 15 Hz: up to four faces, tracked in slots that hold their box between
 //! detections and through misses, one of them the AE primary); person segmentation while `background` is blur or
@@ -19,7 +19,7 @@ use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Reactions, Segmentation, SegmentationTiming, load_cvbg};
 use crate::state::BackgroundState;
 use anyhow::{Context, Result, anyhow};
-use cv_gpu::{Buffer, DecodeTimings, Decoder, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
+use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Faces, Inputs, Nets, Outputs, SEG_ALPHA_BYTES, SEG_IN_ROW, Svdlut};
 use cv_post::{
     Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
@@ -41,7 +41,7 @@ const NPU_RETRY_MAX: Duration = Duration::from_secs(30);
 /// shortcut: the nets' OpenVINO device is fixed, a config key once a second device is wanted.
 const NPU_DEVICE: &str = "NPU";
 const NPU_FIX: &str = "prepare the nets with win/prep_models.py and bench/export_heads.py into that directory \
-                       (DESPUDDER_DATA), or set enhance = false (--enhance false) for the bypass";
+                       (DESPUDDER_DATA), or open the pipeline with enhance = false for the bypass";
 /// The `background` status in the bypass.
 const BYPASS: &str = "the engine runs without enhancement (enhance = false)";
 
@@ -53,28 +53,10 @@ const _: () = assert!(
         && SEG_ALPHA_BYTES == (MASK_W * MASK_H) as usize
 );
 
-/// Why a frame produced no image.
-#[derive(Debug)]
-pub enum FrameError {
-    /// This frame is unusable (an undecodable JPEG); the next one may be fine.
-    Skip(anyhow::Error),
-    /// The engine cannot go on (a poisoned GPU, a GPU or NPU failure that cannot be recovered).
-    Fatal(anyhow::Error),
-}
-
-impl FrameError {
-    pub fn into_inner(self) -> anyhow::Error {
-        match self {
-            FrameError::Skip(e) | FrameError::Fatal(e) => e,
-        }
-    }
-}
-
 /// Costs of the last frame. `pre`, `post` are None in the bypass. The nets run together in one wait: each NPU time is
 /// that wait's wall ms (the same value for every net of the frame), None when the net did not run (bypass, not its
 /// turn, or the NPU is down).
 pub struct Timings<'a> {
-    pub decode: DecodeTimings,
     pub pre: Option<&'a [Option<Timestamps>; 2]>,
     pub post: Option<PostTimings>,
     pub backbone_ms: Option<f32>,
@@ -176,10 +158,9 @@ pub struct Scalars {
     pub hands: Option<HandsScalars>,
 }
 
-/// MJPEG -> the final frame packed for output (YUYV or rgb24, from the working image before its u8 clip). With
-/// `enhance = false` the decoded image is the output (the bypass).
+/// A decoded camera frame -> the final frame packed for output (YUYV or rgb24, from the working image before its u8
+/// clip). With `enhance = false` the input frame is the output (the bypass).
 pub struct Pipeline {
-    decoder: Decoder,
     enhance: Option<Enhance>,
 }
 
@@ -188,7 +169,7 @@ impl Pipeline {
     /// here, naming the directory.
     pub fn new(gpu: &Gpu, enhance: bool) -> Result<Pipeline> {
         let enhance = if enhance { Some(Enhance::new(gpu)?) } else { None };
-        Ok(Pipeline { decoder: Decoder::new(gpu, WIDTH, HEIGHT)?, enhance })
+        Ok(Pipeline { enhance })
     }
 
     /// Back to the initial stage state (a new stream: the next frame is a first frame, the EMAs start over, no
@@ -230,8 +211,8 @@ impl Pipeline {
         }
     }
 
-    /// Waits until the look's background picture is loaded (or failed). `offline` calls it after `set_look`, so that
-    /// a replay does not depend on how fast that was; a live caller never waits for it.
+    /// Waits until the look's background picture is loaded (or failed). A replay calls it after `set_look`, so that
+    /// it does not depend on how fast that was; a live caller never waits for it.
     pub fn settle(&mut self) {
         if let Some(e) = &mut self.enhance {
             e.bg.take_loaded(true);
@@ -264,39 +245,25 @@ impl Pipeline {
         }
     }
 
-    /// Processes one camera JPEG captured at `ts_ns` (source time, ns: the capture timestamp live, the frame index at
-    /// 30 fps offline; the face tracker's holds and the primary's 2 s run on it) and packs it into `out`: the
-    /// post-chain's last pass writes it, the bypass converts the decoded image. The bytes are valid until `out`'s
-    /// converter is used again.
-    pub fn process<'o>(
-        &mut self,
-        gpu: &Gpu,
-        jpeg: &[u8],
-        ts_ns: u64,
-        out: PackOut<'o>,
-    ) -> Result<&'o [u8], FrameError> {
-        let img = self.decoder.decode(gpu, jpeg).map_err(|e| match gpu.is_poisoned() {
-            true => FrameError::Fatal(e.context("the GPU is unusable")),
-            false => FrameError::Skip(e),
-        })?;
-        // The decode's conversion is not waited for: the next submission follows it on the queue.
+    /// Processes one decoded camera frame captured at `ts_ns` (source time, ns: the capture timestamp, or the frame
+    /// index at 30 fps in a replay; the face tracker's holds and the primary's 2 s run on it) and packs it into `out`:
+    /// the post-chain's last pass writes it, the bypass converts `frame`. `frame` is an Rgba16f `WIDTH` x `HEIGHT`
+    /// image of sRGB-encoded RGB on the 8-bit grid (k/255 in [0, 1], full-range BT.601 from the camera's YCbCr), alpha
+    /// 1: what the VA-API MJPEG decoder handed the pre-chain, and what `cv_gpu::upload_rgb` makes of rgb24 / 255. Its
+    /// writes must be submitted to the queue before this call. The bytes are valid until `out`'s converter is used
+    /// again.
+    pub fn process<'o>(&mut self, gpu: &Gpu, frame: &Image, ts_ns: u64, out: PackOut<'o>) -> Result<&'o [u8]> {
         let Some(e) = &mut self.enhance else {
-            let packed = out.convert(gpu, img).map_err(FrameError::Fatal)?;
-            self.decoder.finish().map_err(FrameError::Fatal)?;
-            return Ok(packed);
+            return out.convert(gpu, frame);
         };
-        e.frame(gpu, img, ts_ns, &out).map_err(FrameError::Fatal)?;
-        // Done since the pre-chain's wait; this only records its GPU time.
-        self.decoder.finish().map_err(FrameError::Fatal)?;
+        e.frame(gpu, frame, ts_ns, &out)?;
         Ok(out.packed())
     }
 
     pub fn timings(&self) -> Timings<'_> {
-        let decode = self.decoder.timings();
         match &self.enhance {
-            None => Timings { decode, pre: None, post: None, backbone_ms: None, face_ms: None, seg_ms: None },
+            None => Timings { pre: None, post: None, backbone_ms: None, face_ms: None, seg_ms: None },
             Some(e) => Timings {
-                decode,
                 pre: Some(e.pre.timestamps()),
                 post: Some(e.post.timings()),
                 backbone_ms: e.backbone_ms,
@@ -304,16 +271,6 @@ impl Pipeline {
                 seg_ms: e.seg_ms,
             },
         }
-    }
-
-    /// The AE primary's face box in use (None in the bypass, or without a face).
-    pub fn face(&self) -> Option<[u32; 4]> {
-        self.enhance.as_ref().and_then(|e| e.face.primary_rect())
-    }
-
-    /// The prepared models' directory the nets were compiled from (None in the bypass).
-    pub fn models_dir(&self) -> Option<&Path> {
-        self.enhance.as_ref().map(|e| e.link.models.as_path())
     }
 
     pub fn scalars(&self) -> Option<Scalars> {
@@ -358,31 +315,6 @@ impl Pipeline {
     /// The SVDLUT tables of the last frame: gtab, ltab, bias (None in the bypass).
     pub fn tables(&self) -> Option<(&[f32], &[f32], [f32; 3])> {
         self.enhance.as_ref().map(|e| e.svdlut.tables())
-    }
-
-    /// The last frame's pre-chain output (`offline --dump-seg`).
-    pub fn pre_output(&self) -> Option<&Image> {
-        self.enhance.as_ref().map(|e| e.pre.output())
-    }
-
-    /// `read` of the segmentation input the last frame wrote (`SEG_INPUT_BYTES`);
-    /// None when the last frame did not segment (`offline --dump-seg`).
-    pub fn seg_input<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
-        let e = self.enhance.as_mut().filter(|e| e.seg_ran)?;
-        Some(read(e.seg_input.mapped()))
-    }
-
-    /// Read the sampled hand inputs after inference has joined (`offline --dump-hands`).
-    pub fn hand_inputs<T>(&mut self, read: impl FnOnce(&[u8], [&[u8]; 2]) -> T) -> Option<T> {
-        let e = self.enhance.as_mut().filter(|e| e.hand_scalars.sampled)?;
-        let hands::Inputs { palm, crops: [a, b] } = e.hand_bufs.as_mut()?;
-        Some(read(palm.mapped(), [a.mapped(), b.mapped()]))
-    }
-
-    /// The latest valid mask image (R8u 512x320) and the frame it was computed from (`offline --dump-seg`).
-    pub fn mask(&self) -> Option<(&Image, u64)> {
-        let (mask, _) = self.enhance.as_ref()?.masks.latest(0);
-        mask.map(|m| (m.image, m.frame))
     }
 }
 

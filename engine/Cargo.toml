@@ -13,7 +13,6 @@ repository = "https://github.com/liamgconnolly/deSpudder"
 [workspace.dependencies]
 anyhow = "1"
 ash = "0.38"
-clap = { version = "4", features = ["derive"] }
 half = "2"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

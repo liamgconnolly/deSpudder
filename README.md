@@ -78,16 +78,6 @@ win/                       Windows tools (mftool, ovbench, vkprobe, vcam) and Py
 plans/                     closed round plans, kept for the record
 ```
 
-Inherited Linux code, kept for now:
-
-```text
-engine/crates/cv-gpu       its VA-API MJPEG decode (decoder.rs, va.rs, jpeg.rs)
-engine/crates/clearvideo   the `offline` command (main.rs, offline.rs, tools/e2e.py)
-```
-
-Together they are the Linux-only replay path of the reference-match harness, kept until a Windows input path replaces
-it.
-
 ## Building and testing
 
 The Windows tools are built on GitHub Actions by `.github/workflows/mftool.yml`, which runs `cargo test --release
@@ -115,14 +105,16 @@ What each needs:
 - `cv-npu` loads the OpenVINO runtime at run time and reads the prepared models from the data folder.
 - Most engine tests compare against golden fixtures rendered by `bench/golden.py`. The fixtures are made from webcam
   recordings, so they are never in the repository; tests skip or fail with a message when they are missing.
+- There is currently no whole-pipeline replay check against `bench/`: the stage tests remain, and a Windows replay
+  check is still to be built.
 - `bench/` and the golden fixture tools were written for Linux (they read `HOME` and `~/.cache`) and have not been
   moved to Windows yet.
 
 ## Upstream, Linux and AMD
 
 deSpudder supports Windows only for now. The inherited Linux layer (V4L2 capture, v4l2loopback output, Arch and
-systemd packaging, the GTK tray app) has been removed, apart from the replay path listed above, and Linux support will
-be rebuilt later from scratch.
+systemd packaging, the GTK tray app, VA-API decode) has been removed, and Linux support will be rebuilt later from
+scratch.
 AMD support has been removed. If you want ClearVideo on Linux or an AMD Ryzen AI laptop today, use upstream
 [ClearVideo](https://github.com/LLJY/clearvideo).
 

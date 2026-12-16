@@ -8,8 +8,8 @@
 
 mod common;
 
-use common::{H, TAKES, W, download, golden};
-use cv_gpu::{Decoder, Fmt, Gpu, Mem, download_rgb, upload_rgb};
+use common::{H, W, download, synthetic_frame};
+use cv_gpu::{Fmt, Gpu, Mem, download_rgb, upload_rgb};
 use cv_pre::{FACE_BYTES, PreChain, SEG_H, SEG_INPUT_BYTES, SEG_W, SegInput, SegWork};
 use half::f16;
 
@@ -113,17 +113,14 @@ fn seg_input_is_opencv_inter_area_of_the_u8_values() {
 
 #[test]
 fn segmentation_work_leaves_the_pre_chain_output_unchanged() {
-    let g = golden(TAKES[0]);
-    let packets = g.packets();
     let gpu = Gpu::new().unwrap();
-    let mut dec = Decoder::new(&gpu, W, H).unwrap();
     let (mut plain, mut seg) = (PreChain::new(&gpu).unwrap(), PreChain::new(&gpu).unwrap());
     let face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
     let mut input = gpu.buffer(SEG_INPUT_BYTES, Mem::Readback).unwrap();
     let mut alpha = gpu.buffer((SEG_W * SEG_H) as usize, Mem::Upload).unwrap();
     let mask = gpu.image(SEG_W, SEG_H, Fmt::R8u).unwrap();
-    for (i, pkt) in packets.iter().take(6).enumerate() {
-        let img = dec.decode(&gpu, pkt).unwrap();
+    for i in 0..6 {
+        let img = &upload_rgb(&gpu, &synthetic_frame(i), W, H).unwrap();
         let want = download_rgb(&gpu, plain.run(&gpu, img, Some(&face)).unwrap().image).unwrap();
         for (k, a) in alpha.mapped_mut().iter_mut().enumerate() {
             *a = (k * 7 + i * 31) as u8;

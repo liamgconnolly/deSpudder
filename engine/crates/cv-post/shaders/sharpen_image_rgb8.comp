@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // ShadowToe + Sharpen composited over the picture (sharpen.glsl, BG_IMAGE) writing rgb24 words into Rgb8Out's buffer
-// (offline output).
+// (rgb24 output).
 
 #define OUT_RGB8
 #define BG_IMAGE

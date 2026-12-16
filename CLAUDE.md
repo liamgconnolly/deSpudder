@@ -22,16 +22,6 @@ win/                       Windows tools: camera (mftool), OpenVINO bench (ovben
 plans/                     closed round plans (R1, R2), kept for the record
 ```
 
-Inherited Linux code, kept for now:
-
-```text
-engine/crates/cv-gpu       its VA-API MJPEG decode (decoder.rs, va.rs, jpeg.rs)
-engine/crates/clearvideo   the `offline` command (main.rs, offline.rs, tools/e2e.py)
-```
-
-Together they are the Linux-only replay path of the reference-match harness, kept until a Windows input path replaces
-it.
-
 ## Ethos: what gets triple-checked
 
 - **Real hardware only.** Every claim about speed, latency, power or image quality comes from a run on Liam's laptop
