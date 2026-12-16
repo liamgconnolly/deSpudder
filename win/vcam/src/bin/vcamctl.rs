@@ -586,7 +586,13 @@ mod win {
                                 };
                                 let Some(smp) = smp else { continue };
                                 if let Some(e) = engine.as_mut() {
-                                    let r = e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}"));
+                                    let r = match e.settings() {
+                                        Some(label) => write_frame(&ctx, &staging, o, time, |y, pitch| {
+                                            card(y, pitch, label);
+                                            Ok(())
+                                        }),
+                                        None => e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}")),
+                                    };
                                     (time, r)
                                 } else {
                                 let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
@@ -733,6 +739,98 @@ mod win {
         y[pitch * h..].fill(128);
     }
 
+    /// A settings title card: `label` in large white capitals, centred on dark grey (lower case shows as capitals;
+    /// characters the font lacks show as spaces).
+    fn card(y: &mut [u8], pitch: usize, label: &str) {
+        let (w, h) = (W as usize, H as usize);
+        y[..pitch * h].fill(32);
+        y[pitch * h..].fill(128);
+        let chars: Vec<char> = label.chars().map(|c| c.to_ascii_uppercase()).collect();
+        let n = chars.len().max(1);
+        let scale = (w * 9 / 10 / (6 * n)).clamp(4, 24);
+        let (x0, y0) = ((w.saturating_sub(n * 6 * scale - scale)) / 2, (h - 7 * scale) / 2);
+        for (i, &c) in chars.iter().enumerate() {
+            for (r, bits) in glyph(c).iter().enumerate() {
+                for col in 0..5 {
+                    if bits >> (4 - col) & 1 == 1 {
+                        let x = x0 + (i * 6 + col) * scale;
+                        if x >= w {
+                            continue;
+                        }
+                        for yy in y0 + r * scale..y0 + (r + 1) * scale {
+                            y[yy * pitch + x..(yy * pitch + x + scale).min(yy * pitch + w)].fill(235);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A 5x7 glyph, one row per byte (bit 4 is the left column); blank for what the font lacks.
+    fn glyph(c: char) -> [u8; 7] {
+        match c {
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+            'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+            '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+            ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+            '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
+            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+            '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+            _ => [0; 7],
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn card_draws_inside_the_frame() {
+        let (w, h) = (W as usize, H as usize);
+        for label in ["", "A", "C: TONEMAP 0.5 MID", &"X".repeat(200)] {
+            let mut y = vec![0u8; w * h * 3 / 2];
+            card(&mut y, w, label); // panics on an out-of-range write
+            assert_eq!(y[..w * h].contains(&235), !label.is_empty());
+        }
+    }
+
     /// Opens the webcam; `serve` falls back to sharing it with the app that controls it.
     unsafe fn open_webcam(d: usize, serve: bool) -> Res<Capture> {
         unsafe {
@@ -817,7 +915,22 @@ mod win {
         tone_mid: Option<bool>,
         anchor_unclipped: Option<bool>,
         anchor_floor: Option<f64>,
+        /// Raw overrides of the look's parameters, for switching stages off live: the unsharp amount (0: off), the
+        /// colour net's strength (0: off), FaceTone's largest gain (1: off) and the saturation (1: unchanged).
+        sharpen: Option<f32>,
+        net: Option<f32>,
+        face_gain: Option<f64>,
+        saturation: Option<f32>,
+        /// The MCTF temporal denoise's history cap a_max (look default 0.85; 0.001 leaves almost no history).
+        mctf: Option<f32>,
+        /// Shown as a full title card in the camera's video for [`CARD_S`] after the file changes.
+        label: Option<String>,
+        /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
+        look: String,
     }
+
+    /// How long a settings label stays on screen.
+    const CARD_S: f32 = 3.0;
 
     /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one warning
     /// per line it skipped (unknown key, bad value).
@@ -826,6 +939,11 @@ mod win {
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
+                continue;
+            }
+            // The label keeps its `#` and spacing: everything after the first `=`.
+            if let Some(v) = raw_line(text, n).strip_prefix("label").and_then(|r| r.trim_start().strip_prefix('=')) {
+                s.label = Some(v.trim().to_string());
                 continue;
             }
             let Some((k, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
@@ -846,18 +964,61 @@ mod win {
                     Ok(x) if x > 0.0 && x <= 1.0 => s.anchor_floor = Some(x),
                     _ => warn.push(format!("line {}: anchor_floor takes (0, 1], got {v}", n + 1)),
                 },
-                _ => warn.push(format!("line {}: unknown key {k}", n + 1)),
+                "sharpen" | "net" | "saturation" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=4.0).contains(&x) => *match k {
+                        "sharpen" => &mut s.sharpen,
+                        "net" => &mut s.net,
+                        _ => &mut s.saturation,
+                    } = Some(x),
+                    _ => warn.push(format!("line {}: {k} takes 0..4, got {v}", n + 1)),
+                },
+                "mctf" => match v.parse::<f32>() {
+                    Ok(x) if (0.001..=0.95).contains(&x) => s.mctf = Some(x),
+                    _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
+                },
+                "face_gain" => match v.parse::<f64>() {
+                    Ok(x) if (1.0..=4.0).contains(&x) => s.face_gain = Some(x),
+                    _ => warn.push(format!("line {}: face_gain takes 1..4, got {v}", n + 1)),
+                },
+                _ => {
+                    s.look.push_str(line);
+                    s.look.push('\n');
+                }
             }
         }
         (s, warn)
     }
 
+    /// Line `n` of `text`, trimmed, comments kept.
+    fn raw_line(text: &str, n: usize) -> &str {
+        text.lines().nth(n).unwrap_or("").trim()
+    }
+
+    /// The look the settings ask for: their look.toml lines (the default look when they fail to parse, with a warning)
+    /// and its post-chain parameters with the raw overrides.
+    fn settings_look(s: &Settings) -> (clearvideo::look::Look, clearvideo::look::LookParams, clearvideo::look::DenoiseParams) {
+        let look = clearvideo::look::Look::parse(&s.look).unwrap_or_else(|e| {
+            eprintln!("settings: look keys ignored: {e:#}");
+            clearvideo::look::Look::default()
+        });
+        let mut p = look.params();
+        p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
+        p.net.strength = s.net.unwrap_or(p.net.strength);
+        p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
+        p.saturation = s.saturation.unwrap_or(p.saturation);
+        let mut d = look.denoise_params();
+        d.a_max = s.mctf.unwrap_or(d.a_max);
+        (look, p, d)
+    }
+
     #[cfg(test)]
     #[test]
     fn settings_parse() {
-        let (s, w) = parse_settings("# look\ntonemap = 0.4 # live\n\ntone_mid=true\nfoo = 1\ntonemap = 2\nbad line\n");
-        assert_eq!(s, Settings { tonemap: Some(0.4), tone_mid: Some(true), ..Settings::default() });
-        assert_eq!(w.len(), 3, "{w:?}");
+        let (s, w) = parse_settings("# look\ntonemap = 0.4 # live\n\ntone_mid=true\ndenoise = -2\ntonemap = 2\nbad line\nlabel = C: tm 0.5 #2\nnet = 0\n");
+        let want = Settings { tonemap: Some(0.4), tone_mid: Some(true), net: Some(0.0), label: Some("C: tm 0.5 #2".into()), look: "denoise = -2\n".into(), ..Settings::default() };
+        assert_eq!(s, want);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(settings_look(&s).1.net.strength, 0.0);
     }
 
     /// The settings file watch: its path, the modification time last read, and when it was last checked.
@@ -945,6 +1106,8 @@ mod win {
         clip: [Vec<f32>; 2],
         face_y: [Vec<f32>; 2],
         watch: Watch,
+        /// The settings label on screen and when it went up.
+        card: Option<(String, Instant)>,
     }
 
     impl Engine {
@@ -965,15 +1128,18 @@ mod win {
                 clip: [vec![], vec![]],
                 face_y: [vec![], vec![]],
                 watch: Watch::new(),
+                card: None,
             })
         }
 
         /// One webcam frame (MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE as `yuv`, 0 when unreported) through the
         /// pipeline into the next ring slot, then published with sample time `time`.
-        unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
-            let t = Instant::now();
-            self.setup_submits.get_or_insert(self.gpu.submissions());
+        /// Applies the settings file when it changed; returns the label to show instead of the video, while it is up.
+        fn settings(&mut self) -> Option<&str> {
             if let Some(s) = self.watch.poll() {
+                let (look, p, d) = settings_look(&s);
+                self.pipe.set_look_params(&look, &p, d);
+                eprintln!("settings: sharpen {} net {} face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.face_max_gain, p.saturation, d.a_max);
                 if let Some(v) = s.tonemap {
                     TONEMAP.store(v.to_bits(), Ordering::Relaxed);
                 }
@@ -984,7 +1150,17 @@ mod win {
                 self.pipe.set_tonemap(v, m);
                 self.pipe.set_anchor(s.anchor_unclipped, s.anchor_floor);
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
+                self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }
+            if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
+                self.card = None;
+            }
+            self.card.as_ref().map(|(l, _)| l.as_str())
+        }
+
+        unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
+            let t = Instant::now();
+            self.setup_submits.get_or_insert(self.gpu.submissions());
             // bench's assumption when MF reports nothing: BT.601 studio range
             let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
             let fmt = cv_gpu::Nv12Format { full_range: yuv.1 == MFNominalRange_0_255.0 as u32, ..base };

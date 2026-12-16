@@ -27,8 +27,9 @@
 
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
-use cv_post::{Edge, LookParams, NetMix, srgb_to_linear};
-use cv_pre::DenoiseParams;
+pub use cv_post::LookParams;
+use cv_post::{Edge, NetMix, srgb_to_linear};
+pub use cv_pre::DenoiseParams;
 use half::f16;
 use serde::de::{DeserializeOwned, IntoDeserializer, value};
 use serde::{Deserialize, Deserializer, de::Error};

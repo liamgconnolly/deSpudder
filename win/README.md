@@ -502,7 +502,12 @@ and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_
 is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies it from the next frame, with no camera
 reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
 sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
-0.85` (its darken floor, default 0.4). The JSON keys report the last values.
+0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
+`sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
+largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
+none) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
+title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
+returns to its default.
 
 **GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
 [--frames N] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]` runs a recorded take through the engine

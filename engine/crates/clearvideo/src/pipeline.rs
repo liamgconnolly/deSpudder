@@ -214,9 +214,15 @@ impl Pipeline {
     /// state is reset; the EMAs ramp, the MCTF history carries over). Image mode's picture loads on a helper thread
     /// (blur until it is in). The bypass has no look to apply.
     pub fn set_look(&mut self, look: &Look) {
+        self.set_look_params(look, &look.params(), look.denoise_params());
+    }
+
+    /// [`Pipeline::set_look`] with the post-chain's and the noise reduction's parameters given (the look's, with live
+    /// overrides).
+    pub fn set_look_params(&mut self, look: &Look, params: &cv_post::LookParams, denoise: cv_pre::DenoiseParams) {
         if let Some(e) = &mut self.enhance {
-            e.pre.set_denoise(look.denoise_params());
-            e.post.set_look(&look.params());
+            e.pre.set_denoise(denoise);
+            e.post.set_look(params);
             e.set_background(look);
             if e.reactions_on != (look.reactions == Reactions::On) {
                 e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
