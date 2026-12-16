@@ -2,12 +2,14 @@
 shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
-    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur]
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face]
 
 Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
   beforeafter-<take>-blur.mp4     the same with background blur on (--blur; needs the segmentation model)
-  beforeafter-<take>-<frame>.png  3 stills, side by side
+  beforeafter-<take>-noface.mp4   the same with nothing aimed at faces (--no-face: the chain sees no face, so the
+                                  face-only lift does nothing; tone, colour, denoise and sharpen stay scene-wide)
+  beforeafter-<take>[-blur|-noface]-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
@@ -46,6 +48,7 @@ def main():
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--frames", type=int, default=None, help="default: to the end of the take")
     ap.add_argument("--blur", action="store_true", help="also write a version with background blur on")
+    ap.add_argument("--no-face", action="store_true", help="also write a version with no face-aimed processing (no face lift)")
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
@@ -71,7 +74,7 @@ def main():
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-\d+\.png|-blur\.mp4)")
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}((-blur|-noface)?-\d+\.png|-blur\.mp4|-noface\.mp4)")
     for f in out.iterdir():
         if old.fullmatch(f.name):
             f.unlink()
@@ -82,7 +85,7 @@ def main():
         if not background.QNET.exists():
             sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
-    looks = {"": None, **({"-blur": {"background": "blur"}} if a.blur else {})}
+    looks = {"": None, **({"-blur": {"background": "blur"}} if a.blur else {}), **({"-noface": None} if a.no_face else {})}
     runs = {k: chains.build_stages(chains.SHIPPED_CHAIN, look) for k, look in looks.items()}
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
@@ -100,7 +103,10 @@ def main():
             tracker.settle()
             with_face += tracker.face is not None
             for k, stages in runs.items():
-                ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
+                if k == "-noface":  # Liam (2026-12-16): no skin smoothing or face retouching; the chain sees no face
+                    ctx = {"face": None, "slots": [None] * chains.FACE_SLOTS, "primary": None}
+                else:
+                    ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
                 x = rgb.astype(np.float32) / 255
                 c0 = time.process_time()
                 for s in stages:
@@ -111,11 +117,11 @@ def main():
                     encs[k].stdin.write(pair.tobytes())
                 except OSError:
                     sys.exit(f"ffmpeg stopped (exit {encs[k].wait()}) at frame {j + 1}: see its message above")
-                if i in stills and k == "":
+                if i in stills:
                     ok, png = cv2.imencode(".png", cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
                     if not ok:
                         sys.exit("PNG encode failed")
-                    (out / f"beforeafter-{take.stem}-{i}.png").write_bytes(png.tobytes())  # imwrite fails on non-ASCII paths
+                    (out / f"beforeafter-{take.stem}{k}-{i}.png").write_bytes(png.tobytes())  # imwrite fails on non-ASCII paths
             if j in (9, n - 1) or (j + 1) % 60 == 0:
                 cpu = ", ".join(f"{k or 'maf'} {t / (j + 1):.2f}" for k, t in t_cpu.items())
                 print(f"frame {j + 1}/{n}: CPU s/frame {cpu}; wall {(time.perf_counter() - t0) / (j + 1):.2f} s/frame "

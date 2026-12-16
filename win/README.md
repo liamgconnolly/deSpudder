@@ -257,13 +257,15 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
 tracked face (0 means the face lift never ran) and what colour range was assumed. Tell Liam before he looks: upstream
 tuned 14_maf on a deliberately flat camera setup (low contrast and saturation, sharpening off), and this take is at
-Windows defaults, so the right half may look more saturated and sharper than upstream intended. `--blur` is not
+Windows defaults, so the right half may look more saturated and sharper than upstream intended. `--no-face` also writes `beforeafter-<take>-noface.mp4` (and its stills): the same chain with nothing aimed at faces
+(the face-only lift never runs; tone, colour, denoise and sharpen stay scene-wide), Liam's rule from 2026-12-16 (no
+skin smoothing or face retouching); it adds about half the run time. `--blur` is not
 available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it
