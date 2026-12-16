@@ -2,9 +2,10 @@
 #extension GL_GOOGLE_include_directive : require
 // The post-chain's CPU steps between its passes, on the GPU in one workgroup (`PostChain::submit`): the histogram
 // quantile (cv-gpu hist.rs `quantile`, numpy's linear method) and the `PostState` updates (lib.rs), in f32.
-// step 0, after the anchor's statistics: its p95 -> `exposure_step_with`. step 1, after the tone pass: the toe's
-// 0.5th percentile -> `toe_step`, b and b_eff. The histogram read (binding 0) is cleared, as `Hist::take_quantile`
-// does.
+// step 0, after the anchor's statistics: its p95 -> `exposure_step_with`. step 2, after step 0, once per measured
+// face slot: its face-core median times the exposure -> `face_step_with` (the slot's log gain, applied as is: a
+// measured face is not fading). step 1, after the tone pass: the toe's 0.5th percentile -> `toe_step`, b and b_eff.
+// The histogram read (binding 0) is cleared, as `Hist::take_quantile` does.
 
 layout(local_size_x = 256) in;
 
@@ -19,6 +20,9 @@ layout(push_constant) uniform P {
     uint step;
     float anchor_target;   // the look's anchor
     float anchor_floor;
+    uint slot;            // step 2: the face slot
+    float face_target;    // step 2: the look's face target in linear light (srgb_to_linear, f32)
+    float ln_max_gain;    // step 2: ln of the largest gain at this frame's fade (`face_max_gain_at`)
 } pc;
 
 shared uint part[256];
@@ -76,6 +80,22 @@ void main() {
         st.b = b;
         // b - 0.03 in two parts (0.03 = 0.03f + 6.7055225e-10): the toe starts where b is close to 0.03
         st.b_eff = ((b - 0.03) - 6.7055225e-10) / (d * d);
+        return;
+    }
+    if (pc.step == 2u) {
+        float med = quantile(1u, 2u);
+        if (t != 0u) return;
+        med *= st.exposure;
+        // ln(clip(target / med, 1, max gain)), clipped in the log domain (ln is monotonic)
+        float g = min(max(log(pc.face_target / max(med, 1e-4)), 0.0), pc.ln_max_gain);
+        uint bit = 1u << pc.slot;
+        float lg = (st.has_log_gain & bit) != 0u ? 0.85 * st.log_gain[pc.slot] + 0.15 * g : g;
+        st.log_gain[pc.slot] = lg;
+        st.has_log_gain |= bit;
+        st.median[pc.slot] = med;
+        st.has_median |= bit;
+        st.lift[pc.slot] = lg;
+        st.lit |= bit;
         return;
     }
     float p95 = quantile(19u, 20u);

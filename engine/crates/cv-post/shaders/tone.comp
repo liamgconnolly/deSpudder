@@ -1,5 +1,0 @@
-#version 450
-#extension GL_GOOGLE_include_directive : require
-// The scene tone (tone.glsl) of the SVDLUT output image: the stage the golden tests check.
-
-#include "tone.glsl"

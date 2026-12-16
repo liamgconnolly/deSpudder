@@ -4,7 +4,7 @@ mod common;
 
 use cv_gpu::{Gpu, PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
 use cv_post::{
-    Background, Fill, GTAB_LEN, HEIGHT, LTAB_LEN, Mask, PostChain, PostParams, Reaction, ReactionKind,
+    Background, FACE_SLOTS, Fill, GTAB_LEN, HEIGHT, LTAB_LEN, Mask, PostChain, PostParams, Reaction, ReactionKind,
     WIDTH,
 };
 use serde_json::json;
@@ -117,7 +117,9 @@ fn all_reactions_match_numpy_in_all_final_outputs() {
             gtab: &gtab,
             ltab: &ltab,
             bias: [0.04, 0.08, 0.12],
+            faces: [None; FACE_SLOTS],
             sigma: 0.004,
+            scene_p95: 0.8,
             background: (mode != 0).then_some(Background {
                 fill: if mode == 1 { Fill::Blur } else { Fill::Image(&picture) },
                 blur: 0,
@@ -202,7 +204,9 @@ fn reaction_gpu_time_at_1080p() {
         gtab: &gtab,
         ltab: &ltab,
         bias: [0.25, 0.4, 0.6],
+        faces: [None; FACE_SLOTS],
         sigma: 0.004,
+        scene_p95: 0.8,
         background: None,
     };
     let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();

@@ -4,11 +4,11 @@
 
 mod common;
 
-use common::{Golden, opt, psnr};
+use common::{Golden, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
-    Edge, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState, ShadowToe,
-    Sharpen, SvdlutApply, Tone, WIDTH,
+    Edge, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState,
+    ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
 };
 
 const TAKE: &str = "20261206-145214";
@@ -24,6 +24,8 @@ fn fixture_look(g: &Golden) -> LookParams {
     let look = LookParams {
         anchor_target: f("anchor_target"),
         anchor_floor: f("anchor_floor"),
+        face_target: f("face_target") as f32,
+        face_max_gain: f("face_max_gain"),
         saturation: f("saturation") as f32,
         sharpen_amount: f("sharpen_amount") as f32,
         warmth: [0, 1, 2].map(|i| w[i].as_f64().unwrap() as f32),
@@ -33,6 +35,8 @@ fn fixture_look(g: &Golden) -> LookParams {
     let d = LookParams::default();
     assert!(
         look.anchor_target != d.anchor_target
+            && look.face_target != d.face_target
+            && look.face_max_gain != d.face_max_gain
             && look.saturation != d.saturation
             && look.sharpen_amount != d.sharpen_amount
             && look.warmth != d.warmth,
@@ -50,9 +54,6 @@ fn frame_tables<'a>(gt: &'a [f32], lt: &'a [f32], bi: &[f32], f: usize) -> (&'a 
 }
 
 /// Each stage from its golden input and golden scalars, the tone and sharpen stages under the fixture's look.
-///
-/// shortcut: the fixture was rendered with the face lift (removed 2026-12-16), so the tone stage is compared only on
-/// frames without a face; compare every frame once bench/golden.py renders without the lift.
 #[test]
 fn look_stages_match_golden() {
     let gpu = Gpu::new().unwrap();
@@ -60,7 +61,7 @@ fn look_stages_match_golden() {
     let look = fixture_look(&g);
     let (w, h) = (WIDTH, HEIGHT);
     let mut svdlut = SvdlutApply::new(&gpu, w, h).unwrap();
-    let mut tone = Tone::new(&gpu, w, h).unwrap();
+    let mut tone = FaceTone::new(&gpu, w, h).unwrap();
     let mut pct = LumaPercentile::new(&gpu, w, h).unwrap();
     let mut toe = ShadowToe::new(&gpu, w, h).unwrap();
     let mut sharpen = Sharpen::new(&gpu, w, h).unwrap();
@@ -68,41 +69,38 @@ fn look_stages_match_golden() {
     tone.set_warmth(look.warmth);
     sharpen.set_amount(look.sharpen_amount);
     let (gt, lt, bi) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
-    let (toe_b, sigma) = (g.f64s("toe_b"), g.f64s("sigma"));
+    let (lg, toe_b, sigma) = (g.f64s("log_gain_after"), g.f64s("toe_b"), g.f64s("sigma"));
     let (toe_pct, exposure) = (g.f64s("toe_pct"), g.f64s("anchor_k_after"));
     let faces = g.faces();
     let mut worst = f64::INFINITY;
-    println!("frame  svdlut  tone   toe   sharpen (dB)   pct rel");
+    println!("frame  svdlut  facetone   toe   sharpen (dB)   pct rel");
     for &f in &g.spatial {
         let stage = |img: &cv_gpu::Image, golden: &str| psnr(&download_rgb(&gpu, img).unwrap(), &g.spatial(f, golden));
         let input = |name: &str| upload_rgb(&gpu, &g.spatial(f, name), w, h).unwrap();
         let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
         let db_svd = stage(svdlut.run(&gpu, &input("pre"), gtab, ltab, bias).unwrap(), "svdlut");
-        let db_tone =
-            faces[f].is_none().then(|| stage(tone.run(&gpu, &input("svdlut"), exposure[f] as f32).unwrap(), "facetone"));
+        let db_tone = stage(
+            tone.run(&gpu, &input("svdlut"), faces[f], opt(lg[f]).unwrap_or(0.0), exposure[f] as f32).unwrap(),
+            "facetone",
+        );
         let tone_golden = input("facetone");
         let pct_rel = (pct.run(&gpu, &tone_golden).unwrap() as f64 - toe_pct[f]).abs() / toe_pct[f];
         let db_toe = stage(toe.run(&gpu, &tone_golden, toe_b[f] as f32).unwrap(), "toe");
         // the toe's black point 0: the stage alone, from the golden toe output
         sharpen.run(&gpu, &input("toe"), 0.0, sigma[f] as f32, None).unwrap();
         let db_sharp = stage(sharpen.output(), "final");
-        let tone_db = db_tone.map_or("-".into(), |db| format!("{db:.2}"));
-        println!("{f:5}  {db_svd:6.2}  {tone_db:>6}  {db_toe:6.2}  {db_sharp:7.2}   {:.5}%", pct_rel * 100.0);
-        let dbs = [("svdlut", Some(db_svd)), ("tone", db_tone), ("toe", Some(db_toe)), ("sharpen", Some(db_sharp))];
-        for (name, db) in dbs.into_iter().filter_map(|(n, db)| Some((n, db?))) {
+        println!("{f:5}  {db_svd:6.2}  {db_tone:8.2}  {db_toe:6.2}  {db_sharp:7.2}   {:.5}%", pct_rel * 100.0);
+        for (name, db) in [("svdlut", db_svd), ("facetone", db_tone), ("toe", db_toe), ("sharpen", db_sharp)] {
             assert!(db >= STAGE_DB, "f{f} {name}: {db:.2} dB, below {STAGE_DB} dB");
             worst = worst.min(db);
         }
         assert!(pct_rel <= 0.005, "f{f}: LumaPercentile off by {:.4} %", pct_rel * 100.0);
     }
-    assert!(faces.iter().any(Option::is_none), "every frame has a face: Tone was never compared");
+    assert!(faces.iter().any(Option::is_some), "the fixture has no face: FaceTone's face path was not compared");
     println!("worst stage {worst:.2} dB");
 }
 
 /// The whole chain per spatial frame under the fixture's look, from the golden pre output, tables and EMA state.
-///
-/// shortcut: frames with a face are skipped (their fixture holds the removed face lift); compare every frame once
-/// bench/golden.py renders without the lift.
 #[test]
 fn look_chain_matches_golden() {
     let gpu = Gpu::new().unwrap();
@@ -110,14 +108,23 @@ fn look_chain_matches_golden() {
     let mut chain = PostChain::new(&gpu).unwrap();
     chain.set_look(&fixture_look(&g));
     let (gt, lt, bi) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
-    let (bp0, ex0, sigma) = (g.f64s("toe_bp_before"), g.f64s("anchor_k_before"), g.f64s("sigma"));
+    let (lg0, bp0, ex0) = (g.f64s("log_gain_before"), g.f64s("toe_bp_before"), g.f64s("anchor_k_before"));
+    let (sigma, scene) = (g.f64s("sigma"), g.f64s("scene_p95"));
     let faces = g.faces();
     let mut worst = f64::INFINITY;
-    for &f in g.spatial.iter().filter(|&&f| faces[f].is_none()) {
+    for &f in &g.spatial {
         let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
         let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
-        chain.set_state(PostState { bp: opt(bp0[f]), exposure: opt(ex0[f]) });
-        let p = PostParams { gtab, ltab, bias, sigma: sigma[f] as f32, background: None };
+        chain.set_state(PostState { log_gain: one_gain(opt(lg0[f])), bp: opt(bp0[f]), exposure: opt(ex0[f]) });
+        let p = PostParams {
+            gtab,
+            ltab,
+            bias,
+            faces: one_face(faces[f]),
+            sigma: sigma[f] as f32,
+            scene_p95: scene[f] as f32,
+            background: None,
+        };
         let out = chain.run(&gpu, &input, &p).unwrap();
         let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
         println!("f{f}: chain {db:.2} dB");
@@ -127,28 +134,39 @@ fn look_chain_matches_golden() {
     println!("worst chain {worst:.2} dB");
 }
 
-/// The CPU EMAs over all frames under the fixture's look, fed the golden per-frame statistics: exposure (k) and the
-/// toe's black point, with the default-look test's tolerances.
+/// The CPU EMAs over all frames under the fixture's look, fed the golden per-frame statistics: exposure (k) and face
+/// log gain, with the default-look test's tolerances.
 #[test]
 fn look_ema_reproduces_golden() {
     let g = Golden::load_look(TAKE);
     let look = fixture_look(&g);
-    let (pct, bp, toe_b) = (g.f64s("toe_pct"), g.f64s("toe_bp_after"), g.f64s("toe_b"));
+    let (median, pct) = (g.f64s("face_core_median"), g.f64s("toe_pct"));
+    let (lg, bp, toe_b) = (g.f64s("log_gain_after"), g.f64s("toe_bp_after"), g.f64s("toe_b"));
     let (p95, exposure, k_raw) = (g.f64s("anchor_p95"), g.f64s("anchor_k_after"), g.f64s("anchor_k_raw"));
+    let scene = g.f64s("scene_p95");
+    let faces = g.faces();
     let mut s = PostState::default();
-    let mut d_k = 0.0f64;
+    let (mut d_k, mut d_lg) = (0.0f64, 0.0f64);
     for i in 0..g.n {
         let k = s.exposure_step_with(&look, p95[i] as f32);
         let e = (k as f64 - exposure[i]).abs();
         assert!(e <= 1e-6, "frame {i}: exposure {k} vs golden {} (raw {})", exposure[i], k_raw[i]);
         d_k = d_k.max(e);
+        let gain = s.face_step_with(0, &look, faces[i].map(|_| median[i] as f32), face_fade(scene[i] as f32));
+        assert_eq!(gain.is_some(), faces[i].is_some(), "frame {i}: face pass-through");
+        assert_eq!(s.log_gain[0].is_some(), !lg[i].is_nan(), "frame {i}: log gain initialization");
+        if let Some(v) = s.log_gain[0] {
+            let e = (v as f64 - lg[i]).abs();
+            assert!(e <= 1e-4, "frame {i}: log gain {v} vs golden {}", lg[i]);
+            d_lg = d_lg.max(e);
+        }
         let b = s.toe_step(pct[i] as f32);
         assert!(
             (s.bp.unwrap() as f64 - bp[i]).abs() <= 1e-4 && (b as f64 - toe_b[i]).abs() <= 1e-4,
             "frame {i}: black point"
         );
     }
-    println!("{} frames: max |k - golden| {d_k:.2e}", g.n);
+    println!("{} frames: max |k - golden| {d_k:.2e}, max |log gain - golden| {d_lg:.2e}", g.n);
 }
 
 /// Changing the look leaves the EMA state alone: only the targets they chase move, so the exposure ramps (10 % of
@@ -162,9 +180,17 @@ fn set_look_keeps_the_ema_state_and_the_ramp() {
     let (gt, lt, bi) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
     let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
     let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
-    let p = PostParams { gtab, ltab, bias, sigma: g.f64s("sigma")[f] as f32, background: None };
+    let p = PostParams {
+        gtab,
+        ltab,
+        bias,
+        faces: one_face(g.faces()[f]),
+        sigma: g.f64s("sigma")[f] as f32,
+        scene_p95: g.f64s("scene_p95")[f] as f32,
+        background: None,
+    };
     let mut chain = PostChain::new(&gpu).unwrap();
-    let state = PostState { bp: Some(0.1), exposure: Some(0.8) };
+    let state = PostState { log_gain: one_gain(Some(0.5)), bp: Some(0.1), exposure: Some(0.8) };
     chain.set_state(state);
     chain.set_look(&look);
     assert_eq!(chain.state(), state);

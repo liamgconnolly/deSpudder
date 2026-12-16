@@ -1,29 +1,29 @@
-//! Vulkan post-chain for bench/chains.py `14_maf` without its face lift: SVDLUT, highlight anchor, saturation,
-//! ShadowToe and AdaptiveSharpen; and the background stage (blur or replacement behind the person,
+//! Vulkan post-chain for bench/chains.py `14_maf`: SVDLUT, highlight anchor, face-only lift of up to four faces,
+//! saturation, ShadowToe and AdaptiveSharpen; and the background stage (blur or replacement behind the person,
 //! bench/background.py).
 //!
-//! `PostChain` owns the CPU EMAs (the anchor exposure and the toe's black point) and processes a frame in three
-//! submissions:
-//! 1. The linear-luma p95 of the SVDLUT output -> anchor exposure.
-//! 2. SVDLUT, anchor, warmth and saturation in one pass, which also counts the toe's stride-8 luma histogram of its
-//!    output.
+//! `PostChain` owns the CPU EMAs (the anchor exposure, the toe's black point and one face log gain per face slot) and
+//! processes a frame in three submissions:
+//! 1. The mask rebuild of each face slot whose box changed it, a face-core median per measured face and the
+//!    linear-luma p95 of the SVDLUT output -> anchor exposure and the face log gains.
+//! 2. SVDLUT, anchor, face lift (`exp(max over the faces of gain * mask)`) and saturation in one pass, which also
+//!    counts the toe's stride-8 luma histogram of its output.
 //! 3. ShadowToe (when active) and Sharpen in one pass, which also packs the frame for output (`run_packed`: YUYV or
 //!    rgb24 straight into the output converter's buffer, so no other pass or submission follows). While a background
 //!    mode is on (`PostParams::background`), the `Compositor`'s passes run first in this submission and the last pass
 //!    composites the frame over the background; Off records none of it and the last pass is the plain one.
 //!
 //! [`PostChain::submit`] runs the same passes in the same order as ONE submission: the CPU steps between them (the
-//! histogram quantiles, the EMAs and the toe's b) run on the GPU in f32 (`state::StatePass`), writing a state buffer
-//! that the tone pass and the last submission's passes read; the CPU reads the state back after the wait. `run` and
-//! `run_packed` stay the reference path.
+//! histogram quantiles, the exposure, face log-gain and black-point EMAs, the toe's b) run on the GPU in f32
+//! (`state::StatePass`), writing a state buffer that the tone pass and the last submission's passes read; the CPU
+//! reads the state back after the wait. The face masks' CPU half, the slots' births and the face lift's fade (of the
+//! pre-chain's scene p95, a parameter) stay on the CPU before the submission. `run` and `run_packed` stay the
+//! reference path.
 //!
 //! The SVDLUT and the toe are pointwise, so they have no image of their own: the passes that read their output apply
 //! them to their input themselves, rounded to fp16 as those images held them, and the output is bit-identical to the
-//! chain of separate passes. Those passes are the crate's stages (`SvdlutApply`, `Tone`, `LumaPercentile`,
+//! chain of separate passes. Those passes are the crate's stages (`SvdlutApply`, `FaceStat`, `LumaPercentile`,
 //! `ShadowToe`, ...), the ones the golden tests check.
-//!
-//! The face lift (chains.FaceTone's face-only gain, FaceStat, the face masks and log-gain EMAs) is removed (Liam,
-//! 2026-12-16): the output is what the chain gave with no face.
 //!
 //! Images are sRGB-encoded Rgba16f; the SVDLUT, fused tone and active toe clip, but the chain output does not.
 
@@ -48,13 +48,14 @@ pub use reactions::{REACTION_DURATION_S, REACTION_SLOTS, Reaction, ReactionKind}
 pub use sharpen::Sharpen;
 pub use svdlut::SvdlutApply;
 pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};
-pub use tone::Tone;
+pub use tone::{FaceStat, FaceTone};
 
 use anyhow::{Result, ensure};
 use compositor::Plan;
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut};
 use state::{STATE_BYTES, StatePass};
 use svdlut::{SvdlutStats, SvdlutTables};
+use tone::MaskBuild;
 
 /// The engine's frame size.
 pub const WIDTH: u32 = 1920;
@@ -64,8 +65,24 @@ pub const HEIGHT: u32 = 1080;
 pub const GTAB_LEN: usize = 3 * 3 * 17 * 17;
 pub const LTAB_LEN: usize = 3 * 3 * 33 * 33;
 
-/// Maf state constant that no look changes.
+/// Faces the chain lifts at once: each has a mask, a face-core histogram and a log gain of its own.
+pub const FACE_SLOTS: usize = 4;
+
+/// Maf state constants that no look changes.
+const FACE_MIN_GAIN: f64 = 1.0;
+const FACE_EMA: f64 = 0.85;
 const TOE_EMA: f64 = 0.9;
+/// The scene p95 (the pre-chain's deblocked sRGB luma, stride 8) range the face lift fades out over, no lift below
+/// `.0` and the full lift above `.1` (`chains.FACE_FADE_P95`): in a near-black room the lift (and the toe after it)
+/// would only glow around the head. A constant of the engine, not of the look.
+pub const FACE_FADE_P95: (f64, f64) = (0.15, 0.40);
+
+/// The face lift's fade for a scene p95: `smoothstep((p95 - s0) / (s1 - s0))` (`t * t * (3 - 2 t)`, t clipped to [0, 1]).
+pub fn face_fade(scene_p95: f32) -> f64 {
+    let (s0, s1) = FACE_FADE_P95;
+    let t = ((scene_p95 as f64 - s0) / (s1 - s0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// The tunable part of the look (the engine maps the user's steps to it; bench/chains.py `LOOK` mirrors the table).
 /// The default is the shipped look: output with it is bit-identical to the constants it replaced.
@@ -75,12 +92,15 @@ pub struct LookParams {
     /// (darken only; a target of 1 never darkens). Finite, `anchor_floor` in (0, 1].
     pub anchor_target: f64,
     pub anchor_floor: f64,
+    /// FaceTone's target, an sRGB value, and the largest gain it may apply (>= 1, linear light).
+    pub face_target: f32,
+    pub face_max_gain: f64,
     /// Chroma scale of the fused tone pass (cv2 YCrCb).
     pub saturation: f32,
     /// AdaptiveSharpen's unsharp amount.
     pub sharpen_amount: f32,
-    /// Linear-light white-balance gains (r, g, b) applied after the anchor, before sRGB and saturation; (1, 1, 1) is
-    /// bit-identical to no stage.
+    /// Linear-light white-balance gains (r, g, b) applied after the face lift, before sRGB and saturation, with or
+    /// without a face; (1, 1, 1) is bit-identical to no stage.
     pub warmth: [f32; 3],
     /// The background matte's edge.
     pub edge: Edge,
@@ -108,6 +128,8 @@ impl Default for LookParams {
         LookParams {
             anchor_target: 0.669,
             anchor_floor: 0.4,
+            face_target: 0.45,
+            face_max_gain: 2.0,
             saturation: 1.2,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
@@ -116,22 +138,64 @@ impl Default for LookParams {
     }
 }
 
+impl LookParams {
+    /// The largest face gain at a fade: `exp(ln(face_max_gain) * fade)`, `face_max_gain` at 1 and no lift at 0.
+    pub fn face_max_gain_at(&self, fade: f64) -> f64 {
+        (self.face_max_gain.ln() * fade).exp()
+    }
+}
+
+/// chains.to_lin of one float32 value, evaluated in float32 like numpy does.
+pub fn srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+/// How a face slot's gain starts on the frame its face is born: `First`, the session's first face, as the single
+/// face always did (the first measurement is the gain); `Later`, from a log gain of 0 that the EMA ramps up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Birth {
+    First,
+    Later,
+}
+
+/// One tracked face the post-chain lifts: its `[x, y, w, h]` box, the ramp factor of its gain (1 normally; below 1 the
+/// face is fading out: no measurement is taken, the gain applied is the EMA times `ramp`) and `birth` on the frame it
+/// was born.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSlot {
+    pub rect: [u32; 4],
+    pub ramp: f64,
+    pub birth: Option<Birth>,
+}
+
+impl FaceSlot {
+    /// A face in steady state: full gain, not new.
+    pub fn new(rect: [u32; 4]) -> FaceSlot {
+        FaceSlot { rect, ramp: 1.0, birth: None }
+    }
+}
+
 /// One frame's post-chain inputs.
 ///
 /// gtab: `[c=3][k=3][v=17][u=17]`, k 0 = (x, y), 1 = (x, ch), 2 = (y, ch); ltab: `[c=3][pair=3][v=33][u=33]`, pair
-/// rg, rb, gb; exactly the tensors of `_transform` before its transpose, axes `[second][first]`. `sigma` is pre
-/// sigma_med. `background`: None is Off.
+/// rg, rb, gb; exactly the tensors of `_transform` before its transpose, axes `[second][first]`. `faces` are the
+/// face slots in use (None: the slot is free and drops its gain; no face at all: the face gain is skipped but anchor
+/// and saturation still run); `sigma` is pre sigma_med and `scene_p95` the pre-chain's scene p95
+/// (`PreOut::scene_p95`), which fades the face lift in a very dark scene. `background`: None is Off.
 pub struct PostParams<'a> {
     pub gtab: &'a [f32],
     pub ltab: &'a [f32],
     pub bias: [f32; 3],
+    pub faces: [Option<FaceSlot>; FACE_SLOTS],
     pub sigma: f32,
+    pub scene_p95: f32,
     pub background: Option<Background<'a>>,
 }
 
-/// The chain's EMA'd exposure and black point. None = not initialized yet.
+/// The chain's EMA'd face log gains (per face slot), exposure and black point. None = not initialized yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PostState {
+    pub log_gain: [Option<f32>; FACE_SLOTS],
     pub exposure: Option<f32>,
     pub bp: Option<f32>,
 }
@@ -150,6 +214,27 @@ impl PostState {
         k as f32
     }
 
+    /// [`PostState::face_step_with`] of slot 0 at the default look and no fade.
+    pub fn face_step(&mut self, median: Option<f32>) -> Option<f32> {
+        self.face_step_with(0, &LookParams::default(), median, 1.0)
+    }
+
+    /// FaceTone's gain update of face slot `slot` from this frame's face-core median (`None`: no measurement), the
+    /// largest gain faded by `fade` (`face_fade`; 1: not at all). Returns the slot's log gain, `None` without a
+    /// measurement (the state is kept).
+    pub fn face_step_with(&mut self, slot: usize, look: &LookParams, median: Option<f32>, fade: f64) -> Option<f32> {
+        let med = median? as f64;
+        // float(to_lin(np.float32(target))): evaluated in float32.
+        let target = srgb_to_linear(look.face_target) as f64;
+        let g = (target / med.max(1e-4)).max(FACE_MIN_GAIN).min(look.face_max_gain_at(fade)).ln();
+        let lg = match self.log_gain[slot] {
+            None => g,
+            Some(prev) => FACE_EMA * prev as f64 + (1.0 - FACE_EMA) * g,
+        };
+        self.log_gain[slot] = Some(lg as f32);
+        self.log_gain[slot]
+    }
+
     /// ShadowToe's black-point update from this frame's 0.5th luma percentile. Returns `b = min(bp, 0.6 pivot)`; the
     /// toe is active iff `ShadowToe::active(b)`.
     pub fn toe_step(&mut self, pct: f32) -> f32 {
@@ -165,22 +250,31 @@ impl PostState {
 /// GPU ms of each stage in the last `PostChain::run` or `PostChain::submit` (0 for a stage that did not run).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PostTimings {
-    /// The anchor's histogram of the SVDLUT output (applied in the pass).
+    /// The face mask rebuild, recorded into the first submission (0 when the mask did not change).
+    pub face_mask: f32,
+    /// The face-core histograms and the anchor's, of the SVDLUT output (applied in these passes).
+    pub face_stat: f32,
     pub anchor_pct: f32,
-    /// SVDLUT, anchor, warmth and saturation, and the toe's histogram: one pass.
-    pub tone: f32,
+    /// SVDLUT, anchor, face lift and saturation, and the toe's histogram: one pass.
+    pub facetone: f32,
     /// ShadowToe (when active) and Sharpen, one pass; with `run_packed`, the output packing too; with a background,
     /// the composite too.
     pub sharpen: f32,
     /// The background passes before it (all 0 while it is off).
     pub background: CompositorTimings,
-    /// `PostChain::submit`'s two GPU state passes (0 on the reference path, whose state steps run on the CPU).
+    /// `PostChain::submit`'s GPU state passes (0 on the reference path, whose state steps run on the CPU).
     pub state: f32,
 }
 
 impl PostTimings {
     pub fn total(&self) -> f32 {
-        self.anchor_pct + self.tone + self.sharpen + self.background.total() + self.state
+        self.face_mask
+            + self.face_stat
+            + self.anchor_pct
+            + self.facetone
+            + self.sharpen
+            + self.background.total()
+            + self.state
     }
 }
 
@@ -188,11 +282,13 @@ impl PostTimings {
 pub struct PostChain {
     tables: SvdlutTables,
     stats: SvdlutStats,
-    tone: Tone,
+    facetone: FaceTone,
     sharpen: Sharpen,
     compositor: Compositor,
     state: PostState,
     timings: PostTimings,
+    face_median: [Option<f32>; FACE_SLOTS],
+    face_fade: f64,
     look: LookParams,
     state_pass: StatePass,
     /// `submit`'s GPU state (state.rs); the reference path uses only its first two words, the toe's b and b_eff.
@@ -205,11 +301,13 @@ impl PostChain {
         Ok(PostChain {
             tables: SvdlutTables::new(gpu)?,
             stats: SvdlutStats::new(gpu, w, h)?,
-            tone: Tone::new(gpu, w, h)?,
+            facetone: FaceTone::new(gpu, w, h)?,
             sharpen: Sharpen::new(gpu, w, h)?,
             compositor: Compositor::new(gpu)?,
             state: PostState::default(),
             timings: PostTimings::default(),
+            face_median: [None; FACE_SLOTS],
+            face_fade: 1.0,
             look: LookParams::default(),
             state_pass: StatePass::new(gpu)?,
             gpu_state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
@@ -234,12 +332,12 @@ impl PostChain {
     }
 
     /// Switch to `look` from the next `run`. Allocation-free; the EMAs keep their values and ramp to the new
-    /// targets (the anchor over ~0.3 s), while saturation, warmth, sharpen amount and the edge apply at once.
+    /// targets (anchor and face over ~0.3 s), while saturation, warmth, sharpen amount and the edge apply at once.
     pub fn set_look(&mut self, look: &LookParams) {
         assert!(look.edge.radius <= EDGE_MAX_RADIUS, "edge radius {} above {EDGE_MAX_RADIUS}", look.edge.radius);
         self.look = *look;
-        self.tone.set_saturation(look.saturation);
-        self.tone.set_warmth(look.warmth);
+        self.facetone.set_saturation(look.saturation);
+        self.facetone.set_warmth(look.warmth);
         self.sharpen.set_amount(look.sharpen_amount);
     }
 
@@ -261,40 +359,94 @@ impl PostChain {
         self.frame(gpu, input, p, Some(out))
     }
 
-    /// The frame's CPU half before any pass, shared by both paths: the tables, and the background's plan.
-    fn start(&mut self, gpu: &Gpu, input: &Image, p: &PostParams) -> Result<Option<Plan>> {
+    /// The frame's CPU half before any pass, shared by both paths: the tables, the background's plan, a mask per face
+    /// whose box changed it (the fallible CPU steps, before any state moves), then the slots' gain states (a free
+    /// slot drops its gain, a new face starts its own) and the faces measured (all but those fading out: ramp < 1,
+    /// their box is stale).
+    #[allow(clippy::type_complexity)]
+    fn start(
+        &mut self,
+        gpu: &Gpu,
+        input: &Image,
+        p: &PostParams,
+    ) -> Result<(Option<Plan>, [Option<MaskBuild>; FACE_SLOTS], [Option<FaceSlot>; FACE_SLOTS])> {
         check_size(input, WIDTH, HEIGHT)?;
         self.tables.set(p.gtab, p.ltab, p.bias)?;
         self.timings = PostTimings::default();
         // The background's CPU half (fallible: the hand-off's checks, the images at its mode change).
-        Ok(match &p.background {
+        let plan = match &p.background {
             Some(bg) => Some(self.compositor.plan(gpu, bg)?),
             None => {
                 self.compositor.release();
                 None
             }
-        })
+        };
+        let mut masks = [None; FACE_SLOTS];
+        for (i, face) in p.faces.iter().enumerate() {
+            if let Some(face) = face {
+                masks[i] = self.facetone.stage_mask(i, face.rect)?;
+            }
+        }
+        for (i, face) in p.faces.iter().enumerate() {
+            self.state.log_gain[i] = match face.and_then(|f| f.birth) {
+                _ if face.is_none() => None,
+                Some(Birth::First) => None,
+                Some(Birth::Later) => Some(0.0),
+                None => self.state.log_gain[i],
+            };
+        }
+        self.face_fade = face_fade(p.scene_p95);
+        Ok((plan, masks, p.faces.map(|f| f.filter(|f| f.ramp >= 1.0))))
     }
 
     fn frame(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
-        let plan = self.start(gpu, input, p)?;
+        let (plan, masks, measured) = self.start(gpu, input, p)?;
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
+        for build in masks.iter().flatten() {
+            self.facetone.record_mask(&mut cmd, build);
+        }
+        cmd.timestamp("face_mask");
+        for (i, face) in measured.iter().enumerate() {
+            if let Some(face) = face {
+                self.stats.record_face(&mut cmd, input, &self.tables, i, face.rect);
+            }
+        }
+        cmd.timestamp("face_stat");
         self.stats.record_anchor(&mut cmd, input, &self.tables);
         cmd.timestamp("anchor_pct");
         let t = cmd.submit_wait()?;
-        self.timings.anchor_pct = t[1].1 - t[0].1;
+        if masks.iter().any(Option::is_some) {
+            self.timings.face_mask = t[1].1 - t[0].1;
+        }
+        for build in masks.into_iter().flatten() {
+            self.facetone.mask_built(build);
+        }
+        self.timings.face_stat = t[2].1 - t[1].1;
+        self.timings.anchor_pct = t[3].1 - t[2].1;
         let exposure = self.state.exposure_step_with(&self.look, self.stats.anchor_p95()?);
+        let mut lift = [None; FACE_SLOTS];
+        for (i, face) in p.faces.iter().enumerate() {
+            self.face_median[i] = match measured[i] {
+                Some(_) => Some(self.stats.face_median(i)? * exposure),
+                None => None,
+            };
+            self.state.face_step_with(i, &self.look, self.face_median[i], self.face_fade);
+            // the gain applied: the EMA, times the ramp of a face fading out
+            lift[i] = face.and_then(|f| {
+                self.state.log_gain[i].map(|lg| if f.ramp >= 1.0 { lg } else { (lg as f64 * f.ramp) as f32 })
+            });
+        }
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        self.tone.record_pre(&mut cmd, input, &self.tables, exposure);
-        cmd.timestamp("tone");
+        self.facetone.record_pre(&mut cmd, input, &self.tables, lift, exposure);
+        cmd.timestamp("facetone");
         let t = cmd.submit_wait()?;
-        self.timings.tone = t[1].1 - t[0].1;
-        let b = self.state.toe_step(self.tone.toe_percentile()?);
+        self.timings.facetone = t[1].1 - t[0].1;
+        let b = self.state.toe_step(self.facetone.toe_percentile()?);
         toe::write_toe(self.gpu_state.mapped_mut(), b);
-        let (toned, toe) = (self.tone.output(), &self.gpu_state);
+        let (toned, toe) = (self.facetone.output(), &self.gpu_state);
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
@@ -312,26 +464,51 @@ impl PostChain {
 
     /// One frame as ONE submission, waited for: the reference path's passes in its order, with its CPU steps
     /// between them on the GPU (`state::StatePass`). `out`: as `run_packed`, None writes the image (`output`).
-    /// Afterwards `state` and `timings` are what `run` gives.
+    /// Afterwards `state`, `face_medians`, `face_fade` and `timings` are what `run` gives.
     pub fn submit(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
         if let Some(o) = out {
             self.sharpen.check_out(o)?;
         }
-        let plan = self.start(gpu, input, p)?;
-        self.state.store(self.gpu_state.mapped_mut());
+        let (plan, masks, measured) = self.start(gpu, input, p)?;
+        // The reference path fails on an empty face core after its first wait; here, before the submission.
+        for face in measured.iter().flatten() {
+            let [x0, y0, x1, y1] = tone::face_core(face.rect, WIDTH, HEIGHT);
+            ensure!(x1 > x0 && y1 > y0, "the face core of {:?} is empty", face.rect);
+        }
+        // A face fading out is not measured: its gain this frame is the EMA's, known now, times its ramp.
+        let lift = std::array::from_fn(|i| {
+            let fading = p.faces[i].filter(|_| measured[i].is_none())?;
+            self.state.log_gain[i].map(|lg| (lg as f64 * fading.ramp) as f32)
+        });
+        self.state.store(self.gpu_state.mapped_mut(), lift);
+        let target = srgb_to_linear(self.look.face_target);
+        let ln_max_gain = self.look.face_max_gain_at(self.face_fade).ln() as f32;
         let state = &self.gpu_state;
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
+        for build in masks.iter().flatten() {
+            self.facetone.record_mask(&mut cmd, build);
+        }
+        cmd.timestamp("face_mask");
+        for (i, face) in measured.iter().enumerate() {
+            if let Some(face) = face {
+                self.stats.record_face(&mut cmd, input, &self.tables, i, face.rect);
+            }
+        }
+        cmd.timestamp("face_stat");
         self.stats.record_anchor(&mut cmd, input, &self.tables);
         cmd.timestamp("anchor_pct");
         self.state_pass.record_exposure(&mut cmd, self.stats.anchor(), state, &self.look);
+        for i in (0..FACE_SLOTS).filter(|&i| measured[i].is_some()) {
+            self.state_pass.record_face(&mut cmd, self.stats.face(i), state, i, target, ln_max_gain);
+        }
         cmd.timestamp("state");
-        self.tone.record_state(&mut cmd, input, &self.tables, state);
-        cmd.timestamp("tone");
-        self.state_pass.record_toe(&mut cmd, self.tone.toe_hist(), state);
+        self.facetone.record_state(&mut cmd, input, &self.tables, state);
+        cmd.timestamp("facetone");
+        self.state_pass.record_toe(&mut cmd, self.facetone.toe_hist(), state);
         cmd.timestamp("toe_state");
-        let toned = self.tone.output();
+        let toned = self.facetone.output();
         let composite = match (&p.background, plan) {
             (Some(bg), Some(plan)) => Some(self.compositor.record(&mut cmd, toned, state, &self.look.edge, bg, plan)),
             _ => None,
@@ -340,15 +517,21 @@ impl PostChain {
         cmd.timestamp("sharpen");
         let t = cmd.submit_wait()?;
 
+        let any_mask = masks.iter().any(Option::is_some);
+        for build in masks.into_iter().flatten() {
+            self.facetone.mask_built(build);
+        }
         let span = |a: usize, b: usize| t[b].1 - t[a].1;
         self.timings = PostTimings {
-            anchor_pct: span(0, 1),
-            state: span(1, 2) + span(3, 4),
-            tone: span(2, 3),
+            face_mask: if any_mask { span(0, 1) } else { 0.0 },
+            face_stat: span(1, 2),
+            anchor_pct: span(2, 3),
+            state: span(3, 4) + span(5, 6),
+            facetone: span(4, 5),
             sharpen: span(t.len() - 2, t.len() - 1),
             background: CompositorTimings::read(&t),
         };
-        self.state = PostState::load(self.gpu_state.mapped());
+        (self.state, self.face_median) = PostState::load(self.gpu_state.mapped());
         Ok(())
     }
 
@@ -373,6 +556,22 @@ impl PostChain {
     /// GPU time per stage of the last `run`.
     pub fn timings(&self) -> PostTimings {
         self.timings
+    }
+
+    /// The face-core medians (linear luma) measured in the last `run`, per face slot; None for a slot without a face
+    /// or whose face is fading out (not measured).
+    pub fn face_medians(&self) -> [Option<f32>; FACE_SLOTS] {
+        self.face_median
+    }
+
+    /// The face lift's fade of the last `run` (`face_fade` of its scene p95): 1 in a lit scene, 0 in the dark.
+    pub fn face_fade(&self) -> f64 {
+        self.face_fade
+    }
+
+    /// The largest face gain of the last `run`: the look's `face_max_gain` faded by `face_fade`.
+    pub fn face_max_gain(&self) -> f64 {
+        self.look.face_max_gain_at(self.face_fade)
     }
 }
 
@@ -401,8 +600,19 @@ fn put_f32(m: &mut [u8], i: usize, v: f32) {
 mod tests {
     use super::*;
 
-    /// Pins today's `PostState` EMAs (the oracle for the GPU port): 40 steps of exposure and the toe on seeded random
-    /// inputs. The draws the removed face lift took are still taken, so the sums are the ones pinned before.
+    #[test]
+    fn face_fade_is_a_smoothstep_over_the_scene_p95_range() {
+        assert_eq!(face_fade(0.0), 0.0);
+        assert!(face_fade(0.15) < 1e-6);
+        assert!((face_fade(0.275) - 0.5).abs() < 1e-6);
+        assert_eq!(face_fade(0.40), 1.0);
+        assert_eq!(face_fade(0.92), 1.0);
+        // smoothstep(0.2) = 0.104, smoothstep(0.8) = 0.896
+        assert!((face_fade(0.20) - 0.104).abs() < 1e-6 && (face_fade(0.35) - 0.896).abs() < 1e-6);
+    }
+
+    /// Pins today's `PostState` EMAs (the oracle for a GPU port): 40 steps of exposure, two face slots (one born
+    /// `First`, one starting at 0 as `Later`, with gaps without a measurement) and the toe, on seeded random inputs.
     #[test]
     fn post_state_emas_are_pinned() {
         let mut seed = 0x9e3779b97f4a7c15u64;
@@ -413,24 +623,34 @@ mod tests {
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
         let look = LookParams::default();
-        let mut s = PostState::default();
-        let mut sum = [0.0f64; 2];
+        let mut s = PostState { log_gain: [None, Some(0.0), None, None], ..PostState::default() };
+        let mut sum = [0.0f64; 4];
         for i in 0..40 {
             sum[0] += s.exposure_step_with(&look, (0.3 + 1.2 * rnd()) as f32) as f64;
-            rnd(); // the face fade's draw
-            for _ in 0..2 {
-                if i % 7 != 3 {
-                    rnd(); // a face median's draw
-                }
+            let fade = face_fade((0.1 + 0.4 * rnd()) as f32);
+            for slot in 0..2 {
+                let med = (i % 7 != 3).then(|| (0.02 + 0.3 * rnd()) as f32);
+                sum[1 + slot] += s.face_step_with(slot, &look, med, fade).unwrap_or(0.0) as f64;
             }
-            sum[1] += s.toe_step((0.05 * rnd()) as f32) as f64;
+            sum[3] += s.toe_step((0.05 * rnd()) as f32) as f64;
         }
         println!("{sum:?} {s:?}");
-        // printed by this code at 1c728b9 (with the face lift: these were the exposure and toe sums)
-        let pinned = [28.989959478378296, 0.744183111935854];
+        // printed by this code at 1c728b9
+        let pinned = [28.989959478378296, 7.221129046753049, 3.934208096936345, 0.744183111935854];
         for (got, want) in sum.into_iter().zip(pinned) {
             assert!((got / want - 1.0).abs() < 1e-12, "{got} vs pinned {want}");
         }
         assert_eq!(s.exposure, Some(0.82389444));
+    }
+
+    /// A face 4x too dark would be lifted by the largest gain; a faded-out lift gives it less, none in the dark.
+    #[test]
+    fn the_fade_scales_the_largest_face_gain_in_the_log_domain() {
+        let look = LookParams::default();
+        let dark_face = srgb_to_linear(look.face_target) / 4.0;
+        let gain = |fade: f64| PostState::default().face_step_with(0, &look, Some(dark_face), fade).unwrap().exp();
+        assert!((gain(1.0) as f64 - look.face_max_gain).abs() < 1e-5);
+        assert!((gain(0.5) as f64 - look.face_max_gain.sqrt()).abs() < 1e-5);
+        assert_eq!(gain(0.0), 1.0);
     }
 }

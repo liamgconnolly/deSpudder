@@ -1,7 +1,0 @@
-#version 450
-#extension GL_GOOGLE_include_directive : require
-// The chain's pass (tone_pre.comp) with the exposure from the GPU state (`PostChain::submit`).
-
-#define FROM_PRE
-#define FROM_STATE
-#include "tone.glsl"

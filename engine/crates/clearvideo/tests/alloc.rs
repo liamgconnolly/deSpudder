@@ -121,6 +121,7 @@ fn steady_state_frames_do_not_allocate() {
     let records: Vec<&str> = std::str::from_utf8(&json).unwrap().lines().skip(3).collect();
     let detections = records.iter().filter(|r| r.contains("\"face_detect\":true")).count();
     let with_face = records.iter().filter(|r| !r.contains("\"face\":null")).count();
+    let with_median = records.iter().filter(|r| !r.contains("\"face_median\":null")).count();
     let with_calib = records.iter().filter(|r| r.contains("\"nlf\":[") && r.contains("\"rej\":[")).count();
     println!(
         "{allocations} heap allocations ({face_allocations} on the face thread) in {n} steady-state offline frames \
@@ -128,7 +129,7 @@ fn steady_state_frames_do_not_allocate() {
     );
     assert_eq!(records.len(), n);
     assert!(detections >= n / FACE_EVERY as usize && with_face == n, "the measured frames must run the face path");
-    assert_eq!(with_calib, n, "every record carries the calibration");
+    assert_eq!((with_median, with_calib), (n, n), "every record carries the face-core median and the calibration");
     assert_eq!((allocations, face_allocations), (0, 0));
     assert_eq!(clip.dropped(), 0);
     assert_eq!(rec.dropped(), 0);

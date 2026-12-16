@@ -11,4 +11,10 @@ layout(binding = POST_STATE_BIND, std430) buffer PostStateBuf {
     uint has_bp;
     float anchor_p95;   // the anchor's linear-luma p95 and the toe's 0.5th luma percentile
     float toe_pct;
+    float lift[4];      // the log gain each face slot applies (the ramp of a fading face applied) and the lit slots,
+    uint lit;           // bit i: slot i applies lift[i] (facetone.glsl `lit`)
+    float log_gain[4];  // PostState::log_gain, has_log_gain bit i: Some
+    uint has_log_gain;
+    float median[4];    // the face-core medians measured this frame, has_median bit i: Some
+    uint has_median;
 } st;

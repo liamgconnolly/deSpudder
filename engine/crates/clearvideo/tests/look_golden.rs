@@ -48,6 +48,8 @@ fn the_mapping_matches_the_prototypes_look_params() {
     let f = |k: &str| p[k].as_f64().unwrap_or_else(|| panic!("look.params.{k}"));
     close("anchor_target", got.anchor_target, f("anchor_target"));
     close("anchor_floor", got.anchor_floor, f("anchor_floor"));
+    close("face_target", got.face_target as f64, f("face_target"));
+    close("face_max_gain", got.face_max_gain, f("face_max_gain"));
     close("saturation", got.saturation as f64, f("saturation"));
     close("sharpen_amount", got.sharpen_amount as f64, f("sharpen_amount"));
     for (i, w) in p["warmth_gains"].as_array().unwrap().iter().enumerate() {
