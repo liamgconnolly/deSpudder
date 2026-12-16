@@ -310,7 +310,7 @@ from vcamsrc.log, the run JSON and consume's JSON:
 | no "GetAllocatorUsage called" line | Frame Server never asked: the run says nothing about custom allocators |
 | "allocator offered by Frame Server: ignored" too | Frame Server asked and still handed its allocator over: note whether the stream runs |
 | a Start error on the "own GPU allocator" line | our allocator failed locally (the error is on that line) |
-| run JSON `source_gpu_samples` > 0 but consume's `frames_read` < `frames` or `pass` false | Frame Server took our samples but could not forward them (suspect the share-handle kind first) |
+| run JSON `source_gpu_samples` > 0 but consume's `frames_read` < `frames_asked` or `pass` false | Frame Server took our samples but could not forward them (suspect the share-handle kind first) |
 | consume --gpu: `dxgi_samples` > 0 and `first_dxgi_texture` misc has 0x2 | the app got our shared texture: success. misc without 0x2, or no DXGI frames: memory, or a texture the app's own pipeline made |
 
 "on the app's device" in `first_dxgi_texture` does not tell these apart (a texture shared from another process is
