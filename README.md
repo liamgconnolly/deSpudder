@@ -6,7 +6,7 @@
 
 **Taking the potato out of your webcam.**
 
-A webcam clean-up pipeline for the Framework Laptop 13 Pro, running on its Intel NPU and Arc GPU.
+A better-looking webcam for the Framework Laptop 13 Pro, powered by its Intel NPU and Arc GPU.
 
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 ![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078d4)
@@ -14,65 +14,51 @@ A webcam clean-up pipeline for the Framework Laptop 13 Pro, running on its Intel
 ![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-orange)
 [![Windows tools build](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml/badge.svg)](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml)
 
-[Why the name](#why-the-name) · [Status](#status) · [What it does](#what-it-does) · [How it is meant to work](#how-it-is-meant-to-work) ·
+[Why the name](#why-the-name) · [What it does](#what-it-does) · [Using it](#using-it) · [How it works](#how-it-works) ·
 [Principles](#principles) · [Layout](#repository-layout) · [Building](#building-and-testing) · [Roadmap](#roadmap) ·
 [Licence](#licence-and-credits)
 
 </div>
 
-deSpudder is a webcam clean-up pipeline for one machine: the **Framework Laptop 13 Pro with an Intel Core Ultra X7/X9
-(Panther Lake), on Windows**. It is a fork of [ClearVideo](https://github.com/LLJY/clearvideo), which targets AMD
-laptops on Linux.
+deSpudder makes the built-in webcam of the **Framework Laptop 13 Pro (Intel Core Ultra X7/X9, Panther Lake)** look
+better and closer to real life, in every video-call app, while adding as little power draw as it can. It is a fork of
+[ClearVideo](https://github.com/LLJY/clearvideo), rebuilt for Intel hardware and Windows.
 
-The aim is to make everything the webcam shoots look better and closer to real life: the whole scene, in normal light.
-The design: five neural nets run on the Intel NPU through OpenVINO, the image processing runs on the Arc iGPU through
-Vulkan, and the result appears in video-call apps as a Windows virtual camera. The pieces exist; they are not joined yet.
+It sits between the webcam and your apps. The picture is cleaned up on the laptop's own Intel NPU and Arc GPU and
+shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser can select. Nothing leaves the laptop.
 
-It is work in progress and non-commercial personal research.
+> [!NOTE]
+> This page describes how deSpudder is meant to work when it is finished. It is still being built: the parts exist
+> and are being joined and measured on the laptop. The [roadmap](#roadmap) shows what is done. There is no installer
+> yet. deSpudder is non-commercial personal research.
 
 ## Why the name
 
 A "potato camera" is a camera so bad its pictures look like they were taken with a potato. Laptop webcams have a
 reputation. deSpudder takes the spud out.
 
-## Status
-
-There is no installer and no end-user app. Nothing here is ready for everyday use.
-
-What exists today:
-
-- **Windows tools** in `win/`: `mftool` (webcam formats, frame timing, camera properties, raw NV12 recordings),
-  `ovbench` (times the nets through the Rust `openvino` crate), `vkprobe` (checks that Vulkan can write the shared
-  D3D11 texture the virtual camera reads), `vcam` (the virtual camera: a media source DLL and a test driver), and
-  Python helpers (model download and export, prepared 8-bit models, agreement checks, webcam statistics).
-- **GPU stage crates** in `engine/crates`: `cv-gpu` (Vulkan device and helpers), `cv-pre` (clean-up) and `cv-post`
-  (finishing).
-- **`cv-npu`**: the five nets on OpenVINO, with their output decoders and the CPU half of the colour net.
-- **`bench/`**: the Python prototype of the whole pipeline. It is the reference the engine must match stage by stage.
-
-On the laptop so far, all five nets have compiled and run on the NPU, and `vcam` has delivered synthetic test frames to
-a test app reading the virtual camera. No webcam frame has gone through the pipeline to an app yet.
-
-Not built yet: a Windows engine program that joins capture, the GPU stages, the nets and the virtual camera; settings;
-an installer.
-
 ## What it does
 
-These are the stages the pipeline is built from. Each exists as code; none is joined into a running app yet.
-
-| Stage | Runs on | What it is for |
+| Feature | Runs on | What it is for |
 |---|---|---|
 | Deblock and denoise | Arc GPU | removes compression blocks and grain, guided by optical flow to limit ghosting on movement |
 | Colour and tone | NPU + GPU | a colour net (SVDLUT) predicts colour tables for each frame; the GPU applies them |
-| Face lighting | NPU + GPU | finds faces (YuNet) and lifts a face that is in shadow; lighting only, never retouching |
+| Face lighting | NPU + GPU | finds faces (YuNet) and gently lifts a face that is in shadow; lighting only, never retouching |
 | Sharpen | Arc GPU | restores detail after the clean-up |
 | Background blur or replace | NPU + GPU | person matting (Longpipe); off unless asked for |
 | Gesture reactions | NPU + GPU | hand landmarks (MediaPipe) trigger overlays; off unless asked for |
-| Virtual camera | Windows | publishes the result to video-call apps through Media Foundation |
+| Virtual camera | Windows | publishes the result to every app as a normal camera, through Media Foundation |
 
-## How it is meant to work
+## Using it
 
-This is the design the pieces are built for. No program runs the whole path yet.
+1. Install deSpudder. It registers a virtual camera and starts with Windows.
+2. In your video-call app, choose the deSpudder camera instead of the built-in one.
+3. That is all. The engine only runs while an app is using the camera, so it costs nothing when the camera is off.
+
+Settings cover the optional extras (background blur or replacement, reactions) and the strength of the clean-up,
+colour and face lighting. The defaults aim for a natural picture with nothing to tune.
+
+## How it works
 
 ```mermaid
 flowchart LR
@@ -88,8 +74,13 @@ flowchart LR
 2. **Clean (GPU):** deblocking and denoising guided by optical flow, to limit ghosting on movement.
 3. **Nets (NPU):** YuNet finds faces; SVDLUT, a colour and tone net, predicts colour tables from a thumbnail;
    Longpipe separates the person from the background; the MediaPipe palm detector and hand landmarks read gestures.
+   Running them on the NPU keeps the CPU and GPU nearly idle, which is where the power saving comes from.
 4. **Finish (GPU):** colour tables, face lighting, sharpening, background blur or replacement, and reactions.
-5. **Output:** the frame goes into a shared D3D11 texture ring that the virtual camera's media source reads.
+5. **Output:** the frame goes into a shared D3D11 texture ring that the virtual camera's media source reads, so no
+   frame is copied through the CPU on the way to the app.
+
+Frames stay on the GPU from capture to output. Nets that do not need every frame run less often, and optional
+features that are switched off cost nothing.
 
 ## Principles
 
@@ -104,6 +95,8 @@ flowchart LR
   recordings live in a private data folder outside it.
 
 ## Repository layout
+
+The repository today holds the parts the finished engine is assembled from.
 
 ```text
 engine/crates/cv-gpu       Vulkan device, buffers, commands, colour conversion
@@ -150,6 +143,8 @@ What each needs:
   moved to Windows yet.
 
 ## Roadmap
+
+Where the build stands against the design above.
 
 - [x] All five nets compile and run on the Intel NPU through OpenVINO
 - [x] Windows virtual camera that a test app can read
