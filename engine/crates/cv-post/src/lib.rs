@@ -513,6 +513,10 @@ impl PostChain {
         nv12: Option<(&Nv12Out, &ExtNv12)>,
     ) -> Result<()> {
         ensure!(out.is_none() || nv12.is_none(), "a frame is packed once: out or nv12");
+        if let Some((_, dst)) = nv12 {
+            // before `start` moves any state
+            ensure!((dst.width(), dst.height()) == (WIDTH, HEIGHT), "texture is {}x{}, not the frame's size", dst.width(), dst.height());
+        }
         if let Some(o) = out {
             self.sharpen.check_out(o)?;
         }
