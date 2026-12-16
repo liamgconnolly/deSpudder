@@ -2,7 +2,7 @@
 shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
-    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut]
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1]
 
 Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
@@ -13,6 +13,9 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut; a diagnostic, not a tuned
                                   look: the later stages were tuned with SVDLUT in front); with both flags, one video
                                   beforeafter-<take>-noface-nosvdlut.mp4 with both off
+  beforeafter-<take>-sat1.mp4     the same with saturation 1.0 instead of the default look's 1.2 (--sat1: look step
+                                  color -2); it combines with the two flags above into one video, e.g.
+                                  beforeafter-<take>-noface-sat1.mp4
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
@@ -55,6 +58,8 @@ def main():
     ap.add_argument("--no-face", action="store_true", help="also write a version with no face-aimed processing (no face lift)")
     ap.add_argument("--no-svdlut", action="store_true", help="also write a version without the SVDLUT colour stage "
                     "(with --no-face: one version with both off)")
+    ap.add_argument("--sat1", action="store_true", help="also write a version at saturation 1.0 (look color -2; "
+                    "combines with --no-face and --no-svdlut into one version)")
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
@@ -80,7 +85,7 @@ def main():
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|-noface|-nosvdlut|-noface-nosvdlut)?(-\d+\.png|\.mp4)")
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?)(-\d+\.png|\.mp4)")
     for f in out.iterdir():
         if old.fullmatch(f.name):
             f.unlink()
@@ -91,10 +96,10 @@ def main():
         if not background.QNET.exists():
             sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
-    # Variants: suffix -> (look, the chain sees faces, SVDLUT on). --no-face and --no-svdlut together make one variant.
-    plain = "-noface" * a.no_face + "-nosvdlut" * a.no_svdlut
+    # Variants: suffix -> (look, the chain sees faces, SVDLUT on). --no-face, --no-svdlut and --sat1 make one variant.
+    plain = "-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1
     variants = {"": (None, True, True), **({"-blur": ({"background": "blur"}, True, True)} if a.blur else {}),
-                **({plain: (None, not a.no_face, not a.no_svdlut)} if plain else {})}
+                **({plain: ({"color": -2} if a.sat1 else None, not a.no_face, not a.no_svdlut)} if plain else {})}
     runs, sees_face = {}, {}
     for k, (look, face, svdlut) in variants.items():
         stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
