@@ -5,8 +5,8 @@ deSpudder is a webcam clean-up pipeline for one machine: the **Framework Laptop 
 laptops on Linux.
 
 The aim is to make everything the webcam shoots look better and closer to real life: the whole scene, in normal light.
-Five neural nets run on the Intel NPU through OpenVINO, and the image processing runs on the Arc iGPU through Vulkan.
-The result is meant to appear in video-call apps as a Windows virtual camera.
+The design: five neural nets run on the Intel NPU through OpenVINO, the image processing runs on the Arc iGPU through
+Vulkan, and the result appears in video-call apps as a Windows virtual camera. The pieces exist; they are not joined yet.
 
 It is work in progress and non-commercial personal research.
 
@@ -31,7 +31,9 @@ a test app reading the virtual camera. No webcam frame has gone through the pipe
 Not built yet: a Windows engine program that joins capture, the GPU stages, the nets and the virtual camera; settings;
 an installer.
 
-## How it works
+## How it is meant to work
+
+This is the design the pieces are built for. No program runs the whole path yet.
 
 ```mermaid
 flowchart LR
@@ -70,7 +72,7 @@ engine/crates/cv-pre       GPU clean-up: deblock, denoise, optical flow, net inp
 engine/crates/cv-post      GPU finishing: colour tables, face lighting, sharpen, background, reactions
 engine/crates/cv-npu       the five nets on OpenVINO (Intel NPU), their decoders, the CPU half of SVDLUT
 engine/crates/clearvideo   pipeline orchestration (pipeline, face tracking, look, stats)
-engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji
+engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji (needs fontconfig: Linux only today)
 bench/                     Python prototype of the whole pipeline: the reference
 win/                       Windows tools (mftool, ovbench, vkprobe, vcam) and Python helpers (uv project)
 plans/                     closed round plans, kept for the record
@@ -112,6 +114,8 @@ What each needs:
 - `cv-npu` loads the OpenVINO runtime at run time and reads the prepared models from the data folder.
 - Most engine tests compare against golden fixtures rendered by `bench/golden.py`. The fixtures are made from webcam
   recordings, so they are never in the repository; tests skip or fail with a message when they are missing.
+- `bench/` and the golden fixture tools were written for Linux (they read `HOME` and `~/.cache`) and have not been
+  moved to Windows yet.
 
 ## Upstream, Linux and AMD
 
