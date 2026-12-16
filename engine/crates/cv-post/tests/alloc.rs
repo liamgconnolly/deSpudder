@@ -97,6 +97,8 @@ fn steady_state_frames_do_not_allocate() {
     let mut ran = [false; 2]; // the toe, a mask rebuild
     let mut frame = |i: usize| {
         chain.set_look(&looks[(i / 6) % 2]);
+        // Local tone mapping (submit only) off, log-mean and mid in turn: none of them allocates either.
+        chain.set_tonemap([0.0, 0.3, 0.5][(i / 5) % 3], i % 10 >= 5);
         let p = PostParams {
             gtab: &gtab,
             ltab: &ltab,

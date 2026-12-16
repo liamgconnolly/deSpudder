@@ -180,7 +180,6 @@ impl Nv12Out {
         let (kr, kb) = (self.fmt.kr, self.fmt.kb);
         let f = |v: f64| (v as f32).to_bits();
         let push = [self.w, self.h, f(ys), f(yo), f(cs), f(kr), f(kb), f(1.0 - kr - kb)];
-        cmd.timestamp("start");
         cmd.dispatch(
             &self.pipe,
             &[Res::Image(img), Res::Buffer(&self.out)],
@@ -193,6 +192,7 @@ impl Nv12Out {
     /// Convert `img`; the returned bytes are valid until the next call.
     pub fn convert(&mut self, gpu: &Gpu, img: &Image) -> Result<&[u8]> {
         let mut cmd = gpu.begin()?;
+        cmd.timestamp("start");
         self.pack(&mut cmd, img)?;
         cmd.timestamp("nv12");
         self.gpu_ms = cmd.submit_wait()?[1].1;
@@ -203,14 +203,22 @@ impl Nv12Out {
     /// (completion is our fence's, never the D3D11 side's). With a keyed texture the GPU holds its mutex (key 0)
     /// for the copy; a D3D11 holder past 1 s makes the queue's acquire fail, which may only show as a lost device or a
     /// submission that never finishes (the `Gpu` is then poisoned). `last()` then has the same bytes.
-    // shortcut: its own submission and a buffer-to-texture copy; R3 step 4 folds it into the frame's one submission.
     pub fn write(&mut self, gpu: &Gpu, img: &Image, dst: &ExtNv12) -> Result<()> {
-        ensure!((dst.width(), dst.height()) == (self.w, self.h), "texture is {}x{}, converter {}x{}", dst.width(), dst.height(), self.w, self.h);
         let mut cmd = gpu.begin()?;
-        self.pack(&mut cmd, img)?;
-        cmd.copy_buffer_to_nv12(&self.out, dst);
+        cmd.timestamp("start");
+        self.record_write(&mut cmd, img, dst)?;
         cmd.timestamp("nv12");
         self.gpu_ms = cmd.submit_wait()?[1].1;
+        Ok(())
+    }
+
+    /// `write`'s passes, recorded into `cmd` (the frame's own submission); the texture holds the frame once `cmd`
+    /// completed. `gpu_ms` is not updated.
+    // shortcut: packs into a buffer and copies it to the texture; writing the texture's planes directly saves the copy.
+    pub fn record_write<'a>(&'a self, cmd: &mut crate::Cmd<'a>, img: &'a Image, dst: &ExtNv12) -> Result<()> {
+        ensure!((dst.width(), dst.height()) == (self.w, self.h), "texture is {}x{}, converter {}x{}", dst.width(), dst.height(), self.w, self.h);
+        self.pack(cmd, img)?;
+        cmd.copy_buffer_to_nv12(&self.out, dst);
         Ok(())
     }
 
@@ -274,20 +282,35 @@ impl Nv12In {
     }
 
     /// Converts one frame; the image is valid until the next call. Submits and waits.
-    // shortcut: its own submission with a CPU copy into the upload buffer; R3 step 4 folds it into the pre-chain's
-    // first submission (and the capture's buffer could be imported instead of copied).
     pub fn convert(&mut self, gpu: &Gpu, nv12: &[u8]) -> Result<&Image> {
+        self.load(nv12)?;
+        let mut cmd = gpu.begin()?;
+        self.record(&mut cmd);
+        cmd.submit_wait()?;
+        Ok(&self.img)
+    }
+
+    /// Copies one frame into the upload buffer, for `record`.
+    // shortcut: a CPU copy; the capture's buffer could be imported instead.
+    pub fn load(&mut self, nv12: &[u8]) -> Result<()> {
         ensure!(nv12.len() == self.src.mapped().len(), "NV12 frame of {} bytes, expected {}", nv12.len(), self.src.mapped().len());
         self.src.mapped_mut().copy_from_slice(nv12);
-        let mut cmd = gpu.begin()?;
+        Ok(())
+    }
+
+    /// The conversion of the loaded frame into `image()`, recorded into `cmd` (the frame's own submission).
+    pub fn record<'a>(&'a self, cmd: &mut crate::Cmd<'a>) {
         cmd.dispatch(
             &self.pipe,
             &[Res::Buffer(&self.src), Res::Image(&self.img)],
             push_u32(&self.fmt.push(self.w, self.h)),
             [groups(self.w, 16), groups(self.h, 16), 1],
         );
-        cmd.submit_wait()?;
-        Ok(&self.img)
+    }
+
+    /// The working image `record` writes.
+    pub fn image(&self) -> &Image {
+        &self.img
     }
 }
 

@@ -19,10 +19,10 @@ use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Reactions, Segmentation, SegmentationTiming, load_cvbg};
 use crate::state::BackgroundState;
 use anyhow::{Context, Result, anyhow};
-use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
+use cv_gpu::{Buffer, ExtNv12, Fmt, Gpu, Image, Mem, Nv12In, Nv12Out, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Faces, Inputs, Nets, Outputs, SEG_ALPHA_BYTES, SEG_IN_ROW, Svdlut};
 use cv_post::{
-    Background, FACE_SLOTS, Fill, LocalTone, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState,
+    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState,
     PostTimings,
 };
 use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
@@ -179,7 +179,6 @@ impl Pipeline {
         if let Some(e) = &mut self.enhance {
             e.pre.reset();
             e.post.reset();
-            e.tone.reset();
             e.svdlut.reset();
             e.face.reset();
             e.hand_faces = Faces::default();
@@ -194,11 +193,7 @@ impl Pipeline {
     /// The bypass ignores it.
     pub fn set_tonemap(&mut self, strength: f32, mid: bool) {
         if let Some(e) = &mut self.enhance {
-            if e.tonemap == 0.0 {
-                e.tone.reset();
-            }
-            e.tonemap = strength.clamp(0.0, 1.0);
-            e.tone_mid = mid;
+            e.post.set_tonemap(strength, mid);
         }
     }
 
@@ -271,19 +266,33 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return out.convert(gpu, frame);
         };
-        e.frame(gpu, frame, ts_ns, Some(&out))?;
+        e.frame(gpu, Src::Image(frame), ts_ns, Some(&out), None)?;
         Ok(out.packed())
     }
 
     /// `process` without packing: the frame's final Rgba16f image (`frame` itself in the bypass), valid until the
-    /// next call. For an output the post-chain's last pass cannot pack (`cv_gpu::Nv12Out`, the virtual camera).
-    // shortcut: the caller converts in a submission of its own; R3 step 4 packs NV12 in the frame's one submission.
+    /// next call (the caller converts it; `process_nv12` folds the virtual camera's NV12 in and out into the frame's
+    /// submissions).
     pub fn process_image<'s>(&'s mut self, gpu: &Gpu, frame: &'s Image, ts_ns: u64) -> Result<&'s Image> {
         let Some(e) = &mut self.enhance else {
             return Ok(frame);
         };
-        e.frame(gpu, frame, ts_ns, None)?;
+        e.frame(gpu, Src::Image(frame), ts_ns, None, None)?;
         Ok(e.post.output())
+    }
+
+    /// A webcam frame (loaded into `input`, `Nv12In::load`) through the engine into `dst`, the virtual camera's
+    /// texture, in two GPU submissions: the NV12 conversion with the pre-chain, the NV12 output with the post-chain
+    /// (the nets run between them). The bypass converts in and out in one.
+    pub fn process_nv12(&mut self, gpu: &Gpu, input: &Nv12In, ts_ns: u64, out: &Nv12Out, dst: &ExtNv12) -> Result<()> {
+        let Some(e) = &mut self.enhance else {
+            let mut cmd = gpu.begin()?;
+            input.record(&mut cmd);
+            out.record_write(&mut cmd, input.image(), dst)?;
+            cmd.submit_wait()?;
+            return Ok(());
+        };
+        e.frame(gpu, Src::Nv12(input), ts_ns, None, Some((out, dst)))
     }
 
     pub fn timings(&self) -> Timings<'_> {
@@ -344,15 +353,18 @@ impl Pipeline {
     }
 }
 
+/// A frame's input: the working image, or a webcam frame loaded into an `Nv12In` (converted in the pre-chain's
+/// submission).
+enum Src<'x> {
+    Image(&'x Image),
+    Nv12(&'x Nv12In),
+}
+
 struct Enhance {
     /// For the background picture's loader thread.
     gpu: Gpu,
     pre: PreChain,
     post: PostChain,
-    /// Local tone mapping between the pre- and post-chain (L1), at strength `tonemap` (0: skipped).
-    tone: LocalTone,
-    tonemap: f32,
-    tone_mid: bool,
     svdlut: Svdlut,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
@@ -405,9 +417,6 @@ impl Enhance {
             gpu: gpu.clone(),
             pre: PreChain::new(gpu)?,
             post,
-            tone: LocalTone::new(gpu, WIDTH, HEIGHT)?,
-            tonemap: 0.0,
-            tone_mid: false,
             svdlut,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
@@ -465,7 +474,14 @@ impl Enhance {
         self.masks.clear();
     }
 
-    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64, out: Option<&PackOut>) -> Result<()> {
+    fn frame(
+        &mut self,
+        gpu: &Gpu,
+        src: Src<'_>,
+        ts_ns: u64,
+        out: Option<&PackOut>,
+        nv12: Option<(&Nv12Out, &ExtNv12)>,
+    ) -> Result<()> {
         let frame = self.frames;
         self.frames += 1;
         self.bg.take_loaded(false);
@@ -498,7 +514,11 @@ impl Enhance {
             mask: fresh.map(|_| (&self.seg_alpha, self.masks.next())),
             hands,
         };
-        let pre = self.pre.submit(gpu, input, detect.then_some(&self.face_luma), work)?;
+        let face_luma = detect.then_some(&self.face_luma);
+        let pre = match src {
+            Src::Image(input) => self.pre.submit(gpu, input, face_luma, work)?,
+            Src::Nv12(input) => self.pre.submit_nv12(gpu, input, face_luma, work)?,
+        };
         if let Some(source) = fresh {
             self.masks.uploaded(source);
         }
@@ -579,8 +599,7 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
-        let image = if self.tonemap > 0.0 { self.tone.run(gpu, pre.image, self.tonemap, self.tone_mid)? } else { pre.image };
-        self.post.submit(gpu, image, &params, out)
+        self.post.submit_to(gpu, pre.image, &params, out, nv12)
     }
 }
 
