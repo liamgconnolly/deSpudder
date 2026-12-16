@@ -3,6 +3,7 @@ shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_ma
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1]
+        [--model c|a|b|fivek] [--strength S] [--neutral]
 
 Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
@@ -16,8 +17,15 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>-sat1.mp4     the same with saturation 1.0 instead of the default look's 1.2 (--sat1: look step
                                   color -2); it combines with the two flags above into one video, e.g.
                                   beforeafter-<take>-noface-sat1.mp4
+  beforeafter-<take>-netb-s0.50-neutral.mp4  the same with the colour net changed: --model picks the SVDLUT checkpoint
+                                  (PPR10K retoucher a, b or c, or fivek; c ships), --strength S blends
+                                  raw + S*(net - raw), --neutral divides out the tint each frame's colour table gives a
+                                  grey ramp; the suffix names only what differs from the shipped net, and these join
+                                  the flags above in one video (not with --no-svdlut)
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
-Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
+Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
+neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees, + is towards yellow; each for the
+whole chain and for the colour net's output alone, so the net's tint shows apart from the later stages and face lift). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
@@ -49,6 +57,55 @@ def encoder(path, w, h):
                              "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE)
 
 
+NETS = {"c": "svdlut_ppr10k_c", "a": "svdlut_ppr10k_a", "b": "svdlut_ppr10k_b", "fivek": "svdlut_fivek"}
+
+
+class Net:
+    """The shipped chain's SVDLUT stage (chains.Model, same parameter smoothing) with another checkpoint, a strength
+    and an optional grey fix: the frame's colour table is evaluated on a grey ramp and each channel is scaled so the
+    ramp's output is grey on average. The ramp sits where nearly every pixel does in the bilateral grid (upstream's
+    integer x/y: only the last row and column differ)."""
+
+    def __init__(self, model, strength, neutral, ema=0.8):
+        import enhance_lut
+        import torch
+
+        self.torch, self.e = torch, enhance_lut.ENHANCERS[NETS[model]]()
+        self.strength, self.neutral, self.ema = strength, neutral, ema
+        g = torch.linspace(0.05, 0.95, 19)
+        self.ramp = torch.cat([g, g[-1:]]).expand(1, 3, 3, 20).contiguous()  # rows/col 0..18 are the plain position
+
+    def __call__(self, x, ctx):
+        torch, e = self.torch, self.e
+        t = torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None]
+        with torch.inference_mode():
+            p = e._smooth(e._predict(t), self.ema)
+            y = e._transform(t, p).clamp_(0, 1)[0].numpy().transpose(1, 2, 0)
+            if self.neutral:
+                grey = e._transform(self.ramp, p).clamp_(0, 1)[0, :, 0, :19].sum(1).numpy()  # per channel
+                y = np.clip(y * np.clip(grey.mean() / np.maximum(grey, 1e-6), 0.5, 2), 0, 1)  # bounded: a sane fix
+        return x + self.strength * (y - x)
+
+
+def lab_stats(raw, out, face):
+    """Against the raw frame (every 4th pixel): neutral b shift (raw C* < 5, 20 < L* < 90) as sum and count, chroma
+    of coloured pixels (raw C* > 15) out and raw sums, face hue shift (inner face box, raw C* > 8) sum and count."""
+    r = cv2.cvtColor(raw[::4, ::4].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
+    o = cv2.cvtColor(np.clip(out[::4, ::4], 0, 1).astype(np.float32), cv2.COLOR_RGB2Lab)
+    cr, co = np.hypot(r[..., 1], r[..., 2]), np.hypot(o[..., 1], o[..., 2])
+    n = (cr < 5) & (r[..., 0] > 20) & (r[..., 0] < 90)
+    c = cr > 15
+    s = [float((o[..., 2] - r[..., 2])[n].sum()), float(n.sum()), float(co[c].sum()), float(cr[c].sum()), 0.0, 0.0]
+    if face is not None:
+        fx, fy, fw, fh = face
+        f = np.zeros(cr.shape, bool)
+        f[(fy + fh // 5) // 4: (fy + 4 * fh // 5) // 4, (fx + fw // 5) // 4: (fx + 4 * fw // 5) // 4] = True
+        f &= cr > 8
+        d = np.degrees(np.arctan2(o[..., 2], o[..., 1]) - np.arctan2(r[..., 2], r[..., 1]))
+        s[4:] = float(((d[f] + 180) % 360 - 180).sum()), float(f.sum())
+    return np.array(s)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("take")
@@ -58,11 +115,20 @@ def main():
     ap.add_argument("--no-face", action="store_true", help="also write a version with no face-aimed processing (no face lift)")
     ap.add_argument("--no-svdlut", action="store_true", help="also write a version without the SVDLUT colour stage "
                     "(with --no-face: one version with both off)")
+    ap.add_argument("--model", choices=tuple(NETS), default="c", help="SVDLUT checkpoint for the extra version "
+                    "(PPR10K retoucher a/b/c, or fivek; the shipped net is c)")
+    ap.add_argument("--strength", type=float, default=1.0, help="net strength S in [0, 2]: raw + S*(net - raw)")
+    ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--sat1", action="store_true", help="also write a version at saturation 1.0 (look color -2; "
                     "combines with --no-face and --no-svdlut into one version)")
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
+    net = (a.model, a.strength, a.neutral) != ("c", 1.0, False)
+    if not 0 <= a.strength <= 2:
+        sys.exit("--strength must be in [0, 2]")
+    if net and a.no_svdlut:
+        sys.exit("--model, --strength and --neutral change the SVDLUT stage: they do not combine with --no-svdlut")
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found: put it on PATH or set DESPUDDER_FFMPEG (see win/README.md)")
 
@@ -85,7 +151,7 @@ def main():
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?)(-\d+\.png|\.mp4)")
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
     for f in out.iterdir():
         if old.fullmatch(f.name):
             f.unlink()
@@ -96,18 +162,24 @@ def main():
         if not background.QNET.exists():
             sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
-    # Variants: suffix -> (look, the chain sees faces, SVDLUT on). --no-face, --no-svdlut and --sat1 make one variant.
-    plain = "-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1
-    variants = {"": (None, True, True), **({"-blur": ({"background": "blur"}, True, True)} if a.blur else {}),
-                **({plain: ({"color": -2} if a.sat1 else None, not a.no_face, not a.no_svdlut)} if plain else {})}
-    runs, sees_face = {}, {}
-    for k, (look, face, svdlut) in variants.items():
+    # Variants: suffix -> (look, the chain sees faces, SVDLUT on, net). The flags below make one extra variant.
+    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1 + f"-net{a.model}" * (a.model != "c")
+             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
+    variants = {"": (None, True, True, None), **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur else {}),
+                **({plain: ({"color": -2} if a.sat1 else None, not a.no_face, not a.no_svdlut,
+                            (a.model, a.strength, a.neutral) if net else None)} if plain else {})}
+    runs, sees_face, net_at = {}, {}, {}
+    for k, (look, face, svdlut, change) in variants.items():
         stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
+        at = [i for i, s in enumerate(stages) if isinstance(s, chains.Model)]
+        assert len(at) == 1, "the shipped chain should hold exactly one SVDLUT stage"
         if not svdlut:
-            kept = [s for s in stages if not isinstance(s, chains.Model)]
-            assert len(kept) == len(stages) - 1, "the shipped chain should hold exactly one SVDLUT stage"
-            stages = kept
-        runs[k], sees_face[k] = stages, face
+            del stages[at[0]]
+        elif change:
+            stages[at[0]] = Net(*change)
+        runs[k], sees_face[k], net_at[k] = stages, face, (at[0] if svdlut else None)
+    # per version: neutral b shift sum, count; chroma out, raw; face hue shift sum, count; the same after the net alone
+    lab = {k: np.zeros(12) for k in runs}
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
@@ -130,9 +202,16 @@ def main():
                     ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
                 x = rgb.astype(np.float32) / 255
                 c0 = time.process_time()
-                for s in stages:
+                after_net = None
+                for si, s in enumerate(stages):
                     x = s(x, ctx)
+                    if si == net_at[k]:
+                        after_net = x
                 t_cpu[k] += time.process_time() - c0
+                if j % 10 == 0:
+                    lab[k][:6] += lab_stats(rgb, x, tracker.face)
+                    if after_net is not None:
+                        lab[k][6:] += lab_stats(rgb, after_net, tracker.face)
                 pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
                 try:
                     encs[k].stdin.write(pair.tobytes())
@@ -161,6 +240,13 @@ def main():
                 p.unlink(missing_ok=True)
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
+    for k, w in lab.items():
+        for where, v in (("whole chain", w[:6]), ("net alone", w[6:])):
+            if where == "net alone" and net_at[k] is None:
+                continue
+            face = f"{v[4] / v[5]:+.1f} deg ({v[5]:.0f} px)" if v[5] else "no face"
+            print(f"lab {k or 'maf'}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
+                  f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face hue shift {face}")
     print(f"done: {n} frames ({with_face} with a tracked face), {len(runs)} chain(s), {len(stills)} stills; assumed: "
           f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private")
 

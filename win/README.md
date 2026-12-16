@@ -257,7 +257,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--model c|a|b|fivek] [--strength S] [--neutral]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -272,7 +272,14 @@ tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow t
 were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
 default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
 `-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
-from the saturation that multiplies it. Each extra version adds up to half the run time, and is separate from `--blur`
+from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
+or FiveK; c ships; FiveK needs its checkpoint in `<data>\models\weights\svdlut`), `--strength S` blends
+raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
+most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
+`-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
+summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
+chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
+the colour net's output alone. Each extra version adds up to half the run time, and is separate from `--blur`
 (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it
