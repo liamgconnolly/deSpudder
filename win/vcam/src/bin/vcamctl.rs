@@ -88,7 +88,7 @@ mod win {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
         }
         let out: Option<String> = arg(&args, "--out")?;
-        let (json, code) = match args.first().map(String::as_str) {
+        let (json, code) = match args.first().map(String::as_str).filter(|_| !args.iter().any(|a| a == "--help" || a == "-h")) {
             Some("run") | Some("serve") if arg::<i32>(&args, "--backlight")?.is_some_and(|b| b < 0) => {
                 return Err("--backlight takes a value of 0 or more (the webcam's range: mftool controls)".into());
             }
@@ -891,10 +891,9 @@ mod win {
             }
             unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
             let input = &mut self.input.as_mut().unwrap().1;
-            let img = input.convert(&self.gpu, &self.frame)?;
-            let done = self.pipe.process_image(&self.gpu, img, time as u64 * 100)?;
+            input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);
-            self.out.write(&self.gpu, done, &o.ext[slot])?;
+            self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
