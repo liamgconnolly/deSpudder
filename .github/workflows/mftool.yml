@@ -16,7 +16,7 @@ jobs:
         working-directory: win/${{ matrix.tool }}
     steps:
       - uses: actions/checkout@v4
-      # rustup no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).
+      # rustup 1.28+ no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).
       - run: if (Test-Path rust-toolchain.toml) { rustup toolchain install }
         shell: pwsh
       - run: cargo test --release --locked

@@ -1040,8 +1040,10 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         t.mgr_tex = Some((d.clone(), ring));
                     }
                     let src = &t.mgr_tex.as_ref().unwrap().1[slot];
+                    // On Frame Server's own device we hold its lock while waiting: keep waits short.
+                    let wait = if manager.is_some() { 100 } else { 8 };
                     let km: IDXGIKeyedMutex = src.cast()?;
-                    if !crate::keyed_acquire(&km, 0, 100)? {
+                    if !crate::keyed_acquire(&km, 0, wait)? {
                         return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
                     }
                     // From here every exit releases the ring slot (AcquireSync is not recursive: a leaked slot stalls).
@@ -1049,7 +1051,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         // If the allocator's texture is itself keyed-mutex shared, hold it too while writing.
                         let dkm = dst.cast::<IDXGIKeyedMutex>().ok();
                         if let Some(k) = &dkm
-                            && !crate::keyed_acquire(k, 0, 100)?
+                            && !crate::keyed_acquire(k, 0, wait)?
                         {
                             return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
                         }
