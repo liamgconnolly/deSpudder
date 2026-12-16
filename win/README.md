@@ -299,3 +299,41 @@ sample count, not the buffer kind. Without a D3D manager the GPU copy needs Fram
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
+
+## vkprobe v2: can the engine write the vcam ring texture from Vulkan? (efficiency spec WP0)
+
+`vkprobe.exe` changes nothing on the machine (no install, no camera, no virtual camera, no driver setting): it makes
+one D3D11 texture and one Vulkan device in its own process, with synthetic byte patterns only. Nothing to undo.
+Built by the same workflow as the other tools (artifact `vkprobe`); use the branch the WP0 change lands on:
+
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b <branch> -s success -L 1 --json databaseId -q '.[0].databaseId'
+       gh run download $run -R liamgconnolly/deSpudder -n vkprobe --dir $D\bin
+       & $D\bin\vkprobe.exe *> $D\results\vkprobe-v2.txt; "exit $LASTEXITCODE" | Add-Content $D\results\vkprobe-v2.txt
+
+Output, in order: the first lines name the build, the D3D11 adapter and LUID, every Vulkan device (the one used is
+marked "same adapter as D3D11"), the extensions and features that matter. Then the original Stage 0 cases (NV12, BGRA,
+unchanged). Then v2, on one texture made exactly like a vcam ring slot (NV12 1920x1080, bind SHADER_RESOURCE, misc
+SHARED_NTHANDLE | SHARED_KEYEDMUTEX, key 0): the optimal-tiling format features of NV12, R8 and RG8, then one line per
+case, `PASS`, `FAIL (why, with the Vulkan result code)` or `NOT OFFERED (the query and its result)`:
+
+| Case | What it proves | Decides |
+|---|---|---|
+| A | import the ring-identical texture, transfer copy into it, D3D11 reads it under the keyed mutex | the fallback output path of record |
+| B | STORAGE plane views (R8, RG8; MUTABLE_FORMAT + EXTENDED_USAGE) on the imported NV12, compute writes both planes | direct compute write, no vcam change |
+| C | compute writes Vulkan-owned R8 + RG8, then a copy into the NV12 planes | the middle option (one 3 MB GPU copy) |
+| E | SAMPLED plane views on the imported NV12, compute reads both planes and counts wrong bytes | the shared texture as a shader input |
+| D | VkWin32KeyedMutexAcquireReleaseInfoKHR on the submit (acquire 0, release 1), CPU does not wait on the fence; D3D11 AcquireSync(1) and reads | keyed mutex in the submission, no CPU fence wait |
+
+A, B, C and E wait on a Vulkan fence and do not take the keyed mutex on the Vulkan side; D runs last. Each line also
+gives the import time and the time of one frame (submit to fence; for D, submit to D3D11's AcquireSync returning and
+whether the Vulkan fence was already signalled then). These are single-shot wall times of a probe, not benchmarks:
+quote none of them as per-frame cost. If B is NOT OFFERED or FAILs, the next question is whether the ring needs
+`D3D11_BIND_UNORDERED_ACCESS` (a vcam change, Software's to make); this probe does not test that.
+
+Exit code: 0 = original NV12 case and case A pass; 4 = original NV12 passes but A does not; 2 = only BGRA passes;
+1 = neither (unchanged from before v2). B to E never change the exit code: read their lines.
+
+Shaders: `win/vkprobe/shaders/*.comp` (GLSL) are checked in as SPIR-V words in `src/shaders.rs`, because the CI
+runner has no glslc. After editing a shader, regenerate from `win/vkprobe` (bash, glslc from shaderc):
+
+       { echo '// @generated from shaders/*.comp by the command under "vkprobe v2" in win/README.md (CI'"'"'s windows-latest has no glslc).'; for s in write check; do echo "pub static ${s^^}: &[u32] = &["; glslc -fshader-stage=compute --target-env=vulkan1.3 -O -mfmt=num shaders/$s.comp -o -; echo "];"; done; } > src/shaders.rs
