@@ -1,0 +1,18 @@
+[package]
+name = "vkprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Round 2 Stage 0 item 4: does Vulkan on the Arc iGPU import a D3D11 NV12 texture by NT handle (BGRA fallback)?"
+
+[target.'cfg(windows)'.dependencies]
+ash = "0.38"
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+] }

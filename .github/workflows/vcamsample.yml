@@ -1,0 +1,48 @@
+# Round 2 Stage 0 item 2 (plans/R2-PLAN.md): builds smourier/VCamSample (MIT), unmodified, at a pinned commit, so the
+# laptop can test Windows' own virtual-camera path without our code. Only the toolset may be overridden on the command
+# line (the project asks for VS 2026's v145; v143 is used if the runner has no v145). No source file is changed.
+name: vcamsample
+on:
+  push:
+    paths: [".github/workflows/vcamsample.yml"]
+  workflow_dispatch:
+env:
+  VCAMSAMPLE_SHA: 58b6d4b0e0c2c97fdffd66d23e7c8da6b89f570d
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: microsoft/setup-msbuild@v2
+      - name: Fetch the sample at the pinned commit
+        shell: pwsh
+        run: |
+          git init vcam; cd vcam
+          git remote add origin https://github.com/smourier/VCamSample
+          git fetch --depth 1 origin $env:VCAMSAMPLE_SHA
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:VCAMSAMPLE_SHA) { throw "wrong commit" }
+      - name: Build Release x64
+        shell: pwsh
+        working-directory: vcam
+        run: |
+          nuget restore VCamSample.sln
+          msbuild VCamSample.sln /m /p:Configuration=Release /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "v145 build failed; retrying with the v143 toolset (command-line override only)"
+            msbuild VCamSample.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git status --porcelain --untracked-files=no | Tee-Object -Variable dirty
+          if ($dirty) { throw "the build changed tracked files" }
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item vcam/x64/Release/VCamSample.exe, vcam/x64/Release/VCamSampleSource.dll, vcam/LICENSE out/
+          "smourier/VCamSample $env:VCAMSAMPLE_SHA, unmodified, Release x64, built by $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" | Set-Content out/SOURCE.txt
+          Get-FileHash out/*.exe, out/*.dll -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Add-Content out/SOURCE.txt
+          Get-Content out/SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vcamsample
+          path: out/

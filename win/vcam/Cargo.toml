@@ -1,0 +1,40 @@
+[package]
+name = "vcam"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Round 2 Stage 0 item 3: our Media Foundation virtual-camera media source (vcamsrc.dll) and its engine-side probe (vcamctl)"
+
+[lib]
+name = "vcamsrc"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "vcamctl"
+path = "src/bin/vcamctl.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
+windows = { version = "0.101", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_MediaFoundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+] }

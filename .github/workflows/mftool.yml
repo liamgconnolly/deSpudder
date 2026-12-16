@@ -1,4 +1,4 @@
-# Builds the Windows tools in win/ (mftool, ovbench) so the laptop can download the .exe files without installing Rust:
+# Builds the Windows tools in win/ (mftool, ovbench, vkprobe, vcam) so the laptop can download the .exe files without installing Rust:
 #   see win/README.md
 name: mftool
 on:
@@ -10,15 +10,24 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        tool: [mftool, ovbench]
+        tool: [mftool, ovbench, vkprobe, vcam]
     defaults:
       run:
         working-directory: win/${{ matrix.tool }}
     steps:
       - uses: actions/checkout@v4
+      # rustup 1.28+ no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).
+      - run: if (Test-Path rust-toolchain.toml) { rustup toolchain install }
+        shell: pwsh
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      # Flat artifact: every file at the top, as the README recipes expect.
+      - run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/*.exe, target/release/*.dll, *.ps1 dist -ErrorAction SilentlyContinue
+          Get-FileHash dist/* | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath SHA256.txt; Move-Item SHA256.txt dist  # vcam is pinned to build reproducibly: compare across runs
+        shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.tool }}
-          path: win/${{ matrix.tool }}/target/release/${{ matrix.tool }}.exe
+          path: win/${{ matrix.tool }}/dist/*

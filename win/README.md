@@ -21,6 +21,9 @@ Every install and state change is listed under "State changes and undo" below, w
 | `$D\ov-cache`, `$D\ov-cache-rs` (compiled-model caches) | ov_h1h2.py / ov_h3.py, ovbench | `Remove-Item -Recurse $D\ov-cache, $D\ov-cache-rs` |
 | `$D\results` (numbers only, camprops.txt) | every tool | keep for the report; delete after |
 | Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
+| vcamsrc.dll in `C:\Program Files\deSpudder`, its COM class (HKLM), `C:\ProgramData\deSpudder\logs` (LocalService may write) | `vcam.ps1 install` (admin) | `vcam.ps1 undo` (admin; keeps the log in `$D\results`) |
+| The "deSpudder probe" virtual camera (this session only) | `vcamctl run` | gone when vcamctl exits; `vcam.ps1 undo` removes a leftover |
+| `$D\snapshots` (before/after text: registry key, files, ACL, camera devices) | `vcam.ps1` | `Remove-Item -Recurse $D\snapshots` |
 | Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
 | Power mode (manual) | nobody: checklist below | restore what was recorded |
@@ -188,6 +191,25 @@ per net. Make it once per recording with the Python harness on the CPU, then rep
 Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
 the round closes, with the recordings.
 
+N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the compiled model reads back:
+
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --no-infer          # harness only, 30 Hz
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --workload EFFICIENT
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --tiles 1   # NPU only
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --rate 15   # or 5
+
+With `--seconds`, the schedule repeats (each pass shifted in time) until the time is filled. `--rate HZ` plays its
+frames at a fixed rate (same per-frame net plan). `--tiles N` empties and compiles into its own cache folder (`$D\ov-cache-rs\<net>-NPU-tilesN`, a cold
+compile before the loop) and prints each blob as `name hash`. Knob-live gate for `--tiles`: run `--tiles 1` twice (the
+hashes must match, or compiles are not repeatable and the hash proves nothing), then `--tiles <NPU_MAX_TILES>`. Compare
+the hashes only, not the file names. Call the knob live only if the hashes differ and the per-frame median also moves.
+`--workload` is set on the compiled model and read back. A knob that does not take (set refused, or read-back differs)
+prints KNOB NOT APPLIED. Any net that is missing or not ready stops the run before the window (exit 1): a run with
+fewer nets than asked is never measured. An unreadable NPU_TILES only warns (judge it by the gate). Every run settles
+30 s after compile and warm-up, then prints `LOOP START` / `LOOP END` (unix seconds, also in the JSON) around the
+measured window for lining up the power log; the power figure's 30 s drop counts from LOOP START, and the JSON's
+`over_20ms_after_30s` drops the same 30 s. Undo: delete the cache folders.
+
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
@@ -248,6 +270,88 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 
    These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
    If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
+
+## Round 2 Stage 0: virtual camera probe (vcam, plans/R2-PLAN.md)
+
+`vcamsrc.dll` is our media source, loaded by the camera service; `vcamctl.exe` is the engine side. It only ever moves
+dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened (Stage A's `--webcam`, below, opens it). Logs and results
+hold counts, names and times only. No screenshots or screen viewing while a preview is open.
+
+       gh run download <run id> -n vcam -D $D\bin\vcam                       # vcamsrc.dll, vcamctl.exe, vcam.ps1
+       cd $D\bin\vcam; powershell -ExecutionPolicy Bypass -File .\vcam.ps1 install          # elevated; snapshots + diff
+       .\vcamctl.exe run --seconds 120 --out $D\results\vcam-run.json        # terminal 1, normal user
+       .\vcamctl.exe consume --frames 300 --out $D\results\vcam-cpu.json     # terminal 2: system-memory samples
+       .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
+       .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
+       .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
+       .\vcamctl.exe run --own-allocator [plain|keyed|nt|nt-nomutex] --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
+       .\vcamctl.exe enum --out $D\results\vcam-enum.json  # while run is up: the cameras as Chromium enumerates them
+       # against it, once each: consume --gpu, then consume without --gpu (most apps; Frame Server must read GPU samples back)
+       powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
+
+Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
+stamped time equal to the sample time the app got (the engine's time passed through); with `--gpu` it must also have
+got GPU (DXGI) samples. It exits 3 if no frame comes for 15 s (then read vcamsrc.log). Run `consume` (without `--gpu`) once against `run --cpu` too, so the source's CPU copy is
+exercised whatever Frame Server hands it. `run` reports how the source started and stopped, frames
+written, and what the source delivered (GPU vs CPU samples). `C:\ProgramData\deSpudder\logs\vcamsrc.log` says how the
+config reached the source and every attribute it was given. On every open it also logs the token check and our adapter
+LUID ("transport created ..."), the first sample's kind ("first sample: DXGI buffer ..., D3D manager ..."), whether
+Frame Server called `SetD3DManager`, and on the GPU path which device it copies on and both adapter LUIDs ("GPU path
+..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
+sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
+multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
+
+Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. `run --own-allocator`
+(not with `--cpu` or `--d3d-aware`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
+its own device: `plain` (default) legacy shared textures without a mutex, `keyed` legacy shared with a keyed mutex
+(MF_SA_D3D11_SHARED), `nt` NT-handle shared with a keyed mutex from a pool of our own (MF's allocator cannot make those), `nt-nomutex`
+the same pool without the mutex; the "first sample" line's `sharing:` part says whether an NT handle
+(CreateSharedHandle) or a legacy one (GetSharedHandle) can be made from the texture Frame Server gets;
+the log's "own allocator mode" line names it, and each "stream started" line numbers the session; in this mode "D3D manager true (ours: own allocator)" in the log is our manager, not Frame Server's. Read the outcome
+from vcamsrc.log, the run JSON and consume's JSON:
+
+| What you see | Meaning |
+|---|---|
+| no "GetAllocatorUsage called" line | Frame Server never asked: the run says nothing about custom allocators |
+| "allocator offered by Frame Server: ignored" too | Frame Server asked and still handed its allocator over: note whether the stream runs |
+| a Start error on the "own GPU allocator" line | our allocator failed locally (the error is on that line) |
+| run JSON `source_gpu_samples` > 0 but consume's `frames_read` < `frames_asked` or `pass` false | Frame Server took our samples but could not forward them (suspect the share-handle kind first) |
+| consume --gpu: `dxgi_samples` > 0 and `first_dxgi_texture` misc has 0x2 | the app got our shared texture: success. misc without 0x2, or no DXGI frames: memory, or a texture the app's own pipeline made |
+
+"on the app's device" in `first_dxgi_texture` does not tell these apart (a texture shared from another process is
+opened on the app's device too); only the misc flags do. "stream stopped" reports how many samples went out before the
+GPU copy was known done (the wait is bounded at 10 ms).
+
+The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
+file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
+
+## Round 2 Stage A: the real webcam through the virtual camera (vcamctl run --webcam)
+
+Same install, undo and artifact as Stage 0 (above). `run --webcam` passes the real webcam's frames through the virtual
+camera unchanged: native NV12 1920x1080 30 fps, read with Media Foundation only while an app streams the probe camera
+(the webcam is off otherwise, except up to 2 s after an app pauses, and a reader stuck in the driver stays open until
+`run` exits). Windows' "Let desktop apps access your camera" must be on. No frame is saved anywhere; the JSON holds
+counts, times and the webcam's name only.
+
+       .\vcamctl.exe run --webcam --seconds 120 --out $D\results\vcamA-run.json            # terminal 1, normal user
+       .\vcamctl.exe consume --frames 300 --out $D\results\vcamA-cpu.json                  # terminal 2
+       .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcamA-gpu.json
+
+`--device N` picks the Nth camera that is not the probe (default 0; this numbering differs from mftool's while the probe
+is registered; the console lists the cameras seen). The engine still
+draws the sample-time stamp (a strip of black/white 16x16 blocks along the top-left edge; "unchanged" means apart from it) so `consume` can check every
+frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
+check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_buffer_layout` (pitch and bytes of the first
+frame), `webcam_frames_captured`, `webcam_capture_to_arrival_median_ms` (camera capture time to arrival in vcamctl, from
+the `webcam_samples_with_capture_time` frames that carry it), `cpu_percent_of_one_core` (all of vcamctl over the whole run, idle time included: use a `--seconds` run that
+streams throughout), and
+`arrival_to_ring_median_ms` (from ReadSample returning a frame in vcamctl to its write into the ring, written frames
+only). Only the newest frame is written: a frame is dropped when a newer one arrives first (`webcam_frames_captured`
+minus `frames_written`) or the source holds the slot (`frames_skipped_slot_busy`). vcamctl copies each frame once on the
+CPU (into a staging texture; the GPU copies it into the ring); the source adds one more if it takes its CPU path.
+A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's
+own delay is not included. If the webcam errors or fails to open, `run` ends at once with `end_reason` "webcam failed"
+and the reason on the console (a silent stall does not end it).
 
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
 

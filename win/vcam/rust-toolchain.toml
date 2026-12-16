@@ -1,0 +1,4 @@
+# Pinned so the camera DLL builds to the same bytes every time (Device checks its hash between runs).
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
