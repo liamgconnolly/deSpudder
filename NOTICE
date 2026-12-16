@@ -16,13 +16,6 @@ SVDLUT (https://github.com/WontaeaeKim/SVDLUT), Apache License 2.0
     bench/setup.sh and win/export_svdlut.py download it; win/export_svdlut.py exports its ResNet-18 backbone to ONNX
     (run with OpenVINO) and bench/export_heads.py its heads (svdlut_heads.bin), both derived from that checkpoint.
 
-Image-Adaptive-3DLUT (https://github.com/HuiZeng/Image-Adaptive-3DLUT), Apache License 2.0
-  - bench/enhance_lut.py re-implements its network and trilinear kernel; bench/parity/tri3d/ holds a copy and an
-    adapted version of its CPU kernel (parity tests only).
-
-LPTN (https://github.com/csjliang/LPTN) and MobileIE (https://github.com/AVC2-UESTC/MobileIE), Apache License 2.0
-  - bench/enhance_pix.py ports their networks for the prototype's comparisons. Not used by the engine.
-
 YuNet face detector (https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), MIT License,
 Copyright (c) 2020 Shiqi Yu
   - bench/setup.sh and win/fetch_models.py download face_detection_yunet_2023mar.onnx; it runs with OpenVINO on the

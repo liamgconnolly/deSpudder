@@ -1,8 +1,7 @@
-# Pure-torch CPU ports of two LUT-based image enhancers.
-#   Image-Adaptive-3DLUT (sRGB paired) -- https://github.com/HuiZeng/Image-Adaptive-3DLUT (Apache-2.0)
+# Pure-torch CPU port of a LUT-based image enhancer.
 #   SVDLUT (ICCV 2025)                 -- https://github.com/WontaeaeKim/SVDLUT           (Apache-2.0)
-# Network definitions follow models_x.py / models.py; the C++/CUDA trilinear, slicing and LUT-transform
-# kernels (trilinear_cpp/src/trilinear.cpp, kernel_code/bilateral_slicing_LUTTransform/src/*_cpu.cpp)
+# Network definitions follow models.py; the C++/CUDA slicing and LUT-transform
+# kernels (kernel_code/bilateral_slicing_LUTTransform/src/*_cpu.cpp)
 # are re-expressed with F.grid_sample. Weights are the upstream checkpoints, unmodified.
 #
 # Contract: Enhancer(x: (1,3,H,W) float32 sRGB in [0,1], ema) -> same shape, clamped to [0,1].
@@ -52,7 +51,7 @@ def _analysis(x: torch.Tensor, size: int, antialias: bool) -> torch.Tensor:
 
 
 # --------------------------------------------------------------------------------------------------
-# Image-Adaptive-3DLUT
+# SVDLUT
 # --------------------------------------------------------------------------------------------------
 def _discriminator_block(cin: int, cout: int, norm: bool) -> list[nn.Module]:
     layers: list[nn.Module] = [nn.Conv2d(cin, cout, 3, stride=2, padding=1), nn.LeakyReLU(0.2)]
@@ -61,53 +60,6 @@ def _discriminator_block(cin: int, cout: int, norm: bool) -> list[nn.Module]:
     return layers
 
 
-def _lut3d_classifier() -> nn.Sequential:
-    # models_x.Classifier; index 0 (nn.Upsample upstream) is done by _analysis() so keys stay "model.N.*".
-    return nn.Sequential(
-        nn.Identity(),
-        nn.Conv2d(3, 16, 3, stride=2, padding=1),
-        nn.LeakyReLU(0.2),
-        nn.InstanceNorm2d(16, affine=True),
-        *_discriminator_block(16, 32, True),
-        *_discriminator_block(32, 64, True),
-        *_discriminator_block(64, 128, True),
-        *_discriminator_block(128, 128, False),
-        nn.Dropout(p=0.5),
-        nn.Conv2d(128, 3, 8, padding=0),
-    )
-
-
-def _lut3d_apply(lut: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """trilinear.cpp: lut (3,D,D,D) indexed [out_ch, b, g, r]; position = v / binsize, binsize = 1.000001/(D-1)."""
-    # grid_sample(align_corners=True) maps n in [-1,1] to v*(D-1); matching the upstream binsize needs
-    # n = 2*v/1.000001 - 1. Grid order is (W,H,D) = (r,g,b), exactly the LUT's last three axes reversed.
-    grid = (x * (2 / 1.000001) - 1).permute(0, 2, 3, 1).unsqueeze(1)
-    out = F.grid_sample(lut.unsqueeze(0), grid, mode="bilinear", padding_mode="border", align_corners=True)
-    return out[:, :, 0]
-
-
-class Lut3D(Enhancer):
-    def __init__(self, name: str, weights: Path, antialias: bool = False) -> None:
-        super().__init__()
-        self.name = name
-        self.antialias = antialias
-        self.classifier = _lut3d_classifier().eval()
-        sd = {k.removeprefix("model."): v for k, v in _load(weights / "classifier.pth").items()}
-        self.classifier.load_state_dict(sd)
-        luts = _load(weights / "LUTs.pth")
-        # LUTs["0"], ["1"], ["2"] each hold {"LUT": (3,33,33,33)}; blend weights come from the classifier.
-        self.luts = torch.stack([luts[str(i)]["LUT"] for i in range(3)])
-
-    @torch.inference_mode()
-    def __call__(self, x: torch.Tensor, ema: float = 0.0) -> torch.Tensor:
-        (w,) = self._smooth((self.classifier(_analysis(x, 256, self.antialias)).flatten(),), ema)
-        lut = torch.tensordot(w, self.luts, dims=1)
-        return _lut3d_apply(lut, x).clamp_(0, 1)
-
-
-# --------------------------------------------------------------------------------------------------
-# SVDLUT
-# --------------------------------------------------------------------------------------------------
 _LUT_V, _LUT_SV = 33, 8  # lut_n_vertices, lut_n_singular (demo.py defaults; both checkpoints)
 _GRID_V, _GRID_PER_CH = 17, 2  # grid_n_vertices, ch_per_grid
 
@@ -210,10 +162,6 @@ class SVDLUT(Enhancer):
         return self._transform(x, params).clamp_(0, 1)  # relu + clamp
 
 
-def _lut3d_fivek() -> Enhancer:
-    return Lut3D("lut3d_fivek", WEIGHTS_DIR / "lut3d_fivek")
-
-
 def _svdlut_fivek() -> Enhancer:
     return SVDLUT("svdlut_fivek", WEIGHTS_DIR / "svdlut/fiveK_sRGB.pth", "cnn")
 
@@ -228,7 +176,6 @@ def _svdlut_ppr10k(expert: str) -> Callable[[], Enhancer]:
 
 
 ENHANCERS: dict[str, Callable[[], Enhancer]] = {
-    "lut3d_fivek": _lut3d_fivek,
     "svdlut_fivek": _svdlut_fivek,
     **{f"svdlut_ppr10k_{e}": _svdlut_ppr10k(e) for e in "abc"},
 }

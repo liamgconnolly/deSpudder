@@ -315,46 +315,6 @@ class FaceTracker:
 
 
 # --- stages: callable(x float32 HxWx3 sRGB [0,1], ctx) -> same --------------
-class TemporalDenoise:
-    """Causal motion-compensated recursive filter, the prototype of the GPU MCTF:
-    warp the previous *output* onto the current frame with optical flow and blend
-    it in where the warp agrees with the current frame (rejects motion/occlusion)."""
-
-    def __init__(self, strength=0.7, sigma=0.035):
-        self.strength, self.sigma = strength, sigma
-        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-        gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-        self.grid = (gx, gy)
-        self.prev = self.prev_y = None
-
-    def __call__(self, x, ctx):
-        y = cv2.resize((x @ LUMA * 255).astype(np.uint8), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
-        if self.prev is None:
-            self.prev, self.prev_y = x, y
-            return x
-        flow = cv2.resize(self.dis.calc(y, self.prev_y, None), (W, H)) * 2  # current -> previous
-        warped = cv2.remap(self.prev, self.grid[0] + flow[..., 0], self.grid[1] + flow[..., 1],
-                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        d = cv2.GaussianBlur(np.abs(warped - x).mean(axis=2), (7, 7), 0)
-        w = self.strength * np.exp(-((d / self.sigma) ** 2))
-        out = x + w[..., None] * (warped - x)
-        self.prev, self.prev_y = out, y
-        return out
-
-
-class SpatialClean:
-    """Edge-aware chroma denoise guided by luma, plus a light luma smoothing that
-    takes the edge off MJPEG blocking and the camera's residual grain."""
-
-    def __call__(self, x, ctx):
-        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-        y = ycc[..., :1].copy()
-        ycc[..., 1:] = cv2.ximgproc.guidedFilter(y, ycc[..., 1:], 8, 0.02 ** 2)
-        smooth = cv2.ximgproc.guidedFilter(y, y, 2, 0.012 ** 2)[..., None]
-        ycc[..., :1] = 0.4 * y + 0.6 * smooth
-        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
-
-
 def smoothstep(t):
     """t*t*(3 - 2t) with t clipped to [0, 1]."""
     t = min(max(t, 0.0), 1.0)
@@ -589,44 +549,6 @@ class MafTone:
         return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
 
 
-class Sharpen:
-    """Unsharp mask on luma after denoising, with a soft threshold so leftover
-    noise is not amplified."""
-
-    def __init__(self, amount=0.7, sigma=1.2, thresh=0.006):
-        self.amount, self.sigma, self.thresh = amount, sigma, thresh
-
-    def __call__(self, x, ctx):
-        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-        y = ycc[..., 0]
-        detail = y - cv2.GaussianBlur(y, (0, 0), self.sigma)
-        k = np.clip((np.abs(detail) - self.thresh) / self.thresh, 0, 1)
-        ycc[..., 0] = y + self.amount * detail * k
-        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
-
-class ToneRestore:
-    """Undo the deliberately flat capture (contrast 22, saturation 54) in float:
-    temporally smoothed black point, edge-aware local contrast ("clarity",
-    guided-filter base so window edges don't halo) and a saturation lift."""
-
-    def __init__(self, black=0.015, clarity=0.35, sat=1.15, ema=0.9):
-        self.black, self.clarity, self.sat, self.ema = black, clarity, sat, ema
-        self.bp = None
-
-    def __call__(self, x, ctx):
-        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
-        y = ycc[..., 0]
-        bp = float(np.percentile(y[::8, ::8], 0.5))
-        self.bp = bp if self.bp is None else self.ema * self.bp + (1 - self.ema) * bp
-        y = np.clip((y - self.bp) / (1 - self.bp) * (1 - self.black) + self.black, 0, 1)
-        small = cv2.resize(y, (W // 4, H // 4), interpolation=cv2.INTER_AREA)
-        base = cv2.resize(cv2.ximgproc.guidedFilter(small, small, 24, 0.04 ** 2), (W, H))
-        mid = 4 * y * (1 - y)  # leave shadows and highlights alone
-        ycc[..., 0] = y + self.clarity * mid * (y - base)
-        ycc[..., 1:] = 0.5 + (ycc[..., 1:] - 0.5) * self.sat
-        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
-
-
 # --- generalizable pre-chain for SVDLUT: no per-scene constants --------------
 def deblock_luma(y, t):
     """In-place H.264-style weak filter across the 8x8 MJPEG luma grid: where the
@@ -789,25 +711,6 @@ class AdaptiveDenoise:
         ctx["pre"] = pre
         return pre
 
-class Unflatten:
-    """Pre-SVDLUT: SVDLUT was trained on camera-default renderings, not on a
-    deliberately flat capture. Remove the lifted black point (per-frame 0.5th
-    percentile, smoothed, capped) and restore the saturation the flat setting
-    took off (64 -> 54). White is left where it is: the headroom the flat
-    capture bought for the window is SVDLUT's to use."""
-
-    def __init__(self, sat=64 / 54, cap=0.15, ema=0.9):
-        self.sat, self.cap, self.ema, self.bp = sat, cap, ema, None
-
-    def __call__(self, x, ctx):
-        bp = min(float(np.percentile(x[::8, ::8] @ LUMA, 0.5)), self.cap)
-        self.bp = bp if self.bp is None else self.ema * self.bp + (1 - self.ema) * bp
-        ycc = cv2.cvtColor(np.clip((x - self.bp) / (1 - self.bp), 0, 1), cv2.COLOR_RGB2YCrCb)
-        ycc[..., 1:] = 0.5 + (ycc[..., 1:] - 0.5) * self.sat
-        return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
-
-
-
 class ShadowToe:
     """Post-SVDLUT: SVDLUT re-exposes the face by itself (measured: face output
     100-113 for input gains 0.5-3x), but it keeps the flat capture's lifted
@@ -938,11 +841,6 @@ def SVDLUT_SHIPPED():
     return Model(importlib.import_module("enhance_lut").SVDLUT_SHIPPED)
 
 
-# post-SVDLUT fix-ups, identical for every pre-chain: lift-only face exposure,
-# hue-preserving shadow toe (no-op when blacks are already dark), noise-floored sharpen
-POST = (lambda: FaceTone(target=0.45, max_gain=1.5, min_gain=1.0), ShadowToe, AdaptiveSharpen)
-
-
 SHIPPED_CHAIN = "14_maf"
 
 
@@ -951,25 +849,6 @@ CHAINS = {  # name -> (camera configuration clip, stage factories, caption)
     "1_cam_tuned": ("tuned", [], "sharp 0, 30 fps lock, face ROI"),
     "2_cam_flat": ("tuned_flat", [], "tuned + contrast 22, sat 54"),
     "2b_cam_slow": ("slow_flat", [], "flat, dynamic fps on (camera's long exposure)"),
-    "3_classical": ("tuned_flat", [TemporalDenoise, SpatialClean, ToneRestore, FaceTone, Sharpen],
-                    "MCTF + clean + tone restore + face tone + sharpen"),
-    "4_lut3d": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("lut3d_fivek"), Sharpen],
-                "MCTF + clean + 3D-LUT (FiveK) + sharpen"),
-    "5_svdlut_portrait": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_a"),
-                                         Sharpen], "MCTF + clean + SVDLUT PPR10K + sharpen"),
-    "5b_svdlut_b": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_b"),
-                                   Sharpen], "5 with retoucher b"),
-    "5c_svdlut_c": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_c"),
-                                   Sharpen], "5 with retoucher c"),
-    "6_svdlut_face": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_a"),
-                                     FaceTone, Sharpen], "5 + face tone"),
-    "7_lptn": ("tuned_flat", [lambda: Model("lptn_fivek")], "LPTN FiveK, single network"),
-    "8_mobileie": ("tuned_flat", [lambda: Model("mobileie_lolv2")], "MobileIE LOLv2, single network"),
-    "9_mobileie_v1": ("tuned_flat", [lambda: Model("mobileie_lolv1")], "MobileIE LOLv1, single network"),
-    "10_pre": ("tuned_flat", [AdaptiveDenoise], "adaptive denoise alone (SVDLUT's input)"),
-    "12_pp_light": ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, *POST], "pre A: denoise | SVDLUT c | post"),
-    "13_pp_unflat": ("tuned_flat", [AdaptiveDenoise, Unflatten, SVDLUT_SHIPPED, *POST],
-                     "pre B: denoise + unflatten | SVDLUT c | post"),
     SHIPPED_CHAIN: ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, MafTone, ShadowToe, AdaptiveSharpen],
                     "SVDLUT c | anchor | face-only lift | sat 1.0"),
 }
