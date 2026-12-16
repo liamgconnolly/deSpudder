@@ -236,5 +236,17 @@ mod tests {
         }
         let k = neutral_gains(&g, &l, [0.0; 3]);
         assert!(k.iter().all(|v| (v - 1.0).abs() < 1e-5), "{k:?}");
+        // The grid's x-line (k = 1) at vertex u = 0 only: channel c reads 0.1 (c + 1) whatever the grey; any other u
+        // or k would read zeros and pin the gain to 2.
+        let mut g = vec![0f32; GTAB_LEN];
+        for c in 0..3 {
+            for v in 0..GV {
+                g[((c * 3 + 1) * GV + v) * GV] = 0.1 * (c + 1) as f32;
+            }
+        }
+        let k = neutral_gains(&g, &vec![0f32; LTAB_LEN], [0.0; 3]);
+        for (c, got) in k.iter().enumerate() {
+            assert!((got - 0.2 / (0.1 * (c + 1) as f32)).abs() < 1e-5, "{k:?}");
+        }
     }
 }

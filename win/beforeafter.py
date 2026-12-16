@@ -171,7 +171,7 @@ def main():
         sys.exit(f"{cp.YUNET} missing (win\\fetch_models.py): without it no face is found and the face lift never runs")
     if any(w.startswith("(WARNING") for w in meta["assumed"]):
         sys.exit(f"the take's range is in doubt ({'; '.join(meta['assumed'])}): both halves would show wrong colours")
-    if net and a.model != SHIPPED:  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
+    if net and a.model != SHIPPED:  # export_svdlut.py fetches only the shipped b: the others on first use, pinned as bench
         from export_svdlut import CKPT_SHA, SVD
         from fetch_models import fetch
 
