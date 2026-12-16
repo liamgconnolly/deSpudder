@@ -261,5 +261,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264, needs ffmpeg as above) and three
 side-by-side PNG stills. `--blur` adds `beforeafter-<take>-blur.mp4`; it needs bench's segmentation calibration
-(`npu\longpipe.py calibrate`) and stops with that instruction if it is missing. Undo:
+(`npu\longpipe.py calibrate`) and stops with that instruction if it is missing. The video is tagged BT.709; view it
+at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A new run of a take
+replaces its earlier outputs; a failed run leaves no partial video. Undo:
 `Remove-Item -Recurse $D\results\private`.

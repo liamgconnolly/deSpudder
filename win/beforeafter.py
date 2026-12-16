@@ -13,6 +13,7 @@ win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,8 +63,11 @@ def main():
         sys.exit("no frames in that range")
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob(f"beforeafter-{take.stem}-*.png"):  # stills of an earlier run of this take
-        old.unlink()
+    # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-\d+\.png|-blur\.mp4)")
+    for f in out.iterdir():
+        if old.fullmatch(f.name):
+            f.unlink()
 
     if a.blur:
         import background
@@ -73,10 +77,12 @@ def main():
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
     looks = {"": None, **({"-blur": {"background": "blur"}} if a.blur else {})}
     runs = {k: chains.build_stages(chains.SHIPPED_CHAIN, look) for k, look in looks.items()}
-    encs = {k: encoder(out / f"beforeafter-{take.stem}{k}.mp4", 2 * chains.W, chains.H) for k in runs}
+    mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
+    encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
     tracker = chains.FaceTracker()
     t_cpu, t0 = dict.fromkeys(runs, 0.0), time.perf_counter()
+    done = False
     try:
         for j, (i, _, rgb) in enumerate(benchwin.take_frames(take, a.start, stop)):
             # as chains.run_chain: the face tracker ticks every frame and sees YuNet every FACE_EVERY-th
@@ -105,6 +111,7 @@ def main():
                 cpu = ", ".join(f"{k or 'maf'} {t / (j + 1):.2f}" for k, t in t_cpu.items())
                 print(f"frame {j + 1}/{n}: CPU s/frame {cpu}; wall {(time.perf_counter() - t0) / (j + 1):.2f} s/frame "
                       "(offline CPU stand-in: not a speed result)", flush=True)
+        done = True
     finally:
         for e in encs.values():
             try:
@@ -112,7 +119,10 @@ def main():
             except OSError:
                 pass
             e.wait()
-    bad = [k or "maf" for k, e in encs.items() if e.returncode]
+        bad = [k or "maf" for k, e in encs.items() if e.returncode]
+        if not done or bad:  # never leave a truncated video under the real name
+            for p in mp4s.values():
+                p.unlink(missing_ok=True)
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
     print(f"done: {n} frames, {len(runs)} chain(s), {len(stills)} stills, outputs in <data>\\results\\private")

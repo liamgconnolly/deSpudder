@@ -1,0 +1,1 @@
+Option<&MediaFoundation::IMFDXGIDeviceManager>: Param<windows_core::IUnknown, windows_core::imp::InterfaceType>
