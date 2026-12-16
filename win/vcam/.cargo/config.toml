@@ -1,3 +1,6 @@
 # The media source is loaded by the Windows camera services: link the C runtime statically (plans/R2-PLAN.md).
+# /Brepro: no link timestamp in the PE or PDB id (rustc already sets /PDBALTPATH:%_PDB%). With the pinned toolchain
+# (rust-toolchain.toml) the same commit on the same runner image gives the same vcamsrc.dll bytes; the static CRT and
+# SDK libraries come from the image, so a runner image update can still change the hash.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]

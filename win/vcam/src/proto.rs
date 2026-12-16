@@ -7,13 +7,13 @@ use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
 
 /// The media source's COM class (HKLM\Software\Classes\CLSID\{...}\InprocServer32).
 pub const CLSID_VCAM: u128 = 0xe6d62a67_c1f2_451b_abd4_6bdc757e7863;
-/// Attribute GUIDs the engine sets on the virtual camera (IMFVirtualCamera is an IMFAttributes); the same GUID is the
-/// fmtid of the device-property fallback (IMFVirtualCamera::AddProperty), with pid 2 = suffix, 3 = SID, 4 = session.
+/// Attribute GUIDs the engine sets on the virtual camera (IMFVirtualCamera is an IMFAttributes). Not device properties:
+/// IMFVirtualCamera::AddProperty needs an administrator caller (Microsoft docs), so a user-run engine gets Access denied.
 pub const ATTR_BASE: u128 = 0xae102cd3_1d8d_47c9_8ae3_916befa0307f;
 pub const ATTR_SUFFIX: u128 = ATTR_BASE; // string: random name suffix for every shared object
 pub const ATTR_SID: u128 = ATTR_BASE + 1; // string: the engine user's SID (S-1-5-...)
 pub const ATTR_SESSION: u128 = ATTR_BASE + 2; // u32: the engine's session id
-pub const ATTR_FORCE_CPU: u128 = ATTR_BASE + 3; // u32: 1 = ignore the D3D manager, deliver system-memory samples (pid 5)
+pub const ATTR_FORCE_CPU: u128 = ATTR_BASE + 3; // u32: 1 = ignore the D3D manager, deliver system-memory samples
 pub const FRIENDLY_NAME: &str = "deSpudder probe";
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"DSPD");

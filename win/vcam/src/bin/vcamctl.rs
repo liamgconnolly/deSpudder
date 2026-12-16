@@ -231,7 +231,7 @@ mod win {
             cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
-            // No AddProperty route: on the laptop it was refused (Access denied) and the attributes reached the source.
+            // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
 

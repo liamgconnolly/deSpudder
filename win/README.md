@@ -290,4 +290,9 @@ stamped time equal to the sample time the app got (the engine's time passed thro
 got GPU (DXGI) samples. It exits 3 if no frame comes for 15 s (then read vcamsrc.log). Run `consume` (without `--gpu`) once against `run --cpu` too, so the source's CPU copy is
 exercised whatever Frame Server hands it. `run` reports how the source started and stopped, frames
 written, and what the source delivered (GPU vs CPU samples). `C:\ProgramData\deSpudder\logs\vcamsrc.log` says how the
-config reached the source (virtual camera attributes or device properties) and every attribute it was given.
+config reached the source and every attribute it was given. On every open it also logs the token check and our adapter
+LUID ("transport created ..."), the first sample's kind ("first sample: DXGI buffer ..., D3D manager ..."), whether
+Frame Server called `SetD3DManager`, and on the GPU path which device it copies on and both adapter LUIDs ("GPU path
+..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
+sample count, not the buffer kind. The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
+file's SHA-256, and the same commit should give the same hash on the same runner image (an image update can change it).

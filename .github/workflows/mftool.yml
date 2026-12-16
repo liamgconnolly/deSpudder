@@ -16,12 +16,16 @@ jobs:
         working-directory: win/${{ matrix.tool }}
     steps:
       - uses: actions/checkout@v4
+      # rustup no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).
+      - run: if (Test-Path rust-toolchain.toml) { rustup toolchain install }
+        shell: pwsh
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       # Flat artifact: every file at the top, as the README recipes expect.
       - run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/*.exe, target/release/*.dll, *.ps1 dist -ErrorAction SilentlyContinue
+          Get-FileHash dist/* | Format-Table -AutoSize Hash, Path | Out-String -Width 200  # vcam is pinned to build reproducibly: compare across runs
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:

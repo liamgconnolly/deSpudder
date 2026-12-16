@@ -2,7 +2,7 @@
 //! VCamSampleSource's structure. One stream, NV12 1920x1080 30 fps. Frames are not generated here: on stream start the
 //! source creates the shared section, frame event and three shared NV12 textures (proto.rs), signals the engine's Start
 //! event, and from then on answers each RequestSample with the newest engine frame (GPU copy into the allocator's
-//! texture when the client gave a D3D manager, else a CPU copy), stamped with the engine's own sample time.
+//! texture when the sample is a DXGI buffer, on the manager's device or the texture's own, else a CPU copy), stamped with the engine's own sample time.
 
 use crate::log;
 use crate::proto::*;
@@ -11,8 +11,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows::Win32::Devices::Properties::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -33,6 +31,11 @@ fn logged<T>(what: &str, r: Result<T>) -> Result<T> {
         log(&format!("{what} failed: {er}"));
     }
     r
+}
+
+/// A device's adapter LUID as (high, low), for the log: both ends of a copy must share an adapter.
+fn luid(d: &ID3D11Device) -> Option<(i32, u32)> {
+    unsafe { d.cast::<IDXGIDevice>().and_then(|g| g.GetAdapter()).and_then(|a| a.GetDesc()).map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart)).ok() }
 }
 
 fn e<T>(hr: HRESULT, why: &str) -> Result<T> {
@@ -87,26 +90,6 @@ unsafe fn get_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
-/// Device-property fallback: the engine also adds the values with IMFVirtualCamera::AddProperty; read them from our
-/// device interface (the symbolic link the camera service sets on the activator), if it is there.
-unsafe fn dev_prop(a: &IMFAttributes, pid: u32) -> Option<Vec<u8>> {
-    unsafe {
-        let link = get_string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)?;
-        let w: Vec<u16> = link.encode_utf16().chain([0]).collect();
-        let key = DEVPROPKEY { fmtid: GUID::from_u128(ATTR_BASE), pid };
-        let mut ty = DEVPROPTYPE::default();
-        let mut buf = vec![0u8; 512];
-        let mut size = buf.len() as u32;
-        let r = CM_Get_Device_Interface_PropertyW(PCWSTR(w.as_ptr()), &key, &mut ty, Some(buf.as_mut_ptr()), &mut size, 0);
-        if r != CR_SUCCESS {
-            log(&format!("device property {pid} not read from the interface: CONFIGRET {}", r.0));
-            return None;
-        }
-        buf.truncate(size as usize);
-        Some(buf)
-    }
-}
-
 unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
     unsafe {
         let from_attrs = || -> Option<Cfg> {
@@ -118,18 +101,7 @@ unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
                 via: "virtual camera attributes",
             })
         };
-        let from_props = || -> Option<Cfg> {
-            let s = |b: Vec<u8>| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string();
-            let sess = dev_prop(a, 4)?;
-            Some(Cfg {
-                suffix: s(dev_prop(a, 2)?),
-                sid: s(dev_prop(a, 3)?),
-                session: u32::from_le_bytes(sess.get(..4)?.try_into().ok()?),
-                force_cpu: dev_prop(a, 5).and_then(|b| b.first().copied()).unwrap_or(0) != 0,
-                via: "device properties",
-            })
-        };
-        let c = from_attrs().or_else(from_props)?;
+        let c = from_attrs()?;
         if !is_suffix(&c.suffix) || !is_sid(&c.sid) {
             log(&format!("config via {} rejected: suffix {:?}, sid {:?}", c.via, c.suffix, c.sid));
             return None;
@@ -220,131 +192,139 @@ impl IMFActivate_Impl for Activator_Impl {
     }
 }
 
-// IMFAttributes on the activator: every call goes to the inner attribute store, through its vtable.
+// IMFAttributes on the activator, source and stream: every call goes to the inner attribute store, through its vtable.
 macro_rules! vt {
     ($s:expr) => {
         Interface::vtable(&$s.attrs)
     };
 }
-impl IMFAttributes_Impl for Activator_Impl {
-    fn GetItem(&self, k: *const GUID, v: *mut PROPVARIANT) -> Result<()> {
-        unsafe { (vt!(self).GetItem)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn GetItemType(&self, k: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> {
-        let mut t = MF_ATTRIBUTE_TYPE::default();
-        unsafe { (vt!(self).GetItemType)(self.attrs.as_raw(), k, &mut t).ok()? };
-        Ok(t)
-    }
-    fn CompareItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<BOOL> {
-        let mut b = BOOL::default();
-        unsafe { (vt!(self).CompareItem)(self.attrs.as_raw(), k, v, &mut b).ok()? };
-        Ok(b)
-    }
-    fn Compare(&self, theirs: Ref<IMFAttributes>, t: MF_ATTRIBUTES_MATCH_TYPE) -> Result<BOOL> {
-        let mut b = BOOL::default();
-        let p = theirs.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
-        unsafe { (vt!(self).Compare)(self.attrs.as_raw(), p, t, &mut b).ok()? };
-        Ok(b)
-    }
-    fn GetUINT32(&self, k: *const GUID) -> Result<u32> {
-        let mut v = 0;
-        unsafe { (vt!(self).GetUINT32)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetUINT64(&self, k: *const GUID) -> Result<u64> {
-        let mut v = 0;
-        unsafe { (vt!(self).GetUINT64)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetDouble(&self, k: *const GUID) -> Result<f64> {
-        let mut v = 0.0;
-        unsafe { (vt!(self).GetDouble)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetGUID(&self, k: *const GUID) -> Result<GUID> {
-        let mut v = GUID::zeroed();
-        unsafe { (vt!(self).GetGUID)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetStringLength(&self, k: *const GUID) -> Result<u32> {
-        let mut v = 0;
-        unsafe { (vt!(self).GetStringLength)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetString(&self, k: *const GUID, buf: PWSTR, n: u32, len: *mut u32) -> Result<()> {
-        unsafe { (vt!(self).GetString)(self.attrs.as_raw(), k, buf, n, len).ok() }
-    }
-    fn GetAllocatedString(&self, k: *const GUID, p: *mut PWSTR, len: *mut u32) -> Result<()> {
-        unsafe { (vt!(self).GetAllocatedString)(self.attrs.as_raw(), k, p, len).ok() }
-    }
-    fn GetBlobSize(&self, k: *const GUID) -> Result<u32> {
-        let mut v = 0;
-        unsafe { (vt!(self).GetBlobSize)(self.attrs.as_raw(), k, &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetBlob(&self, k: *const GUID, buf: *mut u8, n: u32, len: *mut u32) -> Result<()> {
-        unsafe { (vt!(self).GetBlob)(self.attrs.as_raw(), k, buf, n, len).ok() }
-    }
-    fn GetAllocatedBlob(&self, k: *const GUID, p: *mut *mut u8, len: *mut u32) -> Result<()> {
-        unsafe { (vt!(self).GetAllocatedBlob)(self.attrs.as_raw(), k, p, len).ok() }
-    }
-    fn GetUnknown(&self, k: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
-        unsafe { (vt!(self).GetUnknown)(self.attrs.as_raw(), k, riid, ppv).ok() }
-    }
-    fn SetItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<()> {
-        unsafe { (vt!(self).SetItem)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn DeleteItem(&self, k: *const GUID) -> Result<()> {
-        unsafe { (vt!(self).DeleteItem)(self.attrs.as_raw(), k).ok() }
-    }
-    fn DeleteAllItems(&self) -> Result<()> {
-        unsafe { (vt!(self).DeleteAllItems)(self.attrs.as_raw()).ok() }
-    }
-    fn SetUINT32(&self, k: *const GUID, v: u32) -> Result<()> {
-        unsafe { (vt!(self).SetUINT32)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn SetUINT64(&self, k: *const GUID, v: u64) -> Result<()> {
-        unsafe { (vt!(self).SetUINT64)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn SetDouble(&self, k: *const GUID, v: f64) -> Result<()> {
-        unsafe { (vt!(self).SetDouble)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn SetGUID(&self, k: *const GUID, v: *const GUID) -> Result<()> {
-        unsafe { (vt!(self).SetGUID)(self.attrs.as_raw(), k, v).ok() }
-    }
-    fn SetString(&self, k: *const GUID, v: &PCWSTR) -> Result<()> {
-        unsafe { (vt!(self).SetString)(self.attrs.as_raw(), k, *v).ok() }
-    }
-    fn SetBlob(&self, k: *const GUID, buf: *const u8, n: u32) -> Result<()> {
-        unsafe { (vt!(self).SetBlob)(self.attrs.as_raw(), k, buf, n).ok() }
-    }
-    fn SetUnknown(&self, k: *const GUID, u: Ref<IUnknown>) -> Result<()> {
-        let p = u.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
-        unsafe { (vt!(self).SetUnknown)(self.attrs.as_raw(), k, p).ok() }
-    }
-    fn LockStore(&self) -> Result<()> {
-        unsafe { (vt!(self).LockStore)(self.attrs.as_raw()).ok() }
-    }
-    fn UnlockStore(&self) -> Result<()> {
-        unsafe { (vt!(self).UnlockStore)(self.attrs.as_raw()).ok() }
-    }
-    fn GetCount(&self) -> Result<u32> {
-        let mut v = 0;
-        unsafe { (vt!(self).GetCount)(self.attrs.as_raw(), &mut v).ok()? };
-        Ok(v)
-    }
-    fn GetItemByIndex(&self, i: u32, k: *mut GUID, v: *mut PROPVARIANT) -> Result<()> {
-        unsafe { (vt!(self).GetItemByIndex)(self.attrs.as_raw(), i, k, v).ok() }
-    }
-    fn CopyAllItems(&self, dest: Ref<IMFAttributes>) -> Result<()> {
-        let p = dest.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
-        unsafe { (vt!(self).CopyAllItems)(self.attrs.as_raw(), p).ok() }
-    }
+// Frame Server reads IMFAttributes off the source and stream objects themselves (VCamSample implements it on both).
+macro_rules! attrs_impl {
+    ($t:ty) => {
+        impl IMFAttributes_Impl for $t {
+            fn GetItem(&self, k: *const GUID, v: *mut PROPVARIANT) -> Result<()> {
+                unsafe { (vt!(self).GetItem)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn GetItemType(&self, k: *const GUID) -> Result<MF_ATTRIBUTE_TYPE> {
+                let mut t = MF_ATTRIBUTE_TYPE::default();
+                unsafe { (vt!(self).GetItemType)(self.attrs.as_raw(), k, &mut t).ok()? };
+                Ok(t)
+            }
+            fn CompareItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<BOOL> {
+                let mut b = BOOL::default();
+                unsafe { (vt!(self).CompareItem)(self.attrs.as_raw(), k, v, &mut b).ok()? };
+                Ok(b)
+            }
+            fn Compare(&self, theirs: Ref<IMFAttributes>, t: MF_ATTRIBUTES_MATCH_TYPE) -> Result<BOOL> {
+                let mut b = BOOL::default();
+                let p = theirs.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
+                unsafe { (vt!(self).Compare)(self.attrs.as_raw(), p, t, &mut b).ok()? };
+                Ok(b)
+            }
+            fn GetUINT32(&self, k: *const GUID) -> Result<u32> {
+                let mut v = 0;
+                unsafe { (vt!(self).GetUINT32)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetUINT64(&self, k: *const GUID) -> Result<u64> {
+                let mut v = 0;
+                unsafe { (vt!(self).GetUINT64)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetDouble(&self, k: *const GUID) -> Result<f64> {
+                let mut v = 0.0;
+                unsafe { (vt!(self).GetDouble)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetGUID(&self, k: *const GUID) -> Result<GUID> {
+                let mut v = GUID::zeroed();
+                unsafe { (vt!(self).GetGUID)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetStringLength(&self, k: *const GUID) -> Result<u32> {
+                let mut v = 0;
+                unsafe { (vt!(self).GetStringLength)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetString(&self, k: *const GUID, buf: PWSTR, n: u32, len: *mut u32) -> Result<()> {
+                unsafe { (vt!(self).GetString)(self.attrs.as_raw(), k, buf, n, len).ok() }
+            }
+            fn GetAllocatedString(&self, k: *const GUID, p: *mut PWSTR, len: *mut u32) -> Result<()> {
+                unsafe { (vt!(self).GetAllocatedString)(self.attrs.as_raw(), k, p, len).ok() }
+            }
+            fn GetBlobSize(&self, k: *const GUID) -> Result<u32> {
+                let mut v = 0;
+                unsafe { (vt!(self).GetBlobSize)(self.attrs.as_raw(), k, &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetBlob(&self, k: *const GUID, buf: *mut u8, n: u32, len: *mut u32) -> Result<()> {
+                unsafe { (vt!(self).GetBlob)(self.attrs.as_raw(), k, buf, n, len).ok() }
+            }
+            fn GetAllocatedBlob(&self, k: *const GUID, p: *mut *mut u8, len: *mut u32) -> Result<()> {
+                unsafe { (vt!(self).GetAllocatedBlob)(self.attrs.as_raw(), k, p, len).ok() }
+            }
+            fn GetUnknown(&self, k: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+                unsafe { (vt!(self).GetUnknown)(self.attrs.as_raw(), k, riid, ppv).ok() }
+            }
+            fn SetItem(&self, k: *const GUID, v: *const PROPVARIANT) -> Result<()> {
+                unsafe { (vt!(self).SetItem)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn DeleteItem(&self, k: *const GUID) -> Result<()> {
+                unsafe { (vt!(self).DeleteItem)(self.attrs.as_raw(), k).ok() }
+            }
+            fn DeleteAllItems(&self) -> Result<()> {
+                unsafe { (vt!(self).DeleteAllItems)(self.attrs.as_raw()).ok() }
+            }
+            fn SetUINT32(&self, k: *const GUID, v: u32) -> Result<()> {
+                unsafe { (vt!(self).SetUINT32)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn SetUINT64(&self, k: *const GUID, v: u64) -> Result<()> {
+                unsafe { (vt!(self).SetUINT64)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn SetDouble(&self, k: *const GUID, v: f64) -> Result<()> {
+                unsafe { (vt!(self).SetDouble)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn SetGUID(&self, k: *const GUID, v: *const GUID) -> Result<()> {
+                unsafe { (vt!(self).SetGUID)(self.attrs.as_raw(), k, v).ok() }
+            }
+            fn SetString(&self, k: *const GUID, v: &PCWSTR) -> Result<()> {
+                unsafe { (vt!(self).SetString)(self.attrs.as_raw(), k, *v).ok() }
+            }
+            fn SetBlob(&self, k: *const GUID, buf: *const u8, n: u32) -> Result<()> {
+                unsafe { (vt!(self).SetBlob)(self.attrs.as_raw(), k, buf, n).ok() }
+            }
+            fn SetUnknown(&self, k: *const GUID, u: Ref<IUnknown>) -> Result<()> {
+                let p = u.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
+                unsafe { (vt!(self).SetUnknown)(self.attrs.as_raw(), k, p).ok() }
+            }
+            fn LockStore(&self) -> Result<()> {
+                unsafe { (vt!(self).LockStore)(self.attrs.as_raw()).ok() }
+            }
+            fn UnlockStore(&self) -> Result<()> {
+                unsafe { (vt!(self).UnlockStore)(self.attrs.as_raw()).ok() }
+            }
+            fn GetCount(&self) -> Result<u32> {
+                let mut v = 0;
+                unsafe { (vt!(self).GetCount)(self.attrs.as_raw(), &mut v).ok()? };
+                Ok(v)
+            }
+            fn GetItemByIndex(&self, i: u32, k: *mut GUID, v: *mut PROPVARIANT) -> Result<()> {
+                unsafe { (vt!(self).GetItemByIndex)(self.attrs.as_raw(), i, k, v).ok() }
+            }
+            fn CopyAllItems(&self, dest: Ref<IMFAttributes>) -> Result<()> {
+                let p = dest.as_ref().map_or(core::ptr::null_mut(), |x| x.as_raw());
+                unsafe { (vt!(self).CopyAllItems)(self.attrs.as_raw(), p).ok() }
+            }
+        }
+    };
 }
+attrs_impl!(Activator_Impl);
+attrs_impl!(MediaSource_Impl);
+attrs_impl!(MediaStream_Impl);
 
 // ---------------------------------------------------------------- media source
 
-#[implement(IMFMediaSourceEx, IMFGetService, IKsControl, IMFSampleAllocatorControl)]
+#[implement(IMFMediaSourceEx, IMFGetService, IKsControl, IMFSampleAllocatorControl, IMFAttributes)]
 pub struct MediaSource {
     queue: IMFMediaEventQueue,
     attrs: IMFAttributes,
@@ -372,7 +352,7 @@ impl MediaSource {
             let cfg = read_cfg(act);
             match &cfg {
                 Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}", c.via, c.suffix, c.session, c.sid, c.force_cpu)),
-                None => log("no usable config from the engine (attributes or device properties): stream start will fail"),
+                None => log("no usable config from the engine (virtual camera attributes): stream start will fail"),
             }
             let stream = ComObject::new(MediaStream::new(cfg)?);
             let sd = stream.descriptor.clone();
@@ -495,6 +475,7 @@ impl IMFMediaSourceEx_Impl for MediaSource_Impl {
         Ok(self.stream()?.attrs.clone())
     }
     fn SetD3DManager(&self, m: Ref<IUnknown>) -> Result<()> {
+        log(&format!("SetD3DManager called (manager {})", if m.is_some() { "given" } else { "null" }));
         let s = self.stream()?;
         logged(
             "SetD3DManager",
@@ -570,8 +551,12 @@ struct Transport {
     tex: Vec<ID3D11Texture2D>,
     tex_handles: Vec<HANDLE>,
     staging: ID3D11Texture2D,
-    /// The ring opened on the client's D3D manager device (GPU path), opened on first use.
-    mgr_tex: Option<Vec<ID3D11Texture2D>>,
+    /// The ring opened on the device that owns the output samples (GPU path), opened on first use for that device.
+    mgr_tex: Option<(ID3D11Device, Vec<ID3D11Texture2D>)>,
+    /// Whether this stream's first delivered sample has been described in the log.
+    first_logged: bool,
+    /// The ring could not be opened on the sample's device (another adapter?): use the CPU copy for this stream.
+    gpu_off: bool,
 }
 
 impl Transport {
@@ -655,14 +640,18 @@ impl Transport {
             // The Transport owns the handles and view from here.
             g.0.clear();
             g.1 = None;
-            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None };
+            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, gpu_off: false };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
             h.width.store(W, Ordering::Relaxed);
             h.height.store(H, Ordering::Relaxed);
             h.service_pid.store(std::process::id(), Ordering::Relaxed);
             h.magic.store(MAGIC, Ordering::Release); // last: the engine checks it before anything else
-            log(&format!("transport created for session {} (section, frame event, {RING} NV12 textures)", c.session));
+            log(&format!(
+                "transport created for session {} (section, frame event, {RING} NV12 textures); token restricted: {restricted}; our adapter LUID {:?}",
+                c.session,
+                luid(&t._dev)
+            ));
             Ok(t)
         }
     }
@@ -728,7 +717,7 @@ struct Shared {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-#[implement(IMFMediaStream2, IKsControl)]
+#[implement(IMFMediaStream2, IKsControl, IMFAttributes)]
 pub struct MediaStream {
     attrs: IMFAttributes,
     descriptor: IMFStreamDescriptor,
@@ -988,55 +977,106 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
         let time = t.hdr().slot_time[slot].load(Ordering::Acquire);
         let sample = alloc.AllocateSample()?;
         let buf = sample.GetBufferByIndex(0)?;
-        let gpu = match (buf.cast::<IMFDXGIBuffer>(), &manager) {
-            (Ok(dx), Some((m, h))) => {
+        let force_cpu = st.cfg.as_ref().is_some_and(|c| c.force_cpu);
+        let dxgi = buf.cast::<IMFDXGIBuffer>().ok();
+        if !t.first_logged {
+            t.first_logged = true;
+            log(&format!(
+                "first sample: DXGI buffer {}, D3D manager {}, force_cpu {force_cpu}",
+                dxgi.is_some(),
+                manager.is_some()
+            ));
+        }
+        let gpu = match dxgi.filter(|_| !force_cpu && !t.gpu_off) {
+            Some(dx) => {
                 let mut p = core::ptr::null_mut();
                 dx.GetResource(&ID3D11Texture2D::IID, &mut p)?;
                 let dst = ID3D11Texture2D::from_raw(p);
                 let sub = dx.GetSubresourceIndex()?;
-                let mut pd = core::ptr::null_mut();
-                m.LockDevice(*h, &ID3D11Device::IID, &mut pd, false)?; // busy: a transient failure, retried next frame
-                let d = ID3D11Device::from_raw(pd);
+                // The manager's device when Frame Server gave one; otherwise the device that made the sample's texture
+                // (Frame Server's allocator can hand out GPU samples without ever calling SetD3DManager on us).
+                let (d, mt) = match &manager {
+                    Some((m, h)) => {
+                        let mut pd = core::ptr::null_mut();
+                        m.LockDevice(*h, &ID3D11Device::IID, &mut pd, false)?; // busy: a transient failure, retried next frame
+                        (ID3D11Device::from_raw(pd), None)
+                    }
+                    None => {
+                        let d = dst.GetDevice()?;
+                        // Not our device: its immediate context may be in use on Frame Server's threads, so only use it
+                        // if it is multithread-protected (Enter is a no-op otherwise).
+                        let mt = d.cast::<ID3D11Multithread>().ok().filter(|m| m.GetMultithreadProtected().as_bool());
+                        let Some(mt) = mt else {
+                            log("sample's device is not multithread-protected: CPU copy for the rest of this stream (this frame is retried)");
+                            t.gpu_off = true;
+                            return Err(Error::new(E_UNEXPECTED, "sample device not multithread-protected"));
+                        };
+                        mt.Enter();
+                        (d, Some(mt))
+                    }
+                };
                 let r = (|| -> Result<()> {
-                    if t.mgr_tex.is_none() {
-                        // Once per stream and manager: what we copy into, and whether both devices share the adapter.
+                    if t.mgr_tex.as_ref().is_some_and(|(od, _)| od.as_raw() != d.as_raw()) && manager.is_none() {
+                        // Samples from more than one device: reopening the ring every frame costs more than the CPU copy.
+                        log("samples come from a second device: CPU copy for the rest of this stream (this frame is retried)");
+                        t.gpu_off = true;
+                        return Err(Error::new(E_UNEXPECTED, "sample device changed"));
+                    }
+                    if t.mgr_tex.as_ref().is_none_or(|(od, _)| od.as_raw() != d.as_raw()) {
+                        // Once per stream and device: what we copy into, and whether both devices share the adapter.
                         let mut dd = D3D11_TEXTURE2D_DESC::default();
                         dst.GetDesc(&mut dd);
-                        let luid = |x: &ID3D11Device| x.cast::<IDXGIDevice>().and_then(|g| g.GetAdapter()).and_then(|a| a.GetDesc()).map(|d| d.AdapterLuid);
                         log(&format!(
-                            "GPU path: destination {}x{} format {} array {} bind {:#x} misc {:#x}; adapters: manager {:?}, ours {:?}",
+                            "GPU path ({}): destination {}x{} format {} array {} bind {:#x} misc {:#x}; adapters: sample device {:?}, ours {:?}",
+                            if manager.is_some() { "manager device" } else { "sample's own device" },
                             dd.Width, dd.Height, dd.Format.0, dd.ArraySize, dd.BindFlags, dd.MiscFlags,
-                            luid(&d).map(|l| (l.HighPart, l.LowPart)), luid(&t._dev).map(|l| (l.HighPart, l.LowPart))
+                            luid(&d), luid(&t._dev)
                         ));
                         let d1: ID3D11Device1 = d.cast()?;
-                        t.mgr_tex = Some(t.tex_handles.iter().map(|h| d1.OpenSharedResource1(*h)).collect::<Result<Vec<_>>>()?);
+                        let ring = t.tex_handles.iter().map(|h| d1.OpenSharedResource1(*h)).collect::<Result<Vec<_>>>().inspect_err(|er| {
+                            log(&format!("ring not opened on the sample's device ({er}): CPU copy for the rest of this stream (this frame is retried)"));
+                            t.gpu_off = true;
+                        })?;
+                        t.mgr_tex = Some((d.clone(), ring));
                     }
-                    let src = &t.mgr_tex.as_ref().unwrap()[slot];
+                    let src = &t.mgr_tex.as_ref().unwrap().1[slot];
                     let km: IDXGIKeyedMutex = src.cast()?;
                     if !crate::keyed_acquire(&km, 0, 100)? {
                         return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
                     }
-                    // If the allocator's texture is itself keyed-mutex shared, hold it too while writing.
-                    let dkm = dst.cast::<IDXGIKeyedMutex>().ok();
-                    if let Some(k) = &dkm
-                        && !crate::keyed_acquire(k, 0, 100)?
-                    {
-                        let _ = km.ReleaseSync(0);
-                        return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
-                    }
-                    let c = d.GetImmediateContext()?;
-                    c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
-                    c.Flush();
-                    if let Some(k) = &dkm {
-                        let _ = k.ReleaseSync(0);
-                    }
-                    km.ReleaseSync(0)
+                    // From here every exit releases the ring slot (AcquireSync is not recursive: a leaked slot stalls).
+                    let copied = (|| -> Result<()> {
+                        // If the allocator's texture is itself keyed-mutex shared, hold it too while writing.
+                        let dkm = dst.cast::<IDXGIKeyedMutex>().ok();
+                        if let Some(k) = &dkm
+                            && !crate::keyed_acquire(k, 0, 100)?
+                        {
+                            return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
+                        }
+                        let c = d.GetImmediateContext();
+                        if let Ok(c) = &c {
+                            c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
+                            c.Flush();
+                        }
+                        if let Some(k) = &dkm {
+                            let _ = k.ReleaseSync(0);
+                        }
+                        c.map(|_| ())
+                    })();
+                    let released = km.ReleaseSync(0);
+                    copied.and(released)
                 })();
-                let _ = m.UnlockDevice(*h, false);
+                match (&manager, &mt) {
+                    (Some((m, h)), _) => {
+                        let _ = m.UnlockDevice(*h, false);
+                    }
+                    (None, Some(mt)) => mt.Leave(),
+                    _ => {}
+                }
                 r?;
                 true
             }
-            _ => {
+            None => {
                 let km: IDXGIKeyedMutex = t.tex[slot].cast()?;
                 if !crate::keyed_acquire(&km, 0, 100)? {
                     return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
