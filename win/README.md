@@ -295,5 +295,6 @@ LUID ("transport created ..."), the first sample's kind ("first sample: DXGI buf
 Frame Server called `SetD3DManager`, and on the GPU path which device it copies on and both adapter LUIDs ("GPU path
 ..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
 sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
-multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design. The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
+multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
+The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256, and the same commit should give the same hash on the same runner image (an image update can change it).

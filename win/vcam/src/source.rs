@@ -1040,7 +1040,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         t.mgr_tex = Some((d.clone(), ring));
                     }
                     let src = &t.mgr_tex.as_ref().unwrap().1[slot];
-                    // On Frame Server's own device we hold its lock while waiting: keep waits short.
+                    // Inside ID3D11Multithread::Enter we block Frame Server's own use of its device: keep those waits short.
                     let wait = if manager.is_some() { 100 } else { 8 };
                     let km: IDXGIKeyedMutex = src.cast()?;
                     if !crate::keyed_acquire(&km, 0, wait)? {
