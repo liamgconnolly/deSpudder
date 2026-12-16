@@ -10,6 +10,10 @@
 //!       are not this probe), passed through unchanged. The webcam runs only while an app streams the probe camera. The
 //!       sample time stamp is still drawn along the top edge so `consume` can check it; --clean leaves it out (then
 //!       `consume` fails its stamp check by design). Frames go only to the camera's shared ring: nothing is saved.
+//!   vcamctl enum [--out enum.json]
+//!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
+//!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
+//!       `run` is up, in the same user session, to see whether and how the probe camera is listed. Opens nothing.
 //!   vcamctl consume [--gpu] [--frames N] [--out consume.json]
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
@@ -77,8 +81,9 @@ mod win {
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
                 (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), has("--own-allocator")), webcam)?, 0)
             }
+            Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -89,6 +94,73 @@ mod win {
     }
 
     /// Flat key/value results; values are already JSON (numbers, strings in quotes, booleans).
+    /// What an app enumerating cameras sees, the way Chromium does (MFEnumDeviceSources with the video-capture source
+    /// type, then the same with the sensor-camera category), plus the device interfaces registered under each camera
+    /// category. Names and interface paths only: nothing is opened.
+    fn enumerate() -> Res<Vec<(&'static str, String)>> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+        use windows::Win32::Media::KernelStreaming::*;
+        let list = |v: Vec<String>| format!("[{}]", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(", "));
+        let mf = |sensor: bool| -> Res<Vec<String>> {
+            unsafe {
+                let mut a = None;
+                MFCreateAttributes(&mut a, 2).map_err(|e| e.to_string())?;
+                let a = a.unwrap();
+                a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID).map_err(|e| e.to_string())?;
+                if sensor {
+                    a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_CATEGORY, &KSCATEGORY_SENSOR_CAMERA).map_err(|e| e.to_string())?;
+                }
+                let (mut p, mut n) = (core::ptr::null_mut(), 0u32);
+                MFEnumDeviceSources(&a, &mut p, &mut n).map_err(|e| e.to_string())?;
+                let mut out = vec![];
+                for i in 0..n as usize {
+                    if let Some(d) = (*p.add(i)).take() {
+                        let get = |k: &GUID| {
+                            let (mut w, mut len) = (windows::core::PWSTR::null(), 0);
+                            d.GetAllocatedString(k, &mut w, &mut len).ok().map(|_| {
+                                let s = w.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(w.0 as *const _));
+                                s
+                            })
+                        };
+                        let name = get(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_else(|| "(no friendly name)".into());
+                        let link = get(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).unwrap_or_else(|| "(no symbolic link)".into());
+                        out.push(format!("{name} | {link}"));
+                    }
+                }
+                CoTaskMemFree(Some(p as *const _));
+                Ok(out)
+            }
+        };
+        let iface = |cat: &GUID| -> Vec<String> {
+            unsafe {
+                let mut len = 0u32;
+                if CM_Get_Device_Interface_List_SizeW(&mut len, cat, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+                    return vec!["(size query failed)".into()];
+                }
+                let mut buf = vec![0u16; len as usize];
+                if CM_Get_Device_Interface_ListW(cat, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+                    return vec!["(list query failed)".into()];
+                }
+                buf.split(|&c| c == 0).filter(|w| !w.is_empty()).map(String::from_utf16_lossy).collect()
+            }
+        };
+        let (vidcap, sensor) = (mf(false)?, mf(true)?);
+        let ours = |v: &[String]| v.iter().any(|s| s.starts_with(FRIENDLY_NAME));
+        eprintln!("MF video-capture sources: {} (ours listed: {}); with the sensor-camera category: {} (ours: {})",
+                  vidcap.len(), ours(&vidcap), sensor.len(), ours(&sensor));
+        Ok(vec![
+            ("probe_listed_mf", ours(&vidcap).to_string()),
+            ("probe_listed_mf_sensor_category", ours(&sensor).to_string()),
+            ("mf_vidcap", list(vidcap)),
+            ("mf_vidcap_sensor_category", list(sensor)),
+            ("ifaces_video_camera", list(iface(&KSCATEGORY_VIDEO_CAMERA))),
+            ("ifaces_video", list(iface(&KSCATEGORY_VIDEO))),
+            ("ifaces_capture", list(iface(&KSCATEGORY_CAPTURE))),
+            ("ifaces_sensor_camera", list(iface(&KSCATEGORY_SENSOR_CAMERA))),
+        ])
+    }
+
     fn serde_like(kv: &[(&str, String)]) -> String {
         let body: Vec<String> = kv.iter().map(|(k, v)| format!("  \"{k}\": {v}")).collect();
         format!("{{\n{}\n}}", body.join(",\n"))
