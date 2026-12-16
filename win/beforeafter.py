@@ -10,7 +10,8 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>-noface.mp4   the same with the face-aimed step off (--no-face: the chain sees no face, so the
                                   face-only lift does nothing; SVDLUT, trained on portrait retouches, and the denoise
                                   still run scene-wide and can change skin)
-  beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut); with both flags, one video
+  beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut; a diagnostic, not a tuned
+                                  look: the later stages were tuned with SVDLUT in front); with both flags, one video
                                   beforeafter-<take>-noface-nosvdlut.mp4 with both off
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that

@@ -267,8 +267,10 @@ Windows defaults, so the right half may look more saturated and sharper than ups
 (the face-only lift never runs), for Liam's rule of 2026-12-16 (no skin smoothing or face retouching). It is not free
 of everything that can change skin: the SVDLUT colour stage (trained on PPR10K portrait retouches) and the denoise still
 run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
-`beforeafter-<take>-noface-nosvdlut.mp4` with both off (closest to the camera's own colour). Each extra version adds
-about half the run time, and is separate from `--blur` (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
+`beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
+tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
+were tuned with SVDLUT in front, so expect it flatter. Each extra version adds up to half the run time, and is separate
+from `--blur` (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it
 at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A new run of a take
