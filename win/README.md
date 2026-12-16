@@ -269,10 +269,11 @@ of everything that can change skin: the SVDLUT colour stage (trained on PPR10K p
 run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
 `beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
 tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
-were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the default
-look's 1.2 (look step `color` -2) and joins the other two flags in one version, e.g. `beforeafter-<take>-noface-sat1.mp4`
-keeps SVDLUT, so it separates SVDLUT's tint from the saturation that multiplies it. Each extra version adds up to half the run time, and is separate
-from `--blur` (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
+were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
+default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
+`-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
+from the saturation that multiplies it. Each extra version adds up to half the run time, and is separate from `--blur`
+(no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
 video before a re-run (an open player locks it). The video is tagged BT.709; view it
 at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A new run of a take
