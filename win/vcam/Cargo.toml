@@ -15,6 +15,10 @@ name = "vcamctl"
 path = "src/bin/vcamctl.rs"
 
 [target.'cfg(windows)'.dependencies]
+# Round 3 (--enhance): the engine. Used by vcamctl only; vcamsrc.dll links none of it.
+anyhow = "1"
+clearvideo = { path = "../../engine/crates/clearvideo" }
+cv-gpu = { path = "../../engine/crates/cv-gpu" }
 windows-core = "0.101"
 windows = { version = "0.101", features = [
   "Win32_Devices_DeviceAndDriverInstallation",

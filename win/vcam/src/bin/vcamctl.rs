@@ -10,6 +10,11 @@
 //!       are not this probe), passed through unchanged. The webcam runs only while an app streams the probe camera. The
 //!       sample time stamp is still drawn along the top edge so `consume` can check it; --clean leaves it out (then
 //!       `consume` fails its stamp check by design). Frames go only to the camera's shared ring: nothing is saved.
+//!   vcamctl run --webcam --enhance ...  (Round 3)
+//!       The webcam's frames through the engine (clearvideo `Pipeline`, nets on the NPU, image work on the GPU the
+//!       ring's textures live on) into the ring as BT.709 studio-range NV12 (what the media type declares); no stamp.
+//!       Needs the OpenVINO libraries on PATH and the prepared models (win/README.md, "Reference fixtures"). Reports
+//!       the engine's wall ms per frame (webcam frame in, ring texture written) beside the run's other counts.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -91,11 +96,15 @@ mod win {
                         Some(v) => return Err(format!("--own-allocator {v}: expected plain, keyed, nt or nt-nomutex")),
                     },
                 };
-                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam)?, 0)
+                let enhance = has("--enhance");
+                if enhance && webcam.is_none() {
+                    return Err("--enhance processes the webcam's frames: it needs --webcam".into());
+                }
+                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam, enhance)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -214,6 +223,8 @@ mod win {
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         frame_evt: HANDLE,
         tex: Vec<ID3D11Texture2D>,
+        /// The same textures imported into the engine's Vulkan device (--enhance), by name.
+        ext: Vec<cv_gpu::ExtNv12>,
         ctx: ID3D11DeviceContext,
         /// The source's counters when this engine opened the ring (they run on across a pause/resume or stale close).
         base: [u64; 5],
@@ -222,12 +233,12 @@ mod win {
         fn hdr(&self) -> &Header {
             unsafe { &*(self.view.Value as *const Header) }
         }
-        unsafe fn open(suffix: &str, dev: &ID3D11Device1, ctx: &ID3D11DeviceContext) -> Res<Opened> {
+        unsafe fn open(suffix: &str, dev: &ID3D11Device1, ctx: &ID3D11DeviceContext, gpu: Option<&cv_gpu::Gpu>) -> Res<Opened> {
             unsafe {
                 let n = wide(&name(suffix, "section"));
                 let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
                 let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
-                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone(), base: [0; 5] };
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ext: vec![], ctx: ctx.clone(), base: [0; 5] };
                 if view.Value.is_null() {
                     return Err("map section failed".into());
                 }
@@ -252,6 +263,9 @@ mod win {
                         .OpenSharedResourceByName(PCWSTR(n.as_ptr()), (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0)
                         .map_err(|e| format!("open texture {i}: {e}"))?;
                     o.tex.push(t);
+                    if let Some(g) = gpu {
+                        o.ext.push(g.import_nv12(W, H, cv_gpu::Shared::Name(&n), true).map_err(|e| format!("import texture {i}: {e:#}"))?);
+                    }
                 }
                 Ok(o)
             }
@@ -261,6 +275,7 @@ mod win {
         fn drop(&mut self) {
             unsafe {
                 // Let go of the textures now, so the source's next session can reuse their names at once.
+                self.ext.clear();
                 self.tex.clear();
                 self.ctx.ClearState();
                 self.ctx.Flush();
@@ -278,11 +293,11 @@ mod win {
 
     /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
     /// `exp`: the GPU-path experiments (--d3d-aware, --own-allocator).
-    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu, exp, webcam).map_err(|e| e.to_string()) }
+    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>, enhance: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, exp, webcam, enhance).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>, enhance: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -329,6 +344,16 @@ mod win {
             let mut staging = None;
             dev.CreateTexture2D(&td, None, Some(&mut staging)).map_err(|e| e.to_string())?;
             let staging = staging.unwrap();
+            // Round 3: the engine on the adapter the ring's textures live on.
+            let mut engine = if enhance {
+                let (hi, lo) = luid(&dev).ok_or("no adapter LUID for the D3D11 device")?;
+                let mut id = [0u8; 8];
+                id[..4].copy_from_slice(&lo.to_le_bytes());
+                id[4..].copy_from_slice(&hi.to_le_bytes());
+                Some(Engine::new(id).map_err(|e| format!("engine: {e:#}"))?)
+            } else {
+                None
+            };
 
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
@@ -431,7 +456,7 @@ mod win {
                                 }
                             }
                         }
-                        match Opened::open(&suffix, &dev1, &ctx) {
+                        match Opened::open(&suffix, &dev1, &ctx, engine.as_ref().map(|e| &e.gpu)) {
                             Ok(o) => {
                                 eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
                                 last_reads = (0, Instant::now());
@@ -480,16 +505,20 @@ mod win {
                             // Stage A: the newest webcam frame, once; its time is its arrival here (MF system time).
                             (Some(c), Some((_, clean))) => {
                                 // Take the sample out so the capture thread is never held up by our write.
-                                let (time, smp, spitch) = {
+                                let (time, smp, spitch, yuv) = {
                                     let mut l = c.latest.lock().unwrap_or_else(|p| p.into_inner());
                                     if l.n == cam_used {
                                         continue;
                                     }
                                     superseded += l.n.saturating_sub(cam_used + 1); // arrived, replaced before a write
                                     cam_used = l.n;
-                                    (l.time, l.sample.take(), l.pitch)
+                                    (l.time, l.sample.take(), l.pitch, l.yuv)
                                 };
                                 let Some(smp) = smp else { continue };
+                                if let Some(e) = engine.as_mut() {
+                                    let r = e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}"));
+                                    (time, r)
+                                } else {
                                 let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
                                     copy_sample(&smp.0, spitch, y, pitch)?;
                                     if !clean {
@@ -498,6 +527,7 @@ mod win {
                                     Ok(())
                                 });
                                 (time, r)
+                                }
                             }
                             _ => {
                                 let time = MFGetSystemTime();
@@ -543,6 +573,12 @@ mod win {
             Ok(vec![
                 ("mode", q("run")),
                 ("end_reason", q(end_reason)),
+                ("enhance", enhance.to_string()),
+                ("enhance_adapter", engine.as_ref().map_or("null".into(), |e| q(e.gpu.name()))),
+                ("enhance_frame_median_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.5)))),
+                ("enhance_frame_p95_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.95)))),
+                ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", e.gpu.submissions() as f64 / e.ms.len().max(1) as f64))),
+                ("enhance_npu_down_at_end", engine.as_ref().map_or("null".into(), |e| e.pipe.npu_down().to_string())),
                 ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
                 ("session", session.to_string()),
                 ("source_starts", starts.to_string()),
@@ -632,9 +668,7 @@ mod win {
             ctx.Unmap(staging, 0);
             r?;
 
-            let hd = o.hdr();
-            let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
-            let slot = ((wseq - 1) % RING as u64) as usize; // the slot the source reads for write_seq
+            let (wseq, slot) = next_slot(o);
             let km: IDXGIKeyedMutex = o.tex[slot].cast().map_err(|e| e.to_string())?;
             if !keyed_acquire(&km, 0, 100).map_err(|e| format!("keyed mutex: {e}"))? {
                 return Ok(false);
@@ -642,11 +676,84 @@ mod win {
             ctx.CopyResource(&o.tex[slot], staging);
             ctx.Flush();
             km.ReleaseSync(0).map_err(|e| e.to_string())?;
-            hd.slot_time[slot].store(time, Ordering::Relaxed);
-            hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
-            hd.write_seq.store(wseq, Ordering::Release);
-            SetEvent(o.frame_evt).map_err(|e| e.to_string())?;
+            publish(o, wseq, slot, time)?;
             Ok(true)
+        }
+    }
+
+    /// The write_seq of the next frame and the slot the source reads for it.
+    fn next_slot(o: &Opened) -> (u64, usize) {
+        let wseq = o.hdr().write_seq.load(Ordering::Relaxed) + 1;
+        (wseq, ((wseq - 1) % RING as u64) as usize)
+    }
+
+    /// Hands the frame written into `slot` to the source with sample time `time`.
+    unsafe fn publish(o: &Opened, wseq: u64, slot: usize, time: i64) -> Res<()> {
+        let hd = o.hdr();
+        hd.slot_time[slot].store(time, Ordering::Relaxed);
+        hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
+        hd.write_seq.store(wseq, Ordering::Release);
+        unsafe { SetEvent(o.frame_evt) }.map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ the engine (Round 3, --enhance)
+
+    /// The clearvideo pipeline between the webcam and the ring.
+    struct Engine {
+        gpu: cv_gpu::Gpu,
+        pipe: clearvideo::pipeline::Pipeline,
+        /// The input pass for the webcam's reported matrix and range (made at the first frame, remade on a change).
+        input: Option<(cv_gpu::Nv12Format, cv_gpu::Nv12In)>,
+        out: cv_gpu::Nv12Out,
+        /// One tight NV12 frame (the webcam's rows without their padding).
+        frame: Vec<u8>,
+        /// Wall ms per frame, webcam sample in to ring texture written.
+        ms: Vec<f32>,
+    }
+
+    impl Engine {
+        fn new(luid: [u8; 8]) -> anyhow::Result<Engine> {
+            let gpu = cv_gpu::Gpu::on_adapter(luid)?;
+            let mut pipe = clearvideo::pipeline::Pipeline::new(&gpu, true)?;
+            pipe.set_look(&clearvideo::look::Look::default());
+            eprintln!("engine on {}", gpu.name());
+            Ok(Engine {
+                out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_STUDIO)?,
+                pipe,
+                gpu,
+                input: None,
+                frame: vec![0; W as usize * H as usize * 3 / 2],
+                ms: Vec::with_capacity(1 << 16),
+            })
+        }
+
+        /// One webcam frame (MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE as `yuv`, 0 when unreported) through the
+        /// pipeline into the next ring slot, then published with sample time `time`.
+        unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
+            let t = Instant::now();
+            // bench's assumption when MF reports nothing: BT.601 studio range
+            let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
+            let fmt = cv_gpu::Nv12Format { full_range: yuv.1 == MFNominalRange_0_255.0 as u32, ..base };
+            if self.input.as_ref().is_none_or(|(f, _)| *f != fmt) {
+                eprintln!("engine: webcam input {fmt:?}");
+                self.input = Some((fmt, cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?));
+            }
+            unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
+            let input = &mut self.input.as_mut().unwrap().1;
+            let img = input.convert(&self.gpu, &self.frame)?;
+            let done = self.pipe.process_image(&self.gpu, img, time as u64 * 100)?;
+            let (wseq, slot) = next_slot(o);
+            self.out.write(&self.gpu, done, &o.ext[slot])?;
+            unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
+            if self.ms.len() < 1_000_000 {
+                self.ms.push(t.elapsed().as_secs_f32() * 1e3);
+            }
+            Ok(true)
+        }
+
+        fn quantile(&mut self, q: f64) -> f32 {
+            self.ms.sort_unstable_by(f32::total_cmp);
+            self.ms.get(((self.ms.len() as f64 - 1.0) * q).round().max(0.0) as usize).copied().unwrap_or(f32::NAN)
         }
     }
 
@@ -661,6 +768,8 @@ mod win {
     #[derive(Default)]
     struct Latest {
         sample: Option<SendSample>,
+        /// The native type's MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE (0: not reported).
+        yuv: (u32, u32),
         pitch: usize,
         time: i64,
         n: u64,
@@ -835,7 +944,7 @@ mod win {
                 let _ = ready.send(Err(er.clone()));
                 return Err(er);
             };
-            let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32)> {
+            let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32, (u32, u32))> {
                 let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
                 let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(|e| format!("source reader: {e}"))?;
                 let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -862,9 +971,10 @@ mod win {
                     let _ = src.Shutdown();
                     return Err("delivered type is not the native NV12 1920x1080 30 fps".into());
                 }
-                Ok((src, reader, stream))
+                let yuv = (native.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0), native.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0));
+                Ok((src, reader, stream, yuv))
             })();
-            let (src, reader, stream) = match opened {
+            let (src, reader, stream, yuv) = match opened {
                 Ok(x) => x,
                 Err(er) => {
                     let _ = dev.ShutdownObject();
@@ -872,6 +982,7 @@ mod win {
                     return Err(er);
                 }
             };
+            latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
             let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
             let r = (|| -> Res<u64> {

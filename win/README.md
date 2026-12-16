@@ -455,6 +455,23 @@ A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-a
 own delay is not included. If the webcam errors or fails to open, `run` ends at once with `end_reason` "webcam failed"
 and the reason on the console (a silent stall does not end it).
 
+## Round 3: the live enhanced camera (vcamctl run --webcam --enhance)
+
+The same install, undo and `vcam` artifact as Stage 0, from a build of the `dev/r3-gpu-port` branch. Reinstall the DLL
+first (`vcam.ps1 undo` then `install`, elevated): its media type now declares BT.709 studio range. `--enhance` runs every
+webcam frame through the engine on the GPU the ring lives on (Vulkan, picked by the D3D11 adapter's LUID) and the NPU,
+and writes the result into the ring as NV12: no CPU copy into a staging texture, no stamp (so `consume` fails its stamp
+check by design; judge the picture in the Camera app). It needs the prerequisites of "Reference fixtures" above: the
+OpenVINO libraries on PATH and the prepared models in `$D\models\prepared`. No frame is saved.
+
+       $env:PATH = "$D\venv-r1\Lib\site-packages\openvino\libs;$env:PATH"     # this shell only
+       .\vcamctl.exe run --webcam --enhance --seconds 120 --out $D\results\vcam3-run.json   # then open the Camera app on "deSpudder probe"
+
+`run` adds `enhance_adapter`, `enhance_frame_median_ms` / `enhance_frame_p95_ms` (wall time from a webcam frame taken in
+the loop to its ring texture written: input pass, pipeline, NV12 pass and copy), `enhance_gpu_submissions_per_frame`
+and `enhance_npu_down_at_end`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
+artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
+
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
 
 A CPU stand-in for the engine: upstream's shipped chain 14_maf at the default look, offline, on one take. It shows the

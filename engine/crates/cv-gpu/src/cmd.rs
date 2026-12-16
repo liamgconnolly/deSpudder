@@ -319,6 +319,7 @@ impl<'a> Cmd<'a> {
     /// keyed mutex the submission holds it (key 0 in and out, vkprobe case D's mechanism); at most one per submission.
     pub(crate) fn copy_buffer_to_nv12(&mut self, src: &'a Buffer, dst: &ExtNv12) {
         let i = &*dst.inner;
+        assert!(Arc::ptr_eq(&i.dev, &self.dev), "copy_buffer_to_nv12: the texture was imported on another Gpu");
         let (w, h) = (i.w as u64, i.h as u64);
         assert!(src.size() as u64 >= w * h * 3 / 2, "copy_buffer_to_nv12: buffer of {} bytes for {w}x{h}", src.size());
         if dst.keyed {

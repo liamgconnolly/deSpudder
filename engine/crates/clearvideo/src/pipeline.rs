@@ -256,8 +256,19 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return out.convert(gpu, frame);
         };
-        e.frame(gpu, frame, ts_ns, &out)?;
+        e.frame(gpu, frame, ts_ns, Some(&out))?;
         Ok(out.packed())
+    }
+
+    /// `process` without packing: the frame's final Rgba16f image (`frame` itself in the bypass), valid until the
+    /// next call. For an output the post-chain's last pass cannot pack (`cv_gpu::Nv12Out`, the virtual camera).
+    // shortcut: the caller converts in a submission of its own; R3 step 4 packs NV12 in the frame's one submission.
+    pub fn process_image<'s>(&'s mut self, gpu: &Gpu, frame: &'s Image, ts_ns: u64) -> Result<&'s Image> {
+        let Some(e) = &mut self.enhance else {
+            return Ok(frame);
+        };
+        e.frame(gpu, frame, ts_ns, None)?;
+        Ok(e.post.output())
     }
 
     pub fn timings(&self) -> Timings<'_> {
@@ -432,7 +443,7 @@ impl Enhance {
         self.masks.clear();
     }
 
-    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64, out: &PackOut) -> Result<()> {
+    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64, out: Option<&PackOut>) -> Result<()> {
         let frame = self.frames;
         self.frames += 1;
         self.bg.take_loaded(false);
@@ -546,7 +557,7 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
-        self.post.submit(gpu, pre.image, &params, Some(out))
+        self.post.submit(gpu, pre.image, &params, out)
     }
 }
 

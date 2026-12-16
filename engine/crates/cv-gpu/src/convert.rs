@@ -201,7 +201,8 @@ impl Nv12Out {
 
     /// Convert `img` into `dst` and wait until the GPU is done, so the texture holds the frame when this returns
     /// (completion is our fence's, never the D3D11 side's). With a keyed texture the GPU holds its mutex (key 0)
-    /// for the copy; a D3D11 holder past 1 s fails the submission. `last()` then has the same bytes.
+    /// for the copy; a D3D11 holder past 1 s makes the queue's acquire fail, which may only show as a lost device or a
+    /// submission that never finishes (the `Gpu` is then poisoned). `last()` then has the same bytes.
     // shortcut: its own submission and a buffer-to-texture copy; R3 step 4 folds it into the frame's one submission.
     pub fn write(&mut self, gpu: &Gpu, img: &Image, dst: &ExtNv12) -> Result<()> {
         ensure!((dst.width(), dst.height()) == (self.w, self.h), "texture is {}x{}, converter {}x{}", dst.width(), dst.height(), self.w, self.h);

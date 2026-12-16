@@ -88,7 +88,7 @@ mod shared {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_1]),
                 D3D11_SDK_VERSION,
                 Some(&mut dev),
@@ -140,8 +140,11 @@ mod shared {
                 for seed in 0..3 {
                     let img = upload_rgb(&gpu, &noise(W, H, 10 + seed), W, H).unwrap();
                     out.write(&gpu, &img, &ring).unwrap();
-                    // The fence said done: D3D11 must get the mutex at once and see the whole frame.
-                    assert!(acquire(&km, 100), "{how}: D3D11 AcquireSync(0) timed out after the write");
+                    // The fence said done: D3D11 must get the mutex at once (0 ms: win/vcam's source waits only a
+                    // few ms before it calls a slot busy) and see the whole frame.
+                    let at_once = acquire(&km, 0);
+                    println!("{how}, frame {seed}: mutex free when write() returned: {at_once}");
+                    assert!(at_once || acquire(&km, 100), "{how}: D3D11 AcquireSync(0) timed out after the write");
                     ctx.CopyResource(&staging, &tex);
                     km.ReleaseSync(0).unwrap();
                     let mut m = D3D11_MAPPED_SUBRESOURCE::default();

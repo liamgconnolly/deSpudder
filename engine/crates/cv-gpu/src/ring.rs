@@ -90,18 +90,35 @@ impl Gpu {
                     bits &= hp.memory_type_bits;
                 }
                 ensure!(bits != 0, "no memory type fits the shared texture");
-                let mut imp = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(HANDLE_TYPE);
-                imp = match src {
-                    Shared::Handle(h) => imp.handle(h),
-                    Shared::Name(n) => imp.name(n.as_ptr()),
+                // By name there is no handle to ask which type D3D11 used: try each fitting type, device-local first.
+                let local = |t: &u32| {
+                    dev.mem_props.memory_types[*t as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 };
-                let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let mai = vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(bits.trailing_zeros())
-                    .push_next(&mut imp)
-                    .push_next(&mut ded);
-                let mem = dev.device.allocate_memory(&mai, None).context("importing the shared texture")?;
+                let mut types: Vec<u32> = (0..32).filter(|t| bits & (1 << t) != 0).collect();
+                types.sort_by_key(|t| !local(t));
+                let mut last = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
+                let mut mem = None;
+                for t in types {
+                    let mut imp = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(HANDLE_TYPE);
+                    imp = match src {
+                        Shared::Handle(h) => imp.handle(h),
+                        Shared::Name(n) => imp.name(n.as_ptr()),
+                    };
+                    let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                    let mai = vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(t)
+                        .push_next(&mut imp)
+                        .push_next(&mut ded);
+                    match dev.device.allocate_memory(&mai, None) {
+                        Ok(m) => {
+                            mem = Some(m);
+                            break;
+                        }
+                        Err(e) => last = e,
+                    }
+                }
+                let mem = mem.ok_or(last).context("importing the shared texture")?;
                 if let Err(e) = dev.device.bind_image_memory(image, mem, 0) {
                     dev.device.free_memory(mem, None);
                     return Err(e.into());
