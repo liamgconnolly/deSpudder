@@ -13,6 +13,7 @@ win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -28,11 +29,13 @@ import numpy as np  # noqa: E402
 
 
 def encoder(path, w, h):
-    """ffmpeg reading raw RGB frames on stdin, writing H.264 (plays in Windows' own players)."""
-    ff = Path(os.environ["DESPUDDER_FFMPEG"]) / "ffmpeg" if os.environ.get("DESPUDDER_FFMPEG") else "ffmpeg"
-    return subprocess.Popen([str(ff), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                             "-s", f"{w}x{h}", "-r", "30", "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
-                             "-pix_fmt", "yuv420p", str(path)], stdin=subprocess.PIPE)
+    """ffmpeg reading raw RGB frames on stdin, writing H.264 tagged BT.709 studio range (what Windows' players assume,
+    so neither half shifts in colour). benchwin puts DESPUDDER_FFMPEG on PATH."""
+    return subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{w}x{h}", "-r", "30", "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+                             "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
+                             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                             "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE)
 
 
 def main():
@@ -42,10 +45,14 @@ def main():
     ap.add_argument("--frames", type=int, default=None, help="default: to the end of the take")
     ap.add_argument("--blur", action="store_true", help="also write a version with background blur on")
     a = ap.parse_args()
+    if a.start < 0 or (a.frames is not None and a.frames < 1):
+        sys.exit("--start must be >= 0 and --frames >= 1")
+    if not shutil.which("ffmpeg"):
+        sys.exit("ffmpeg not found: put it on PATH or set DESPUDDER_FFMPEG (see win/README.md)")
 
     take = Path(a.take)
     take = take if take.exists() else benchwin.RECORDINGS / take
-    take = benchwin.private(take.with_suffix(".nv12"))
+    take = benchwin.private(take if take.suffix == ".nv12" else take.parent / (take.name + ".nv12"))
     meta = benchwin.take_meta(take)
     if (meta["width"], meta["height"]) != (chains.W, chains.H):
         sys.exit(f"the take is {meta['width']}x{meta['height']}; the chain expects {chains.W}x{chains.H}")
@@ -55,6 +62,8 @@ def main():
         sys.exit("no frames in that range")
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob(f"beforeafter-{take.stem}-*.png"):  # stills of an earlier run of this take
+        old.unlink()
 
     if a.blur:
         import background
@@ -67,7 +76,7 @@ def main():
     encs = {k: encoder(out / f"beforeafter-{take.stem}{k}.mp4", 2 * chains.W, chains.H) for k in runs}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
     tracker = chains.FaceTracker()
-    t_cpu, t0 = 0.0, time.perf_counter()
+    t_cpu, t0 = dict.fromkeys(runs, 0.0), time.perf_counter()
     try:
         for j, (i, _, rgb) in enumerate(benchwin.take_frames(take, a.start, stop)):
             # as chains.run_chain: the face tracker ticks every frame and sees YuNet every FACE_EVERY-th
@@ -81,19 +90,29 @@ def main():
                 c0 = time.process_time()
                 for s in stages:
                     x = s(x, ctx)
-                t_cpu += time.process_time() - c0
+                t_cpu[k] += time.process_time() - c0
                 pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
-                encs[k].stdin.write(pair.tobytes())
+                try:
+                    encs[k].stdin.write(pair.tobytes())
+                except OSError:
+                    sys.exit(f"ffmpeg stopped (exit {encs[k].wait()}) at frame {j + 1}: see its message above")
                 if i in stills and k == "":
-                    cv2.imwrite(str(out / f"beforeafter-{take.stem}-{i}.png"), cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
+                    ok, png = cv2.imencode(".png", cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
+                    if not ok:
+                        sys.exit("PNG encode failed")
+                    (out / f"beforeafter-{take.stem}-{i}.png").write_bytes(png.tobytes())  # imwrite fails on non-ASCII paths
             if j in (9, n - 1) or (j + 1) % 60 == 0:
-                print(f"frame {j + 1}/{n}: {t_cpu / (j + 1) / len(runs):.2f} s/frame per chain (CPU), "
-                      f"{(time.perf_counter() - t0) / (j + 1):.2f} s/frame wall", flush=True)
+                cpu = ", ".join(f"{k or 'maf'} {t / (j + 1):.2f}" for k, t in t_cpu.items())
+                print(f"frame {j + 1}/{n}: CPU s/frame {cpu}; wall {(time.perf_counter() - t0) / (j + 1):.2f} s/frame "
+                      "(offline CPU stand-in: not a speed result)", flush=True)
     finally:
         for e in encs.values():
-            e.stdin.close()
+            try:
+                e.stdin.close()
+            except OSError:
+                pass
             e.wait()
-    bad = [k for k, e in encs.items() if e.returncode]
+    bad = [k or "maf" for k, e in encs.items() if e.returncode]
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
     print(f"done: {n} frames, {len(runs)} chain(s), {len(stills)} stills, outputs in <data>\\results\\private")
