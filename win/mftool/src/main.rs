@@ -5,6 +5,9 @@
 //!                     MJPG 1920x1080 input
 //!   mftool camprops save|restore <file> [--device N]
 //!                     camera properties (exposure priority, IAMCameraControl, IAMVideoProcAmp) to/from a text file
+//!   mftool controls [--device N]
+//!                     read-only: the exposure-related controls the camera offers (IAMCameraControl and IAMVideoProcAmp
+//!                     ranges, exposure priority, and the extended controls' capability and current flags); sets nothing
 //!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]
 //!                     frame arrival intervals of native 1080p30 (H4); camera controls restored on exit.
 //!                     --route dshow measures YUY2 1080p30 through a DirectShow graph (not gated)
@@ -92,9 +95,10 @@ mod win {
                 "decoders" => decoders()?,
                 "intervals" => intervals(args)?,
                 "camprops" => camprops(args)?,
+                "controls" => controls(args)?,
                 "record" => crate::record::record(args)?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
+                    eprintln!("usage: mftool types | decoders | controls [--device N] | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
                     std::process::exit(2);
                 }
             }
@@ -744,6 +748,109 @@ mod win {
     const CAM_PROPS: [&str; 7] = ["Pan", "Tilt", "Roll", "Zoom", "Exposure", "Iris", "Focus"];
     const VP_PROPS: [&str; 10] =
         ["Brightness", "Contrast", "Hue", "Saturation", "Sharpness", "Gamma", "ColorEnable", "WhiteBalance", "BacklightCompensation", "Gain"];
+
+    /// Extended camera controls (KSPROPERTY_CAMERACONTROL_EXTENDED_*) that bear on exposure in a backlit or dark scene.
+    const EXT_PROPS: [(&str, KSPROPERTY_CAMERACONTROL_EXTENDED_PROPERTY); 8] = [
+        ("ExposureMode", KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE),
+        ("EvCompensation", KSPROPERTY_CAMERACONTROL_EXTENDED_EVCOMPENSATION),
+        ("Iso", KSPROPERTY_CAMERACONTROL_EXTENDED_ISO),
+        ("RoiConfigCaps", KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_CONFIGCAPS),
+        ("RoiIspControl", KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL),
+        ("VideoHdr", KSPROPERTY_CAMERACONTROL_EXTENDED_VIDEOHDR),
+        ("FaceDetection", KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION),
+        ("BackgroundSegmentation", KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION),
+    ];
+
+    /// `mftool controls [--device N]`: lists, changes nothing. Ranges as min..max step default (caps flags: 1 auto,
+    /// 2 manual); extended controls as capability and current flags (KSCAMERA_EXTENDEDPROP_*), then the payload's
+    /// 32-bit words after its 32-byte header (EV compensation: mode, min, max, value, step in its units).
+    unsafe fn controls(args: &[String]) -> Result<()> {
+        let dev_n = match args {
+            [] => 0usize,
+            [f, n] if f == "--device" => n.parse().unwrap_or_else(|_| std::process::exit(2)),
+            _ => {
+                eprintln!("usage: mftool controls [--device N]");
+                std::process::exit(2);
+            }
+        };
+        unsafe {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.unwrap();
+            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+            MFEnumDeviceSources(&attrs, &mut p, &mut n)?;
+            let devs = activates(p, n);
+            let Some(dev) = devs.get(dev_n) else {
+                eprintln!("no capture device {dev_n} ({} found)", devs.len());
+                std::process::exit(1);
+            };
+            println!("device {dev_n}: {}", string(dev, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME));
+            let src: IMFMediaSource = dev.ActivateObject()?;
+            let range = |name: &str, kind: &str, get: &dyn Fn(&mut [i32; 7]) -> bool| {
+                let mut r = [0i32; 7]; // min max step default caps value flags
+                if get(&mut r) {
+                    println!("{kind} {name}: {}..{} step {} default {} caps {} | now {} flags {}", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+                } else {
+                    println!("{kind} {name}: not offered");
+                }
+            };
+            let cam: Option<IAMCameraControl> = src.cast().ok();
+            let vp: Option<IAMVideoProcAmp> = src.cast().ok();
+            for (i, name) in CAM_PROPS.iter().enumerate().filter(|(_, n)| matches!(**n, "Exposure" | "Iris")) {
+                range(name, "camera", &|r| {
+                    cam.as_ref().is_some_and(|c| {
+                        let [a, b, c2, d, e, v, f] = r;
+                        c.GetRange(i as i32, a, b, c2, d, e).is_ok() && c.Get(i as i32, v, f).is_ok()
+                    })
+                });
+            }
+            for (i, name) in VP_PROPS.iter().enumerate().filter(|(_, n)| matches!(**n, "Brightness" | "Contrast" | "Gamma" | "BacklightCompensation" | "Gain")) {
+                range(name, "videoproc", &|r| {
+                    vp.as_ref().is_some_and(|c| {
+                        let [a, b, c2, d, e, v, f] = r;
+                        c.GetRange(i as i32, a, b, c2, d, e).is_ok() && c.Get(i as i32, v, f).is_ok()
+                    })
+                });
+            }
+            match src.cast::<IKsControl>().ok().map(|ks| ks_prio(&ks, None)) {
+                Some(Ok((v, f))) => println!("ks ExposurePriority: now {v} flags {f}"),
+                _ => println!("ks ExposurePriority: not offered"),
+            }
+            let ext: Option<IMFExtendedCameraController> =
+                src.cast::<IMFGetService>().ok().and_then(|g| g.GetService(&GUID::zeroed()).ok());
+            let Some(ext) = ext else {
+                println!("extended controls: no IMFExtendedCameraController on this source");
+                let _ = src.Shutdown();
+                return Ok(());
+            };
+            for (name, id) in EXT_PROPS {
+                // Filter-level first (the whole source), then the first stream (pin-level controls).
+                let got = [(MF_CAPTURE_ENGINE_MEDIASOURCE.0, "source"), (0, "stream 0")]
+                    .into_iter()
+                    .find_map(|(at, w)| ext.GetExtendedCameraControl(at, id.0 as u32).ok().map(|c| (c, w)));
+                let Some((c, at)) = got else {
+                    println!("extended {name}: not offered");
+                    continue;
+                };
+                let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+                let words = if c.LockPayload(&mut ptr, &mut len).is_ok() {
+                    let w: Vec<i32> = (32..len as usize)
+                        .step_by(4)
+                        .take(8)
+                        .map(|o| i32::from_le_bytes(std::slice::from_raw_parts(ptr.add(o), 4).try_into().unwrap()))
+                        .collect();
+                    let _ = c.UnlockPayload();
+                    format!("payload {len} bytes {w:?}")
+                } else {
+                    "no payload".into()
+                };
+                println!("extended {name} ({at}): capability {:#x} flags now {:#x} {words}", c.GetCapabilities(), c.GetFlags());
+            }
+            let _ = src.Shutdown();
+            Ok(())
+        }
+    }
 
     /// `mftool camprops save|restore <file> [--device N]`: every camera property the driver exposes, as text lines
     /// "<kind> <name> <value> <flags>" (kind: ks, camera, videoproc). restore sets back only the lines in the file.

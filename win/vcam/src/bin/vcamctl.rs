@@ -624,6 +624,10 @@ mod win {
                 ("enhance_frame_median_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.5)))),
                 ("enhance_frame_p95_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.95)))),
                 ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", (e.gpu.submissions() - e.setup_submits.unwrap_or(0)) as f64 / e.ms.len().max(1) as f64))),
+                ("enhance_clip_pct_in_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.clip[0]))),
+                ("enhance_clip_pct_out_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.clip[1]))),
+                ("enhance_face_y_in_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.face_y[0]))),
+                ("enhance_face_y_out_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.face_y[1]))),
                 ("enhance_npu_down_at_end", engine.as_ref().map_or("null".into(), |e| e.pipe.npu_down().to_string())),
                 ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
                 ("session", session.to_string()),
@@ -746,6 +750,48 @@ mod win {
         }
     }
 
+    /// Over a tight luma plane (every 4th pixel of every 4th row): the share at or above `top` (%), and the mean over
+    /// the middle 60% of `face` ([x, y, w, h], as the face lift's core).
+    fn luma_stats(y: &[u8], top: u8, face: Option<[u32; 4]>) -> (f32, Option<f32>) {
+        let (w, h) = (W as usize, H as usize);
+        let (mut n, mut hi) = (0u32, 0u32);
+        for r in (0..h).step_by(4) {
+            for &v in y[r * w..(r + 1) * w].iter().step_by(4) {
+                n += 1;
+                hi += (v >= top) as u32;
+            }
+        }
+        let mean = face.and_then(|[fx, fy, fw, fh]| {
+            let (x0, y0) = ((fx + fw / 5) as usize, (fy + fh / 5) as usize);
+            let (x1, y1) = (((fx + 4 * fw / 5) as usize).min(w), ((fy + 4 * fh / 5) as usize).min(h));
+            let (mut s, mut c) = (0u64, 0u64);
+            for r in (y0..y1).step_by(2) {
+                for &v in y[r * w + x0..r * w + x1.max(x0)].iter().step_by(2) {
+                    s += v as u64;
+                    c += 1;
+                }
+            }
+            (c > 0).then(|| s as f32 / c as f32)
+        });
+        (hi as f32 * 100.0 / n as f32, mean)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn luma_stats_counts_clip_and_face_core() {
+        let (w, h) = (W as usize, H as usize);
+        let mut y = vec![100u8; w * h];
+        y[..w * h / 4].fill(255); // the top quarter clipped
+        // face 400x400 at (800, 400): its core is (880, 480)..(1120, 720); fill it with 50
+        for r in 480..720 {
+            y[r * w + 880..r * w + 1120].fill(50);
+        }
+        let (clip, face) = luma_stats(&y, 250, Some([800, 400, 400, 400]));
+        assert!((clip - 25.0).abs() < 0.5, "{clip}"); // 68 of the 270 sampled rows
+        assert_eq!(face, Some(50.0));
+        assert_eq!(luma_stats(&y, 250, None).1, None);
+    }
+
     /// The write_seq of the next frame and the slot the source reads for it.
     fn next_slot(o: &Opened) -> (u64, usize) {
         let wseq = o.hdr().write_seq.load(Ordering::Relaxed) + 1;
@@ -776,6 +822,10 @@ mod win {
         ms: Vec<f32>,
         /// GPU submissions before the first frame (setup), left out of the per-frame count.
         setup_submits: Option<u64>,
+        /// Per frame, for light control (L1): clipped share of the luma (%), input then output, and the mean luma
+        /// (0..255 code values) over the AE face's core, input then output (frames with a face only).
+        clip: [Vec<f32>; 2],
+        face_y: [Vec<f32>; 2],
     }
 
     impl Engine {
@@ -792,6 +842,8 @@ mod win {
                 frame: vec![0; W as usize * H as usize * 3 / 2],
                 ms: Vec::with_capacity(1 << 16),
                 setup_submits: None,
+                clip: [vec![], vec![]],
+                face_y: [vec![], vec![]],
             })
         }
 
@@ -816,8 +868,25 @@ mod win {
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
+                // Highlights clip at 250 in full range, 233 in studio (white is 235).
+                let face = self.pipe.scalars().and_then(|s| s.face);
+                let planes: [(&[u8], u8); 2] = [(&self.frame, if fmt.full_range { 250 } else { 233 }), (self.out.last(), 250)];
+                for (k, (y, top)) in planes.into_iter().enumerate() {
+                    let (clip, mean) = luma_stats(&y[..(W * H) as usize], top, face);
+                    self.clip[k].push(clip);
+                    if let Some(m) = mean {
+                        self.face_y[k].push(m);
+                    }
+                }
             }
             Ok(true)
+        }
+
+        /// The median and p95 of `v`, as "median/p95" (null when empty).
+        fn spread(v: &mut [f32]) -> String {
+            v.sort_unstable_by(f32::total_cmp);
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            if v.is_empty() { "null".into() } else { format!("\"{:.2}/{:.2}\"", at(0.5), at(0.95)) }
         }
 
         fn quantile(&mut self, q: f64) -> f32 {
