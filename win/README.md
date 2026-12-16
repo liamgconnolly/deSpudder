@@ -33,7 +33,7 @@ Every install and state change is listed under "State changes and undo" below, w
 | `$D\results` (numbers only, camprops.txt) | every tool | keep for the report; delete after |
 | Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
 | vcamsrc.dll in `C:\Program Files\deSpudder`, its COM class (HKLM), `C:\ProgramData\deSpudder\logs` (LocalService may write), `C:\ProgramData\deSpudder\vcam` (only you and administrators may write) | `vcam.ps1 install` (admin) | `vcam.ps1 undo` (admin; keeps the log in `$D\results`) |
-| The "deSpudder probe" virtual camera (System lifetime: stays across reboots, listed for you only) | `vcam.ps1 install` (`vcamctl register`) | `vcam.ps1 undo` (`vcamctl unregister`, then removes any leftover device) |
+| The "deSpudder probe" virtual camera (System lifetime: listed for you only, until undo; that it stays across a reboot is still to be confirmed on the laptop) | `vcam.ps1 install` (`vcamctl register`) | `vcam.ps1 undo` (`vcamctl unregister`, then removes any leftover device) |
 | `$D\snapshots` (before/after text: registry key, files, ACL, camera devices) | `vcam.ps1` | `Remove-Item -Recurse $D\snapshots` |
 | Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
@@ -298,7 +298,10 @@ running in the background enumerates cameras once, at its own start, and missed 
 vcamctl ran). `run` no longer registers it: it writes its config (the names of this run's shared objects and the
 experiment flags) to `C:\ProgramData\deSpudder\vcam\engine.cfg` and deletes it on exit. An app that opens the camera
 while `run` is not up gets an error; the log then says "config file ...: (is vcamctl run up?)" or that the engine's
-events are missing. The log's "config via config file" line confirms the route. Run `vcam.ps1 install` from an elevated
+events are missing. The log's "config via config file" line confirms the route. Close the app's camera (or its tab)
+before `run` ends: the camera outlives `run`, and a stream still open then just stops getting frames, with no error,
+until the app lets go. The camera stays listed in every app until undo, so check that Edge's and Teams' default camera
+is still the built-in webcam. Run `vcam.ps1 install` from an elevated
 shell of your own (administrator) account: the camera and the config folder belong to the account that installs.
 
 Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a

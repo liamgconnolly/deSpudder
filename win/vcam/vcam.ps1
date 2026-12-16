@@ -107,7 +107,7 @@ if ($Action -eq "install") {
     $ctl = Join-Path $PSScriptRoot "vcamctl.exe"
     if (Test-Path $ctl) { & $ctl unregister; if ($LASTEXITCODE -ne 0) { Write-Host "vcamctl unregister failed: removing the device below" } }
     # The device itself, if unregister could not remove it (or an older Session-lifetime build left one behind).
-    Get-PnpDevice -FriendlyName "deSpudder probe" -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-PnpDevice -FriendlyName "deSpudder probe*" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "removing leftover device $($_.InstanceId)"
         & pnputil /remove-device $_.InstanceId | Out-Null
     }
