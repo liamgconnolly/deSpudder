@@ -57,6 +57,7 @@ def encoder(path, w, h):
                              "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE)
 
 
+FIVEK_SHA = "d4db6c5db125c271c71592c629375da92e4d6c975dbc5b8d637a3c66091bb6b1"  # bench/setup.sh
 NETS = {"c": "svdlut_ppr10k_c", "a": "svdlut_ppr10k_a", "b": "svdlut_ppr10k_b", "fivek": "svdlut_fivek"}
 
 
@@ -156,6 +157,14 @@ def main():
         if old.fullmatch(f.name):
             f.unlink()
 
+    if net and a.model != "c":  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
+        from export_svdlut import CKPT_SHA, SVD
+        from fetch_models import fetch
+
+        f = "fiveK_sRGB" if a.model == "fivek" else f"ppr10K_{a.model}"
+        sha = FIVEK_SHA if a.model == "fivek" else CKPT_SHA[a.model]
+        if not fetch(benchwin.MODELS / "weights" / "svdlut" / f"{f}.pth", f"{SVD}/{f}.pth", sha):
+            sys.exit(f"the {a.model} checkpoint is missing or does not match its pinned sha256")
     if a.blur:
         import background
 

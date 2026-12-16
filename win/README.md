@@ -273,7 +273,7 @@ were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's s
 default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
 `-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
 from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
-or FiveK; c ships; FiveK needs its checkpoint in `<data>\models\weights\svdlut`), `--strength S` blends
+or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
 raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
 most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
 `-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
