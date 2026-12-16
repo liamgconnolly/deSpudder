@@ -129,8 +129,8 @@ impl Default for LookParams {
             anchor_target: 0.669,
             anchor_floor: 0.4,
             face_target: 0.45,
-            face_max_gain: 2.0,
-            saturation: 1.2,
+            face_max_gain: 1.4,
+            saturation: 1.0,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
             edge: Edge::default(),
@@ -622,7 +622,8 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 11) as f64 / (1u64 << 53) as f64
         };
-        let look = LookParams::default();
+        // the pin was taken at upstream's largest face gain, 2.0
+        let look = LookParams { face_max_gain: 2.0, ..LookParams::default() };
         let mut s = PostState { log_gain: [None, Some(0.0), None, None], ..PostState::default() };
         let mut sum = [0.0f64; 4];
         for i in 0..40 {
