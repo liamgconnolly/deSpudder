@@ -473,6 +473,11 @@ mod win {
         }
     }
 
+    /// A device's adapter LUID as (high, low), to compare with the source's in vcamsrc.log.
+    fn luid(d: &ID3D11Device) -> Option<(i32, u32)> {
+        unsafe { d.cast::<IDXGIDevice>().and_then(|g| g.GetAdapter()).and_then(|a| a.GetDesc()).map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart)).ok() }
+    }
+
     /// This process's user + kernel CPU time over `wall_s`, as a percentage of one core.
     fn cpu_pct(wall_s: f64) -> f64 {
         let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
@@ -866,6 +871,7 @@ mod win {
             MFCreateAttributes(&mut a, 2).map_err(|e| e.to_string())?;
             let a = a.unwrap();
             let mut _mgr_keep = None;
+            let mut our_dev: Option<ID3D11Device> = None;
             if gpu {
                 let mut dev = None;
                 D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1]), D3D11_SDK_VERSION, Some(&mut dev), None, None)
@@ -880,6 +886,7 @@ mod win {
                 mgr.ResetDevice(&dev, token).map_err(|e| e.to_string())?;
                 a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr).map_err(|e| e.to_string())?;
                 _mgr_keep = Some(mgr);
+                our_dev = Some(dev);
             }
             let reader = MFCreateSourceReaderFromMediaSource(&src, &a).map_err(|e| format!("source reader: {e}"))?;
             let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -906,6 +913,7 @@ mod win {
                 }
             });
             let (mut got, mut dxgi, mut stamp_checked, mut stamp_ok, mut gaps) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut first_tex = String::new();
             let mut times = vec![];
             let mut arrivals = vec![];
             let mut first_ms = None;
@@ -927,7 +935,26 @@ mod win {
                 let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
                 // GPU samples are counted and also read back (MF copies a DXGI buffer to memory on Lock2D), so the
                 // stamp is checked on both paths; a buffer that cannot be locked is counted, not failed.
-                dxgi += buf.cast::<IMFDXGIBuffer>().is_ok() as usize;
+                if let Ok(dx) = buf.cast::<IMFDXGIBuffer>() {
+                    // Where the GPU sample came from: a texture shared from another process (Frame Server) carries
+                    // the shared flags; one this app's MF pipeline uploaded itself does not.
+                    if dxgi == 0 {
+                        let mut p = core::ptr::null_mut();
+                        if dx.GetResource(&ID3D11Texture2D::IID, &mut p).is_ok() {
+                            let t = ID3D11Texture2D::from_raw(p);
+                            let mut d = D3D11_TEXTURE2D_DESC::default();
+                            t.GetDesc(&mut d);
+                            first_tex = format!(
+                                "misc {:#x}, bind {:#x}, on the app's device {}, adapter {:?}",
+                                d.MiscFlags,
+                                d.BindFlags,
+                                t.GetDevice().ok().zip(our_dev.as_ref()).is_some_and(|(a, b)| a.as_raw() == b.as_raw()),
+                                t.GetDevice().ok().as_ref().and_then(luid)
+                            );
+                        }
+                    }
+                    dxgi += 1;
+                }
                 let (mut p, mut pitch) = (core::ptr::null_mut(), 0i32);
                 let b2 = buf.cast::<IMF2DBuffer>().ok();
                 let locked = match &b2 {
@@ -975,6 +1002,8 @@ mod win {
                     ("sample_intervals", n.to_string()),
                     ("stamp_checked", stamp_checked.to_string()),
                     ("stamp_equals_sample_time", stamp_ok.to_string()),
+                    ("app_adapter_luid", q(&format!("{:?}", our_dev.as_ref().and_then(luid)))),
+                    ("first_dxgi_texture", q(&first_tex)),
                     ("engine_to_app_median_ms", format!("{lat_med:.3}")),
                     ("engine_to_app_p95_ms", format!("{lat_p95:.3}")),
                     ("pass", pass.to_string()),

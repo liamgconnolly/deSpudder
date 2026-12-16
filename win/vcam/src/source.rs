@@ -350,7 +350,7 @@ impl MediaSource {
             // Frame Server gives its D3D manager to Device MFTs that report this; it may gate SetD3DManager the same way.
             if act.GetUINT32(&GUID::from_u128(ATTR_D3D_AWARE)).unwrap_or(0) == 1 {
                 attrs.SetUINT32(&MF_SA_D3D11_AWARE, 1)?;
-                log("source reports MF_SA_D3D11_AWARE");
+                log("source reports MF_SA_D3D11_AWARE (on the source's attributes, not the stream's)");
             }
             let coll = MFCreateSensorProfileCollection()?;
             let p = MFCreateSensorProfile(&KSCAMERAPROFILE_Legacy, 0, PCWSTR::null())?;
@@ -375,7 +375,9 @@ impl MediaSource {
             });
             let i: IMFMediaSource = src.to_interface::<IMFMediaSourceEx>().into();
             *stream.source.lock().unwrap() = Some(i.clone());
-            log("media source created");
+            // Frame Server makes a source to probe the camera at registration and another when an app opens it.
+            static MADE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            log(&format!("media source created (#{} in this process)", MADE.fetch_add(1, Ordering::Relaxed) + 1));
             Ok(i)
         }
     }
@@ -797,7 +799,7 @@ impl MediaStream {
             unsafe { a.SetDirectXManager(m)? };
         }
         st.allocator = Some(a);
-        log("allocator set");
+        log("allocator set (SetDefaultAllocator: Frame Server's; it does not say whether it holds a D3D manager)");
         Ok(())
     }
 
