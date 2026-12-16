@@ -2,7 +2,7 @@
 shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
-    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face]
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut]
 
 Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
@@ -10,7 +10,9 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take>-noface.mp4   the same with the face-aimed step off (--no-face: the chain sees no face, so the
                                   face-only lift does nothing; SVDLUT, trained on portrait retouches, and the denoise
                                   still run scene-wide and can change skin)
-  beforeafter-<take>[-blur|-noface]-<frame>.png  3 stills per video, side by side
+  beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut); with both flags, one video
+                                  beforeafter-<take>-noface-nosvdlut.mp4 with both off
+  beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
@@ -50,6 +52,8 @@ def main():
     ap.add_argument("--frames", type=int, default=None, help="default: to the end of the take")
     ap.add_argument("--blur", action="store_true", help="also write a version with background blur on")
     ap.add_argument("--no-face", action="store_true", help="also write a version with no face-aimed processing (no face lift)")
+    ap.add_argument("--no-svdlut", action="store_true", help="also write a version without the SVDLUT colour stage "
+                    "(with --no-face: one version with both off)")
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
@@ -75,7 +79,7 @@ def main():
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
     # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}((-blur|-noface)?-\d+\.png|-blur\.mp4|-noface\.mp4)")
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|-noface|-nosvdlut|-noface-nosvdlut)?(-\d+\.png|\.mp4)")
     for f in out.iterdir():
         if old.fullmatch(f.name):
             f.unlink()
@@ -86,8 +90,18 @@ def main():
         if not background.QNET.exists():
             sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
                      "calibrate` (bench's NPU build step) first, or leave --blur off")
-    looks = {"": None, **({"-blur": {"background": "blur"}} if a.blur else {}), **({"-noface": None} if a.no_face else {})}
-    runs = {k: chains.build_stages(chains.SHIPPED_CHAIN, look) for k, look in looks.items()}
+    # Variants: suffix -> (look, the chain sees faces, SVDLUT on). --no-face and --no-svdlut together make one variant.
+    plain = "-noface" * a.no_face + "-nosvdlut" * a.no_svdlut
+    variants = {"": (None, True, True), **({"-blur": ({"background": "blur"}, True, True)} if a.blur else {}),
+                **({plain: (None, not a.no_face, not a.no_svdlut)} if plain else {})}
+    runs, sees_face = {}, {}
+    for k, (look, face, svdlut) in variants.items():
+        stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
+        if not svdlut:
+            kept = [s for s in stages if not isinstance(s, chains.Model)]
+            assert len(kept) == len(stages) - 1, "the shipped chain should hold exactly one SVDLUT stage"
+            stages = kept
+        runs[k], sees_face[k] = stages, face
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
@@ -104,7 +118,7 @@ def main():
             tracker.settle()
             with_face += tracker.face is not None
             for k, stages in runs.items():
-                if k == "-noface":  # Liam (2026-12-16): no skin smoothing or face retouching; the chain sees no face
+                if not sees_face[k]:  # Liam (2026-12-16): no skin smoothing or face retouching; the chain sees no face
                     ctx = {"face": None, "slots": [None] * chains.FACE_SLOTS, "primary": None}
                 else:
                     ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
