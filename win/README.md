@@ -1,4 +1,4 @@
-# Windows tools: run recipes (Framework 13 Pro, Core Ultra X9)
+# Windows tools: run recipes (Core Ultra X7/X9 laptops; tested on the Framework 13 Pro, X9)
 
 | Section | Serves |
 |---|---|
