@@ -41,7 +41,7 @@ const ROOM: [f64; 5] = [0.45, 0.55, 0.669, 0.80, 1.0];
 /// FaceTone target (sRGB) by `face` step.
 const FACE: [f32; 5] = [0.40, 0.425, 0.45, 0.50, 0.55];
 /// Saturation by `color` step.
-const COLOR: [f32; 5] = [1.0, 1.1, 1.2, 1.3, 1.4];
+const COLOR: [f32; 5] = [0.8, 0.9, 1.0, 1.1, 1.2];
 /// Unsharp amount by `sharpness` step.
 const SHARPNESS: [f32; 5] = [0.0, 0.3, 0.6, 0.8, 1.0];
 /// The anchor never darkens by more than this factor (it cannot bind at the default target: p95 <= 1).
@@ -294,9 +294,9 @@ impl Look {
     pub fn params(&self) -> LookParams {
         let (room, face) = (at(&ROOM, self.room), at(&FACE, self.face));
         // A darker room must not dim the face: its largest gain grows with the anchor's darkening and with the face
-        // target (exactly 2.0 at the default look).
+        // target (exactly 1.4 at the default look).
         let lin = |v: f32| srgb_to_linear(v) as f64;
-        let face_max_gain = (2.0 * (ROOM[2] / room).max(1.0) * lin(face) / lin(FACE[2])).min(FACE_GAIN_CAP);
+        let face_max_gain = (1.4 * (ROOM[2] / room).max(1.0) * lin(face) / lin(FACE[2])).min(FACE_GAIN_CAP);
         LookParams {
             anchor_target: room,
             anchor_floor: ANCHOR_FLOOR,
@@ -767,7 +767,7 @@ mod tests {
         let face: Vec<f32> = (-2..=2).map(|s| p(0, s, 0, 0).face_target).collect();
         assert_eq!(face, [0.40, 0.425, 0.45, 0.50, 0.55]);
         let color: Vec<f32> = (-2..=2).map(|s| p(0, 0, s, 0).saturation).collect();
-        assert_eq!(color, [1.0, 1.1, 1.2, 1.3, 1.4]);
+        assert_eq!(color, [0.8, 0.9, 1.0, 1.1, 1.2]);
         let sharp: Vec<f32> = (-2..=2).map(|s| p(0, 0, 0, s).sharpen_amount).collect();
         assert_eq!(sharp, [0.0, 0.3, 0.6, 0.8, 1.0]);
         assert!((-2..=2).all(|s| p(s, s, s, s).anchor_floor == 0.4));
@@ -792,18 +792,18 @@ mod tests {
         assert!(gains(2).iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", gains(2));
     }
 
-    /// min(4, 2 * max(1, 0.669 / room) * lin(face) / lin(0.45)), spelled out in f64 from the sRGB definition.
+    /// min(4, 1.4 * max(1, 0.669 / room) * lin(face) / lin(0.45)), spelled out in f64 from the sRGB definition.
     fn max_gain(room: f64, face: f64) -> f64 {
         let lin = |v: f64| ((v + 0.055) / 1.055).powf(2.4);
-        (2.0 * (0.669 / room).max(1.0) * lin(face) / lin(0.45)).min(4.0)
+        (1.4 * (0.669 / room).max(1.0) * lin(face) / lin(0.45)).min(4.0)
     }
 
     #[test]
     fn a_darker_room_does_not_dim_the_face() {
         let gain = |room, face| Look { room, face, ..Look::default() }.params().face_max_gain;
-        assert_eq!(gain(0, 0), 2.0);
+        assert_eq!(gain(0, 0), 1.4);
         // A brighter room never lowers the gain below the face target's own (max(1, ...)).
-        assert!((gain(2, 0) - 2.0).abs() < 1e-12);
+        assert!((gain(2, 0) - 1.4).abs() < 1e-12);
         assert!(gain(-1, 0) > gain(0, 0) && gain(-2, 0) > gain(-1, 0));
         for (room, face) in [(-2, 0), (-1, -2), (0, 2), (-2, 1), (-2, 2), (1, -1)] {
             let (r, f) = (ROOM[(room + 2) as usize], FACE[(face + 2) as usize] as f64);
@@ -814,9 +814,9 @@ mod tests {
                 gain(room, face)
             );
         }
-        // The cap: the darkest room with the brightest face target.
-        assert_eq!(gain(-2, 2), 4.0);
+        // The cap of 4 is out of reach at 1.4: the darkest room with the brightest face target stays under it.
+        assert!(gain(-2, 2) < 4.0);
         // The value bench/chains.py look_params gives for room=-2, face=1 (the golden-look fixture).
-        assert!((gain(-2, 1) - 3.729472852041388).abs() < 1e-5);
+        assert!((gain(-2, 1) - 2.6106309964289716).abs() < 1e-5);
     }
 }

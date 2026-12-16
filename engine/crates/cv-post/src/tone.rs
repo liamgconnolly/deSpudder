@@ -65,6 +65,8 @@ struct MaskSlot {
 pub struct FaceTone {
     pipe: Pipeline,
     pre: Pipeline,
+    /// `pre` with the exposure and the face lift from the GPU state (facetone_state.comp).
+    state: Pipeline,
     blur: Pipeline,
     norm: Pipeline,
     slots: [MaskSlot; FACE_SLOTS],
@@ -97,12 +99,14 @@ impl FaceTone {
                 key: None,
             })
         };
-        // src, dst, the four masks; the chain's pass also the SVDLUT tables and the toe's histogram.
-        let mut binds = [Bind::StorageBuffer; 8];
+        // src, dst, the four masks; the chain's pass also the SVDLUT tables and the toe's histogram, and with the state
+        // the GPU state (post_state.glsl).
+        let mut binds = [Bind::StorageBuffer; 9];
         binds[..2].fill(Bind::StorageImage);
         Ok(FaceTone {
             pipe: gpu.pipeline(&spirv_words(shaders::FACETONE), &binds[..6], PUSH_BYTES)?,
-            pre: gpu.pipeline(&spirv_words(shaders::FACETONE_PRE), &binds, PUSH_BYTES)?,
+            pre: gpu.pipeline(&spirv_words(shaders::FACETONE_PRE), &binds[..8], PUSH_BYTES)?,
+            state: gpu.pipeline(&spirv_words(shaders::FACETONE_STATE), &binds, PUSH_BYTES)?,
             blur: gpu.pipeline(
                 &spirv_words(shaders::FACE_MASK_BLUR),
                 &[Bind::StorageBuffer, Bind::StorageBuffer, Bind::StorageBuffer],
@@ -245,6 +249,37 @@ impl FaceTone {
             push_u32(&self.push(lift, exposure)),
             [groups(self.w, 16), groups(self.h, 16), 1],
         );
+    }
+
+    /// `record_pre` with the exposure, the slots' log gains and which slots are lit from `state` (post_state.glsl),
+    /// written earlier in the same submission (`PostChain::submit`).
+    pub(crate) fn record_state<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        input: &'a Image,
+        tables: &'a SvdlutTables,
+        state: &'a Buffer,
+    ) {
+        let m = |i: usize| Res::Buffer(&self.slots[i].mask);
+        let res = [
+            Res::Image(input),
+            Res::Image(&self.out),
+            m(0),
+            m(1),
+            m(2),
+            m(3),
+            Res::Buffer(tables.buffer()),
+            Res::Buffer(self.toe_hist.buffer()),
+            Res::Buffer(state),
+        ];
+        // the push constants' gains, lit slots and exposure are not read
+        let push = self.push([None; FACE_SLOTS], 0.0);
+        cmd.dispatch(&self.state, &res, push_u32(&push), [groups(self.w, 16), groups(self.h, 16), 1]);
+    }
+
+    /// The toe's histogram, for the GPU state pass (`StatePass::record_toe`).
+    pub(crate) fn toe_hist(&self) -> &Hist {
+        &self.toe_hist
     }
 
     /// ShadowToe's black-point measurement of the last `record_pre`'s output (after the submission completed): the

@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The post-chain's CPU steps between its passes, on the GPU in one workgroup (`PostChain::submit`): the histogram
+// quantile (cv-gpu hist.rs `quantile`, numpy's linear method) and the `PostState` updates (lib.rs), in f32.
+// step 0, after the anchor's statistics: its p95 -> `exposure_step_with`. step 2, after step 0, once per measured
+// face slot: its face-core median times the exposure -> `face_step_with` (the slot's log gain, applied as is: a
+// measured face is not fading). step 1, after the tone pass: the toe's 0.5th percentile -> `toe_step`, b and b_eff.
+// The histogram read (binding 0) is cleared, as `Hist::take_quantile` does.
+
+layout(local_size_x = 256) in;
+
+const uint BINS = 8192u;
+const uint PER = BINS / 256u;   // bins per invocation
+
+layout(binding = 0, std430) buffer Hist { uint c[]; } hb;
+#define POST_STATE_BIND 1
+#include "post_state.glsl"
+
+layout(push_constant) uniform P {
+    uint step;
+    float anchor_target;   // the look's anchor
+    float anchor_floor;
+    uint slot;            // step 2: the face slot
+    float face_target;    // step 2: the look's face target in linear light (srgb_to_linear, f32)
+    float ln_max_gain;    // step 2: ln of the largest gain at this frame's fade (`face_max_gain_at`)
+} pc;
+
+shared uint part[256];
+shared float qv[2];
+
+// The (num / den)-quantile of the histogram (not empty), then it is cleared. The rank q (n - 1) is taken as an exact
+// fraction, so its two order statistics are the ones the host's f64 rank picks.
+float quantile(uint num, uint den) {
+    uint t = gl_LocalInvocationID.x;
+    uint i0 = t * PER;
+    uint s = 0u;
+    for (uint j = 0u; j < PER; j++) s += hb.c[i0 + j];
+    part[t] = s;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint v = t >= off ? part[t - off] : 0u;
+        barrier();
+        part[t] += v;
+        barrier();
+    }
+    uint n = part[255];
+    uint below = part[t] - s;
+    uint r = (n - 1u) * num;
+    uint k[2] = uint[2](r / den, min(r / den + uint(r % den != 0u), n - 1u));
+    for (uint j = 0u; j < PER; j++) {
+        uint i = i0 + j;
+        uint c = hb.c[i];
+        for (int q = 0; q < 2; q++) {
+            if (k[q] >= below && k[q] < below + c) {
+                // the bin's c samples evenly spread in the log domain: 2^((i + f) / 512 - 16)
+                float f = (float(k[q] - below) + 0.5) / float(c);
+                qv[q] = ldexp(exp2((float(i % 512u) + f) / 512.0), int(i / 512u) - 16);
+            }
+        }
+        below += c;
+        hb.c[i] = 0u;
+    }
+    barrier();
+    float v = qv[0] + float(r % den) / float(den) * (qv[1] - qv[0]);
+    barrier();   // part and qv are reused by the next call
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (pc.step == 1u) {
+        float pct = quantile(1u, 200u);
+        if (t != 0u) return;
+        float bp = st.has_bp != 0u ? 0.9 * st.bp + 0.1 * pct : pct;
+        st.bp = bp;
+        st.has_bp = 1u;
+        st.toe_pct = pct;
+        float b = min(bp, 0.24);
+        float d = 1.0 - b / 0.4;
+        st.b = b;
+        // b - 0.03 in two parts (0.03 = 0.03f + 6.7055225e-10): the toe starts where b is close to 0.03
+        st.b_eff = ((b - 0.03) - 6.7055225e-10) / (d * d);
+        return;
+    }
+    if (pc.step == 2u) {
+        float med = quantile(1u, 2u);
+        if (t != 0u) return;
+        med *= st.exposure;
+        // ln(clip(target / med, 1, max gain)), clipped in the log domain (ln is monotonic)
+        float g = min(max(log(pc.face_target / max(med, 1e-4)), 0.0), pc.ln_max_gain);
+        uint bit = 1u << pc.slot;
+        float lg = (st.has_log_gain & bit) != 0u ? 0.85 * st.log_gain[pc.slot] + 0.15 * g : g;
+        st.log_gain[pc.slot] = lg;
+        st.has_log_gain |= bit;
+        st.median[pc.slot] = med;
+        st.has_median |= bit;
+        st.lift[pc.slot] = lg;
+        st.lit |= bit;
+        return;
+    }
+    float p95 = quantile(19u, 20u);
+    if (t != 0u) return;
+    float k = min(max(pc.anchor_target / max(p95, 1e-4), pc.anchor_floor), 1.0);
+    if (st.has_exposure != 0u) k = 0.9 * st.exposure + 0.1 * k;
+    st.exposure = k;
+    st.has_exposure = 1u;
+    st.anchor_p95 = p95;
+}

@@ -484,7 +484,7 @@ class FaceTone:
 LOOK = {
     "room": (0.45, 0.55, 0.669, 0.80, 1.0),  # highlight anchor target: linear-luma p95, darken only (1.0 = off)
     "face": (0.40, 0.425, 0.45, 0.50, 0.55),  # FaceTone target, sRGB
-    "color": (1.0, 1.1, 1.2, 1.3, 1.4),  # saturation
+    "color": (0.8, 0.9, 1.0, 1.1, 1.2),  # saturation
     "sharpness": (0.0, 0.3, 0.6, 0.8, 1.0),  # unsharp amount
     "warmth": (-0.07, -0.035, 0.0, 0.035, 0.07),  # white-balance tilt t: linear gains (1 + t, 1, 1 - t), see look_params
     # noise reduction, (a_max, k, b) per step, see denoise_params; the shipped step is the middle one
@@ -533,12 +533,12 @@ def look_value(look, key):
 
 def look_params(look=None):
     """The resolved parameters of a look (what the engine hands cv-post). The face's largest gain follows the room
-    target, so a darker room does not dim the face: min(4, 2 * max(1, 0.669 / room) * lin(face) / lin(0.45)).
+    target, so a darker room does not dim the face: min(4, 1.4 * max(1, 0.669 / room) * lin(face) / lin(0.45)).
     `warmth_gains`: the linear (r, g, b) gains (1 + t, 1, 1 - t) normalised by LUMA . (r, g, b), so a neutral grey
     keeps its luma; exactly (1, 1, 1) at step 0, where MafTone skips the stage."""
     room, face, tilt = look_value(look, "room"), look_value(look, "face"), look_value(look, "warmth")
     lin = lambda v: float(to_lin(np.float32(v)))  # noqa: E731
-    max_gain = min(4.0, 2.0 * max(1.0, LOOK["room"][2] / room) * lin(face) / lin(LOOK["face"][2]))
+    max_gain = min(4.0, 1.4 * max(1.0, LOOK["room"][2] / room) * lin(face) / lin(LOOK["face"][2]))
     gains = [1.0, 1.0, 1.0]
     if tilt != 0.0:
         r, b = 1 + tilt, 1 - tilt
@@ -971,7 +971,7 @@ CHAINS = {  # name -> (camera configuration clip, stage factories, caption)
     "13_pp_unflat": ("tuned_flat", [AdaptiveDenoise, Unflatten, SVDLUT_SHIPPED, *POST],
                      "pre B: denoise + unflatten | SVDLUT c | post"),
     SHIPPED_CHAIN: ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, MafTone, ShadowToe, AdaptiveSharpen],
-                    "SVDLUT c | anchor | face-only lift | sat 1.2"),
+                    "SVDLUT c | anchor | face-only lift | sat 1.0"),
 }
 
 

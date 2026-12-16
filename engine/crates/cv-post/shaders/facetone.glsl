@@ -5,6 +5,8 @@
 // The input is the SVDLUT output (facetone.comp), or with FROM_PRE (facetone_pre.comp, the chain's pass) the pre-chain
 // output with the SVDLUT applied here (svdlut.glsl, the colour its image would hold); that pass also counts ShadowToe's
 // black-point histogram of its output, the samples and bins of LumaPercentile (luma_pct.comp): the luma at stride 8.
+// With FROM_STATE as well (facetone_state.comp), the exposure, the slots' log gains and the lit slots come from
+// post_state.comp earlier in the same submission.
 
 #include "common.glsl"
 
@@ -22,6 +24,23 @@ layout(binding = 5, std430) readonly buffer Mask3 { float m3[]; };
 #define SVDLUT_TABLES 6
 #include "svdlut.glsl"
 layout(binding = 7, std430) buffer ToeHist { uint toe_hist[HIST_BINS]; };
+#endif
+#ifdef FROM_STATE
+#define POST_STATE_BIND 8
+#include "post_state.glsl"
+#define EXPOSURE st.exposure
+#define LIT st.lit
+#define LG0 st.lift[0]
+#define LG1 st.lift[1]
+#define LG2 st.lift[2]
+#define LG3 st.lift[3]
+#else
+#define EXPOSURE pc.exposure
+#define LIT pc.lit
+#define LG0 pc.lg0
+#define LG1 pc.lg1
+#define LG2 pc.lg2
+#define LG3 pc.lg3
 #endif
 
 layout(push_constant) uniform P {
@@ -88,28 +107,28 @@ void main() {
     if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
 
 #ifdef FROM_PRE
-    vec3 lin = to_lin(svdlut(p, imageLoad(src, p).rgb, pc.w, pc.h)) * pc.exposure;
+    vec3 lin = to_lin(svdlut(p, imageLoad(src, p).rgb, pc.w, pc.h)) * EXPOSURE;
 #else
-    vec3 lin = to_lin(imageLoad(src, p).rgb) * pc.exposure;
+    vec3 lin = to_lin(imageLoad(src, p).rgb) * EXPOSURE;
 #endif
     // The face gain: exp(max over the lit slots of log_gain * mask). A lone face in slot 0 (the usual case) is the
     // expression the single-face shader always had, so its output is unchanged to the bit.
     float gain = 1.0;
-    if (pc.lit == 1u) {
-        gain = exp(pc.lg0 * mask0_at(p));
-    } else if (pc.lit != 0u) {
+    if (LIT == 1u) {
+        gain = exp(LG0 * mask0_at(p));
+    } else if (LIT != 0u) {
         float lift = -1e30;
-        if ((pc.lit & 1u) != 0u) lift = max(lift, pc.lg0 * mask0_at(p));
-        if ((pc.lit & 2u) != 0u) lift = max(lift, pc.lg1 * mask1_at(p));
-        if ((pc.lit & 4u) != 0u) lift = max(lift, pc.lg2 * mask2_at(p));
-        if ((pc.lit & 8u) != 0u) lift = max(lift, pc.lg3 * mask3_at(p));
+        if ((LIT & 1u) != 0u) lift = max(lift, LG0 * mask0_at(p));
+        if ((LIT & 2u) != 0u) lift = max(lift, LG1 * mask1_at(p));
+        if ((LIT & 4u) != 0u) lift = max(lift, LG2 * mask2_at(p));
+        if ((LIT & 8u) != 0u) lift = max(lift, LG3 * mask3_at(p));
         gain = exp(lift);
     }
     float l_in = dot(lin, LUMA);
     float l_out = l_in * gain;
     float sh = l_out > KNEE ? KNEE + (1.0 - KNEE) * (1.0 - exp(-(l_out - KNEE) / (1.0 - KNEE))) : l_out;
     float l_fin = max(min(l_out, sh), min(l_in, l_out));
-    vec3 lifted = pc.lit != 0u ? lin * (l_fin / max(l_in, 1e-5)) : lin;
+    vec3 lifted = LIT != 0u ? lin * (l_fin / max(l_in, 1e-5)) : lin;
     vec3 rgb = to_srgb(clamp(lifted, 0.0, 1.0) * vec3(pc.warm_r, pc.warm_g, pc.warm_b));
     float y = dot(rgb, vec3(0.299, 0.587, 0.114));
     float dr = rgb.r - y;

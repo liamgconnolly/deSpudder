@@ -1,8 +1,8 @@
-//! `PostChain::run`, `PostChain::run_packed` and `PostChain::set_look` make no Rust heap allocation per frame after
-//! warm-up, on every path: face present (with the mask rebuilt when the box moves) and absent, toe active, the look
-//! switching between two settings, each output (the image, YUYV and rgb24 packed by the last pass); and with a
-//! background on, both fills at every mask timing. A separate test binary, so the counting allocator sees only this
-//! test's thread.
+//! `PostChain::run`, `PostChain::run_packed`, `PostChain::submit` and `PostChain::set_look` make no Rust heap
+//! allocation per frame after warm-up, on every path: face present (with the mask rebuilt when the box moves) and
+//! absent, toe active, the look switching between two settings, each output (the image, YUYV and rgb24 packed by
+//! the last pass); and with a background on, both fills at every mask timing. A separate test binary, so the counting
+//! allocator sees only this test's thread.
 
 mod common;
 
@@ -106,16 +106,21 @@ fn steady_state_frames_do_not_allocate() {
             scene_p95: 0.8,
             background: None,
         };
+        // Every 4th frame is the one-submission path.
+        let fused = i % 4 == 3;
         let first = match i % 3 {
-            0 => chain.run(&gpu, &input, &p).unwrap().width() as u8,
-            1 => {
-                let out = PackOut::Yuyv(&mut yuyv);
-                chain.run_packed(&gpu, &input, &p, &out).unwrap();
-                out.packed()[0]
+            0 if fused => {
+                chain.submit(&gpu, &input, &p, None).unwrap();
+                chain.output().width() as u8
             }
-            _ => {
-                let out = PackOut::Rgb8(&mut rgb8);
-                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+            0 => chain.run(&gpu, &input, &p).unwrap().width() as u8,
+            k => {
+                let out = if k == 1 { PackOut::Yuyv(&mut yuyv) } else { PackOut::Rgb8(&mut rgb8) };
+                if fused {
+                    chain.submit(&gpu, &input, &p, Some(&out)).unwrap();
+                } else {
+                    chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                }
                 out.packed()[0]
             }
         };
@@ -123,7 +128,7 @@ fn steady_state_frames_do_not_allocate() {
         ran[0] |= chain.state().bp.is_some_and(ShadowToe::active);
         ran[1] |= chain.timings().face_mask > 0.0;
     };
-    // Warm-up: command slots and their scratch lists grow on first use; cover every path (every face pattern, the
+    // Warm-up: command slots and their scratch lists grow on first use; cover every path (both paths, every face pattern, the
     // look switches) a few times.
     for i in 0..60 {
         frame(i);

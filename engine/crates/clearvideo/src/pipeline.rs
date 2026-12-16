@@ -5,8 +5,8 @@
 //! YuNet on the 640×360 luma (every 2nd frame, 15 Hz: up to four faces, tracked in slots that hold their box between
 //! detections and through misses, one of them the AE primary); person segmentation while `background` is blur or
 //! image (every frame at the full rate, the detection frames at the light rate); palm and hand landmarks on the frames
-//! the hands tracker samples → `PostChain` with the tables, the faces in use and the pre-chain's sigma. One frame at a
-//! time on the calling thread; every buffer is created in `new`.
+//! the hands tracker samples → `PostChain::submit` (one GPU submission) with the tables, the faces in use and the
+//! pre-chain's sigma and scene p95. One frame at a time on the calling thread; every buffer is created in `new`.
 //!
 //! The mask: with `segmentation_timing = "previous"` a frame's alpha is uploaded first thing in the next frame's
 //! pre-chain submission, so the mask is one frame late; with "current" it is copied into the mask image in a small
@@ -614,7 +614,7 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
-        self.post.run_packed(gpu, pre.image, &params, out)
+        self.post.submit(gpu, pre.image, &params, Some(out))
     }
 }
 

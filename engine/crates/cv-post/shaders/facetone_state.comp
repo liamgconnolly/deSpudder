@@ -1,0 +1,7 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The chain's pass (facetone_pre.comp) with the exposure and the face lift from the GPU state (`PostChain::submit`).
+
+#define FROM_PRE
+#define FROM_STATE
+#include "facetone.glsl"

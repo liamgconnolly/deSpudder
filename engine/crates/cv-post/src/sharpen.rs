@@ -5,10 +5,10 @@
 use crate::compositor::{Backdrop, COMPOSITE_WORDS, Composite};
 use crate::opencv::{gaussian_kernel, gaussian_ksize};
 use crate::reactions::{Reaction, Reactions};
-use crate::toe::toe_push;
+use crate::toe::write_toe;
 use crate::{LookParams, check_size, shaders};
 use anyhow::{Result, ensure};
-use cv_gpu::{Bind, Cmd, Fmt, Gpu, Image, PackOut, Pipeline, Res, push_u32, spirv_words};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, PackOut, Pipeline, Res, push_u32, spirv_words};
 
 const BLUR_SIGMA: f64 = 1.2;
 /// Taps from the centre outwards; the shader's radius R = 5 (ksize 11 for sigma 1.2).
@@ -16,8 +16,9 @@ const RADIUS: usize = 5;
 /// The shader's tile, and the pixels one invocation writes along x.
 const TILE: u32 = 32;
 const RUN: u32 = 4;
-/// Push constants: w, h, thr, amount, the taps, the toe's b and b_eff.
-const PUSH_WORDS: usize = 4 + RADIUS + 1 + 2;
+/// Push constants: w, h, thr, amount, the taps. The toe's b and b_eff come from a buffer (toe.glsl `ToeState`), bound
+/// last.
+const PUSH_WORDS: usize = 4 + RADIUS + 1;
 
 /// One kind of final pass by output: the Rgba16f image, YUYV, rgb24.
 struct Outputs {
@@ -42,6 +43,8 @@ pub struct Sharpen {
     reactions: std::result::Result<ReactionOutputs, String>,
     taps: [f32; RADIUS + 1],
     out: Image,
+    /// `run`'s toe state.
+    toe: Buffer,
     /// Unsharp amount (push constant; `set_amount`).
     amount: f32,
     w: u32,
@@ -60,7 +63,7 @@ impl Sharpen {
             }
         });
         let pipe = |spirv: &[u8], out: Bind, composite: bool, reactions: bool| {
-            let mut binds = [Bind::StorageBuffer; 6];
+            let mut binds = [Bind::StorageBuffer; 7];
             binds[0] = Bind::StorageImage;
             binds[1] = out;
             let n = if composite {
@@ -70,7 +73,7 @@ impl Sharpen {
                 2
             };
             let words = PUSH_WORDS + if composite { COMPOSITE_WORDS } else { 0 };
-            gpu.pipeline(&spirv_words(spirv), &binds[..n + if reactions { 2 } else { 0 }], 4 * words as u32)
+            gpu.pipeline(&spirv_words(spirv), &binds[..n + if reactions { 2 } else { 0 } + 1], 4 * words as u32)
         };
         let outputs = |[image, yuyv, rgb8]: [&[u8]; 3], composite: bool, reactions: bool| -> Result<Outputs> {
             Ok(Outputs {
@@ -103,6 +106,7 @@ impl Sharpen {
             reactions,
             taps,
             out: gpu.image(w, h, Fmt::Rgba16f)?,
+            toe: gpu.buffer(8, Mem::Upload)?,
             amount: LookParams::default().sharpen_amount,
             w,
             h,
@@ -131,13 +135,15 @@ impl Sharpen {
         self.amount = amount;
     }
 
-    /// The toe for `b` and the sharpen of `input` into `out`'s buffer, or the image `output` with None; with
-    /// `composite`, composited over the background. `out` must be of this size (`check_out`).
+    /// The toe for the `b`, `b_eff` in `toe` (toe.glsl `ToeState`) and the sharpen of `input` into `out`'s buffer, or
+    /// the image `output` with None; with `composite`, composited over the background. `out` must be of this size
+    /// (`check_out`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
         input: &'a Image,
-        b: f32,
+        toe: &'a Buffer,
         sigma: f32,
         out: Option<&'a PackOut<'_>>,
         composite: Option<&Composite<'a>>,
@@ -148,7 +154,6 @@ impl Sharpen {
         for (p, k) in push[4..].iter_mut().zip(self.taps) {
             *p = k.to_bits();
         }
-        push[4 + RADIUS + 1..PUSH_WORDS].copy_from_slice(&toe_push(b));
         let reaction = self.reactions.as_ref().ok().filter(|r| r.stage.active);
         let mode = match composite.map(|c| &c.backdrop) {
             None => 0,
@@ -166,9 +171,12 @@ impl Sharpen {
         };
         let groups = [self.w.div_ceil(TILE), self.h.div_ceil(TILE), 1];
         match (composite, reaction) {
-            (None, None) => cmd.dispatch(pipe, &[Res::Image(input), dst], push_u32(&push[..PUSH_WORDS]), groups),
+            (None, None) => {
+                cmd.dispatch(pipe, &[Res::Image(input), dst, Res::Buffer(toe)], push_u32(&push[..PUSH_WORDS]), groups)
+            }
             (None, Some(r)) => {
-                let res = [Res::Image(input), dst, Res::Buffer(&r.stage.frame), Res::Buffer(&r.stage.atlas)];
+                let res =
+                    [Res::Image(input), dst, Res::Buffer(&r.stage.frame), Res::Buffer(&r.stage.atlas), Res::Buffer(toe)];
                 cmd.dispatch(pipe, &res, push_u32(&push[..PUSH_WORDS]), groups);
             }
             (Some(c), r) => {
@@ -177,7 +185,7 @@ impl Sharpen {
                 match r {
                     None => cmd.dispatch(
                         pipe,
-                        &[Res::Image(input), dst, Res::Image(c.coef), Res::Image(backdrop)],
+                        &[Res::Image(input), dst, Res::Image(c.coef), Res::Image(backdrop), Res::Buffer(toe)],
                         push_u32(&push),
                         groups,
                     ),
@@ -190,6 +198,7 @@ impl Sharpen {
                             Res::Image(backdrop),
                             Res::Buffer(&r.stage.frame),
                             Res::Buffer(&r.stage.atlas),
+                            Res::Buffer(toe),
                         ],
                         push_u32(&push),
                         groups,
@@ -214,8 +223,9 @@ impl Sharpen {
         if let Some(o) = out {
             self.check_out(o)?;
         }
+        write_toe(self.toe.mapped_mut(), b);
         let mut cmd = gpu.begin()?;
-        self.record(&mut cmd, input, b, sigma, out, None);
+        self.record(&mut cmd, input, &self.toe, sigma, out, None);
         cmd.submit_wait()?;
         Ok(())
     }
