@@ -328,6 +328,16 @@ from vcamsrc.log, the run JSON and consume's JSON:
 opened on the app's device too); only the misc flags do. "stream stopped" reports how many samples went out before the
 GPU copy was known done (the wait is bounded at 10 ms).
 
+To find where a latency tail comes from, read three places. `vcamctl run`'s JSON gives `arrival_to_ring_median_ms`
+and `_p99_ms`: webcam frame arrival to its write into the ring, including the wait for the engine's 30 fps tick.
+"stream stopped" gives median, p99 and max from that same engine stamp to the sample being queued on the source's event
+queue, so it also holds the ring time, the time until Frame Server's next request and the GPU copy with its bounded wait.
+consume's JSON splits its own tail: over the frames at or above `engine_to_app_p99_ms`, `tail_queued_ms` is the mean
+time a frame waited for consume to ask for it and `tail_stack_ms` the mean rest (source plus Frame Server plus MF), and
+the two add up to those frames' latency; `app_work_p99_ms` is consume's own time from a frame's arrival to its next
+ReadSample call. The stop line covers every sample of the session and consume only its own frames, so compare them as
+distributions. Use `--frames 1800` or more for tail work: with 300 frames, p99 is the third-largest value.
+
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
 
