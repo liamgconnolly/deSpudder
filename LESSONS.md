@@ -15,3 +15,4 @@ there; read it too.
 - Liam's laptop runs Windows; upstream is Linux only. Plan for Windows first (2026-12-15).
 - Test on the real laptop and webcam, not in simulation (Liam, 2026-12-15).
 - A run recipe sent outside the README must name every option a tool defaults differently from the plan: `mftool intervals` defaulted to MJPG, exited 1 at once on this NV12-only webcam, and the first P1 power run was wasted (2026-12-15). Check exit codes after every device run.
+- Windows lists an MF virtual camera as "<name> (Windows Virtual Camera)", not by the name given to MFCreateVirtualCamera; an exact-name lookup found nothing and Stage 0b stopped at its first step (2026-12-16). Match by prefix and print what was seen on a miss. IMFVirtualCamera::AddProperty was refused (Access denied) for a Session/CurrentUser camera; its attributes do reach the source.
