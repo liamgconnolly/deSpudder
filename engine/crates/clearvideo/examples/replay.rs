@@ -18,6 +18,12 @@ use std::path::PathBuf;
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [input, output] = &args[..] else { bail!("usage: replay <input.rgb> <output.rgb>") };
+    // The output is processed webcam frames: it stays in the fixture cache (the private data folder on Windows).
+    let cache = cv_gpu::cache_dir().canonicalize().context("the fixture cache does not exist")?;
+    let dir = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if !dir.canonicalize().with_context(|| format!("{}", dir.display()))?.starts_with(&cache) {
+        bail!("{}: the output must be under {} (webcam frames stay there)", output.display(), cache.display());
+    }
     let gpu = Gpu::new()?;
     let mut pipe = Pipeline::new(&gpu, true)?;
     pipe.set_look(&Look::default()); // never the user's look.toml: a replay is the same whatever the tray last wrote

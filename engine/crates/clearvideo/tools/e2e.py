@@ -41,6 +41,8 @@ CHECKPOINTS = 10  # per take
 TRACKED_SHARE = 0.9  # of the frames in a steady interval that must show the expected number of tracked faces
 LG_STEP = 0.03  # largest frame-to-frame change of a tracked face's log gain in a steady interval (the EMA's steps stay
 # under 0.01 there; a lift switching on or off steps by 0.05 or more)
+FACE_SHARE, FACE_IOU = 0.9, 0.5  # golden face frames (after WARM) where the engine has a box, and their median IoU
+WARM = 5  # frames before the face and NPU checks start (detection runs every other frame; tables lag by one)
 SWITCH_FRAMES = 6  # the engine's primary switch against the golden's (the NPU's boxes shift when the 2 s clock starts)
 
 
@@ -50,12 +52,14 @@ def checks(m, ref):
     if "face_luma" in ref:
         out.append(("face luma", m.get("face_luma"), ref["face_luma"], "+-3 DN",
                     m.get("face_luma") is not None and abs(m["face_luma"] - ref["face_luma"]) <= 3))
-    p1, rp1 = m["p1_p50_p99"][0], ref["p1_p50_p99"][0]
-    out.append(("p1", p1, rp1, "+-3", abs(p1 - rp1) <= 3))
+    for k, name in enumerate(("p1", "p50", "p99")):
+        v, rv = m["p1_p50_p99"][k], ref["p1_p50_p99"][k]
+        out.append((name, v, rv, "+-3", abs(v - rv) <= 3))
     out.append(("clipped %", m["clipped_hi_pct"], ref["clipped_hi_pct"], "<= golden + 0.5",
                 m["clipped_hi_pct"] <= ref["clipped_hi_pct"] + 0.5))
-    out.append(("noise DN", m["temporal_noise_dn"], ref["temporal_noise_dn"], "<= 1.2x",
-                m["temporal_noise_dn"] <= 1.2 * ref["temporal_noise_dn"]))
+    # both ways: less noise than the reference is over-smoothing, not a win
+    out.append(("noise DN", m["temporal_noise_dn"], ref["temporal_noise_dn"], "0.8-1.2x",
+                0.8 * ref["temporal_noise_dn"] <= m["temporal_noise_dn"] <= 1.2 * ref["temporal_noise_dn"]))
     return out
 
 
@@ -113,6 +117,40 @@ def boundary_face(ev, i, box):
     return None, FACE_DN
 
 
+def iou(a, b):
+    ix = max(0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    return inter / (a[2] * a[3] + b[2] * b[3] - inter)
+
+
+def engine_vs_golden(g, out, take, rows):
+    """The engine's own face box against the golden's (presence and IoU), the NPU tables fresh on every frame after
+    WARM, and PSNR against the golden's final image at its spatial frames (reported, no limit yet: not calibrated)."""
+    recs = [json.loads(line) for line in out.with_suffix(".jsonl").read_text().splitlines()]
+    ok = True
+    late = range(WARM, min(g.n, len(recs)))
+    stale = [i for i in late if not recs[i].get("npu_ok", False)]
+    rows.append((take, "npu_ok after warm-up", f"{len(stale)} stale", "", "none", not stale))
+    ok &= not stale
+    want = [i for i in late if g.face(i) is not None]
+    if want:
+        got = [i for i in want if recs[i].get("face")]
+        ious = sorted(iou(recs[i]["face"], g.face(i)) for i in got)
+        med = ious[len(ious) // 2] if ious else 0.0
+        share = len(got) / len(want)
+        rows.append((take, "frames with the engine's face box", f"{len(got)}/{len(want)}", "", f">= {FACE_SHARE:.0%}",
+                     share >= FACE_SHARE))
+        rows.append((take, "face box IoU vs golden (median)", round(med, 3), "", f">= {FACE_IOU}", med >= FACE_IOU))
+        ok &= share >= FACE_SHARE and med >= FACE_IOU
+    for i in g.spatial_frames:
+        if i < len(recs) and f"f{i:02d}/final" in g:
+            ref = np.clip(np.asarray(g.spatial(i, "final"), np.float32), 0, 1)
+            p = golden.psnr(frame_at(out, i).astype(np.float32) / 255, ref)
+            rows.append((take, f"frame {i}: PSNR vs golden final", f"{p:.1f} dB", "", "report", True))
+    return ok
+
+
 def run_take(binary, take, tmp, rows, ok):
     g = golden.load(take)
     if "input" not in g.meta:
@@ -125,6 +163,7 @@ def run_take(binary, take, tmp, rows, ok):
         rows.append((take, name, v, r, limit, passed))
         ok &= passed
     del frames
+    ok &= engine_vs_golden(g, out, take, rows)
     # every reference face, at the steady frames
     worst, n_faces, edge = 0.0, 0, {}
     ev = g.meta.get("events")

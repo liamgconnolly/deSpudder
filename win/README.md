@@ -164,8 +164,19 @@ names. Webcam data: everything below stays in `$D` (the fixtures go to `$D\bench
                                                # head until 30 s, then anything (43 s)
 
 An earlier `empty` or `dark` from the H3/H4 recipes above can be reused only if it matches: `dark` needs the 1300
-frames and the still-then-moving script. Then, from the repo root (needs `win\fetch_models.py` and
-`win\export_svdlut.py` done; about 8 minutes per take):
+frames and the still-then-moving script. Start times are taken by arrival time (the camera slows in the dark), and
+index.json records the frame and second each fixture starts at.
+
+Once per shell, from the repo root (the engine's NPU nets need the prepared models, the heads file and OpenVINO's C
+library on PATH, as for H1 above):
+
+       $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"; $env:OPENVINO_TELEMETRY_OPTOUT = "1"
+       $env:PATH = "$D\venv-r1\Lib\site-packages\openvino\libs;$env:PATH"     # this shell only
+       uv run --project win python win\fetch_models.py; uv run --project win python win\export_svdlut.py   # once
+       uv run --project win python win\prep_models.py                                                     # once
+       $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared
+
+Then (about 8 minutes per take):
 
        uv run --project win python bench\golden.py                    # the four takes' fixtures
        uv run --project win python bench\golden.py --check
@@ -185,7 +196,7 @@ stores that input beside the fixtures, so bench and the engine see the same pixe
        cargo test --release -p cv-post --test background                     # still and dark (multi-synth-a skipped)
        cargo test --release -p cv-npu      # its golden checks also need CV_NPU_OPENVINO and CV_NPU_REF (see its tests)
        cargo test --release -p clearvideo --test look_golden
-       cargo build --release --example replay
+       cargo build --release --example replay                # writes its output only under the fixture cache
        uv run --project win python engine\crates\clearvideo\tools\e2e.py     # (repo root) whole pipeline vs bench
 
 Not covered yet: the synthetic multi-face takes (`bench\multiface_synth.py` needs more source takes), the gesture

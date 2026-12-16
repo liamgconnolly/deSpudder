@@ -30,7 +30,7 @@ fn pre_chain_on_takes() {
     let mut face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
     let mut rgb8 = Rgb8Out::new(&gpu, W, H).unwrap();
     let mut failures = Vec::new();
-    // The three takes under the shipped denoise, then the denoise look fixtures under the numbers they were rendered
+    // The four takes under the shipped denoise, then the denoise look fixtures under the numbers they were rendered
     // with (20 frames, so the calibration after frame 10 is compared too).
     let mut cases: Vec<(String, Golden, DenoiseParams)> =
         TAKES.iter().map(|t| (t.to_string(), golden(t), DenoiseParams::default())).collect();

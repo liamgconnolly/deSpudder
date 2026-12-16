@@ -250,6 +250,8 @@ MULTI_SPATIAL = ("pre", "final")
 CLIP, START, FRAMES = "tuned_flat", 60, 60  # START: past the exposure settling of an NV12 take (win/README.md)
 # The dark take is rendered from the middle of its still segment (it is still 0-15 s; the head moves 15-30 s), source frames 300-359
 # (10-12 s): its first seconds hold the camera's exposure settling. Every other take starts at START.
+# NV12 takes: these are 30 fps frame numbers, turned into the take's own frame at that arrival time (index.json
+# `start`, `start_s`), since the camera runs slower in the dark.
 STARTS = {DARK: 300}
 SPATIAL_FIXED = (0, 1, 10)
 W, H = 1920, 1080
@@ -718,10 +720,15 @@ def _source(take, start, n, d):
             sys.exit(f"{nv12}: {meta['width']}x{meta['height']}, the chain expects {W}x{H}")
         if any(a.startswith("(WARNING") for a in meta["assumed"]):
             sys.exit(f"{nv12}: the take's range is in doubt ({'; '.join(meta['assumed'])})")
+        # start is in 30 fps frames; the camera slows in the dark (23.8 fps on the laptop), so find that time instead
+        start = int(np.searchsorted(np.asarray(meta["qpc_ns"]), start / 30 * 1e9))
         frames = np.stack([f for _, _, f in bw.take_frames(nv12, start, start + n)])
+        if len(frames) < n:
+            sys.exit(f"{nv12}: {len(frames)} frames from frame {start}, {n} wanted: record a longer take")
         bw.private(d)
         (d / f"{take}.rgb").write_bytes(frames.tobytes())
-        return frames, {"source": "nv12", "input": f"{take}.rgb", "assumed": meta["assumed"]}
+        return frames, {"source": "nv12", "input": f"{take}.rgb", "assumed": meta["assumed"], "start": start,
+                        "start_s": round(float(meta["qpc_ns"][start]) / 1e9, 3)}
     src = CLIPS / take / f"{CLIP}.mkv"
     frames = chains.read_frames(src, start, n)
     sizes = _write_mjpeg(src, start, frames, d / f"{take}.mjpeg")
@@ -741,7 +748,7 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
     frames, source = _source(take, start, frames_wanted, d)
     n = len(frames)
     assert n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {start}"
-    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, **source, "start": start, "frames": n, "width": W, "height": H,
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "start": start, **source, "frames": n, "width": W, "height": H,
             "complete": False}
     if look is not None:
         meta["look"] = {"steps": look, "params": chains.look_params(look), "denoise": chains.denoise_params(look)}
@@ -1005,7 +1012,7 @@ def render_background(take, root=GOLDEN_BG, force=False):
             d_ = np.abs(arrays["out_blur0"].astype(np.float64) - stage_out[k])
             stage_diff[k] = {"max": float(d_.max()), "p99.9": float(np.percentile(d_, 99.9))}
             assert stage_diff[k]["p99.9"] < 0.01, (k, stage_diff[k])
-    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, **source, "start": start, "frames": n, "width": W,
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "start": start, **source, "frames": n, "width": W,
             "height": H, "spatial_frames": spatial,
             "background": {
                 "constants": {k: getattr(bg, k) for k in ("SEG_W", "SEG_H", "FLOW_W", "FLOW_H", "LO", "EMA_A", "GF_R",
