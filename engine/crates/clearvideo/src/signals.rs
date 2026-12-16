@@ -1,7 +1,7 @@
 //! SIGINT/SIGTERM/SIGHUP delivery for `run`, so the idle wait can block without a timeout.
 //!
 //! cv-camera's handlers set the shutdown flag and interrupt the blocking call they land in. `run` blocks the signals
-//! before it creates any thread (threads inherit the mask, so Mesa's and XRT's never take them), opens SIGINT and
+//! before it creates any thread (threads inherit the mask, so Mesa's and OpenVINO's never take them), opens SIGINT and
 //! SIGTERM while it streams (the camera's waits return EINTR) and waits for demand in `ppoll` with all three open: the
 //! mask swap is atomic there, so a signal cannot slip in between a check and the wait.
 //!

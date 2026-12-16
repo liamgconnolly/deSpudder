@@ -5,11 +5,12 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "ResNet-18 backbone on the XDNA2 NPU (dlopened host shim) and the SVDLUT heads, EMA and table folding on the CPU"
+description = "The five nets through OpenVINO (Intel NPU), their float decoders, and the SVDLUT heads, EMA and table folding on the CPU"
 
 [dependencies]
 anyhow.workspace = true
-libloading.workspace = true
+openvino = { version = "0.11.2", features = ["runtime-linking"] }
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+openvino-sys = { version = "0.11.2", features = ["runtime-linking"] }

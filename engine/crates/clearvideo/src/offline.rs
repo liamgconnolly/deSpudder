@@ -4,8 +4,8 @@
 //! The input is one continuous take from a fresh state: a packet `run --record` dropped (`record_dropped`), a camera
 //! reopen or a new streaming session inside a clip is just the next frame here, so the replay's frame count is the
 //! recording's (received − record_dropped) and its stage state runs on across those boundaries. The look's
-//! background is in force from the first frame (its picture loaded, the segmentation handle open), so a replay does
-//! not depend on how fast those were.
+//! background is in force from the first frame (its picture loaded), so a replay does not depend on how fast that
+//! was.
 
 use crate::face::frame_ns;
 use crate::look::Look;
@@ -52,13 +52,12 @@ pub fn offline(
     let mut out = BufWriter::with_capacity(1 << 20, create(output)?);
     let mut json = BufWriter::new(create(&json_path)?);
     for (i, jpeg) in jpegs.iter().enumerate() {
-        off.frame_inner(&gpu, i, jpeg, &mut out, &mut json, i + 1 == jpegs.len())
-            .with_context(|| format!("frame {i}"))?;
+        off.frame(&gpu, i, jpeg, &mut out, &mut json).with_context(|| format!("frame {i}"))?;
         if let Some(dir) = dump_hands {
-            dump_hand_frame(&gpu, i, &off.pipe, dir)?;
+            dump_hand_frame(&gpu, i, &mut off.pipe, dir)?;
         }
         if let Some(d) = &mut dump {
-            d.frame(&gpu, i, &off.pipe).with_context(|| format!("dumping frame {i}"))?;
+            d.frame(&gpu, i, &mut off.pipe).with_context(|| format!("dumping frame {i}"))?;
         }
     }
     for (w, p) in [(out, output), (json, json_path.as_path())] {
@@ -102,24 +101,9 @@ impl Offline {
         rgb: &mut impl Write,
         json: &mut impl Write,
     ) -> Result<()> {
-        self.frame_inner(gpu, index, jpeg, rgb, json, false)
-    }
-
-    fn frame_inner(
-        &mut self,
-        gpu: &Gpu,
-        index: usize,
-        jpeg: &[u8],
-        rgb: &mut impl Write,
-        json: &mut impl Write,
-        finish: bool,
-    ) -> Result<()> {
         let start = std::time::Instant::now();
         let out = PackOut::Rgb8(&mut self.rgb);
         rgb.write_all(self.pipe.process(gpu, jpeg, frame_ns(index as u64), out).map_err(|e| e.into_inner())?)?;
-        if finish {
-            self.pipe.finish_hands()?;
-        }
         let processing_ms = start.elapsed().as_secs_f64() * 1e3;
         write!(
             json,
@@ -132,7 +116,7 @@ impl Offline {
     }
 }
 
-fn dump_hand_frame(gpu: &Gpu, index: usize, pipe: &Pipeline, dir: &Path) -> Result<()> {
+fn dump_hand_frame(gpu: &Gpu, index: usize, pipe: &mut Pipeline, dir: &Path) -> Result<()> {
     let Some(h) = pipe.scalars().and_then(|s| s.hands).filter(|h| h.sampled) else { return Ok(()) };
     let plan = h.plan.expect("sampled frame has a plan");
     let pre = download_rgb(gpu, pipe.pre_output().expect("hands need enhancement"))?;
@@ -151,8 +135,8 @@ fn dump_hand_frame(gpu: &Gpu, index: usize, pipe: &Pipeline, dir: &Path) -> Resu
 }
 
 /// `offline --dump-seg DIR`: the engine's person-segmentation data of the first `frames` frames, to check them against
-/// `cv2.resize` and the integer oracle (`npu/longpipe.py` `QNet`). In `DIR`, by frame number N:
-/// - `input_NNNNNN.rgbx`: the network input frame N's pre submission B wrote (512x320 RGBX, 655,360 bytes), on the
+/// `cv2.resize` and the fp32 Longpipe (`bench/background.Oracle`). In `DIR`, by frame number N:
+/// - `input_NNNNNN.rgbx`: the network input frame N's pre-chain wrote (512x320 RGBX, 655,360 bytes), on the
 ///   frames that segment;
 /// - `pre_NNNNNN.rgb`: frame N's pre-chain output, the input pass's source, as rgb24 1920x1080 of
 ///   `trunc(clip(v, 0, 1) * 255 + 0.5)` (the pass's u8 values), on the same frames;
@@ -176,7 +160,7 @@ impl SegDump {
     }
 
     /// After frame `index`: its input and pre-chain output if it segmented, and a mask it uploaded.
-    pub fn frame(&mut self, gpu: &Gpu, index: usize, pipe: &Pipeline) -> Result<()> {
+    pub fn frame(&mut self, gpu: &Gpu, index: usize, pipe: &mut Pipeline) -> Result<()> {
         let write = |name: String, bytes: &[u8]| {
             let path = self.dir.join(name);
             std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))

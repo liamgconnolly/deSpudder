@@ -1,23 +1,32 @@
-//! The NPU side of ClearVideo and the CPU half of SVDLUT.
+//! The nets of the engine through OpenVINO (the Intel NPU), and the CPU half of SVDLUT.
 //!
-//! - [`Npu`]: the resident NPU design (ResNet-18 backbone of SVDLUT PPR10K-a, YuNet face detection) through the host shim
-//!   `libcv_video_npu.so`: the package's build in `/usr/lib/clearvideo/npu`, or, overriding it, a user's that
-//!   `build-npu.sh` installs in a versioned directory behind the `~/.local/lib/clearvideo/npu` symlink. A process pins
-//!   one version (a lease the garbage collection respects); the shim is dlopened once from it and never unloaded.
-//! - [`Seg`]: person segmentation (Longpipe medium) on a hardware context of its own, through the same shim's
-//!   optional entry points ([`Npu::seg_lib`]), opened only while a background mode is on.
+//! - [`Nets`]: YuNet face detection, the SVDLUT backbone (ResNet-18 of PPR10K), Longpipe person segmentation and the
+//!   MediaPipe palm detector and hand landmarks, compiled from the prepared models of `win/prep_models.py`
+//!   ([`models_dir`]); [`Nets::run`] runs the nets due on a frame together and decodes their outputs in float, as
+//!   `bench/` does.
 //! - [`Svdlut`]: the SVDLUT heads on the 512 backbone features, the rank-8 SVD LUT reconstruction, the
 //!   parameter EMA and the folding into the tables `cv-post`'s `SvdlutApply` reads, exactly as
 //!   `bench/enhance_lut.py` (`SVDLUT._predict`, `Enhancer._smooth`, the top of `SVDLUT._transform`).
 
-mod hands;
-mod npu;
-mod seg;
+mod face;
+mod nets;
 mod svdlut;
 
-pub use hands::{
-    HANDS_FILES, Hands, HandsLib, LANDMARK_INPUT_BYTES, LandmarkOutput, PALM_ANCHORS, PALM_BOX_VALUES, PALM_INPUT_BYTES,
+use std::path::PathBuf;
+
+pub use face::{FACE_LUMA_LEN, Face, Faces, MAX_FACES, decode as decode_faces};
+pub use nets::{
+    Inputs, LANDMARK_INPUT_BYTES, LandmarkOutput, Nets, Outputs, PALM_ANCHORS, PALM_INPUT_BYTES, SEG_ALPHA_BYTES,
+    SEG_H, SEG_IN_ROW, SEG_W, decode_alpha,
 };
-pub use npu::{FACE_HEADS_LEN, FACE_LUMA_LEN, Face, Faces, HEAD_OFFSETS, MAX_FACES, Npu, install_dir};
-pub use seg::{SEG_ALPHA_BYTES, SEG_FILES, SEG_H, SEG_IN_ROW, SEG_W, Seg, SegLib};
 pub use svdlut::{FEATURES, GTAB_LEN, HEADS_FILE, LTAB_LEN, Params, Svdlut};
+
+/// The prepared models (`manifest.json`) and `svdlut_heads.bin`: `<data>/models/prepared`, `<data>` being
+/// `$DESPUDDER_DATA`, else `~/Projects/deSpudder` (`%USERPROFILE%` on Windows), as `win/fetch_models.py` has it.
+pub fn models_dir() -> PathBuf {
+    let data = std::env::var_os("DESPUDDER_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+        PathBuf::from(home).join("Projects").join("deSpudder")
+    });
+    data.join("models").join("prepared")
+}

@@ -210,6 +210,30 @@ fewer nets than asked is never measured. An unreadable NPU_TILES only warns (jud
 measured window for lining up the power log; the power figure's 30 s drop counts from LOOP START, and the JSON's
 `over_20ms_after_30s` drops the same 30 s. Undo: delete the cache folders.
 
+### 8-bit inputs and YuNet size (efficiency spec fixes 3 and 4)
+
+`prep_models.py` writes prepared copies of the five nets into `$D\models\prepared` (uint8 NHWC input; the cast, the
+/255 where the net takes 0-1, and the NHWC -> NCHW transpose are in the graph; YuNet takes one luma channel, in three
+sizes rows x cols 640x640, 384x640 and 192x320) with `manifest.json` (source and output sha256, input shape, layout,
+range). `test_prep_models.py` checks them against the sources on the CPU at f32 (exit 0 = every gate passes). Then
+ovbench times them: `--variant u8` loads the prepared files, `--yunet-rows 640|384|192` picks YuNet's size (u8 only),
+`--tensor request` writes the input into the request's own tensor instead of setting one of ours (`own`, the default).
+All three are recorded in the JSON; each setting compiles into its own cache folder.
+
+       uv run --project win python win\prep_models.py          # after fetch_models.py and export_svdlut.py
+       uv run --project win python win\test_prep_models.py
+       $env:PATH = "$(Split-Path $ov);$env:PATH"   # as above, if this is a new shell
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU                                   # f32, own tensor (R1's run)
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --tensor request                  # f32, request's tensor
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request     # u8, request's tensor
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request --nets yunet --yunet-rows 384
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request --nets yunet --yunet-rows 192
+
+h2 takes the same flags; with `--variant u8` it reads `<inputs>\<net>.u8.bin` (raw bytes in the prepared input's shape)
+if present, else random bytes (ov_h1h2.py dumps only the f32 `<net>.bin`). The 384 and 192 YuNet sizes change the
+model: adopt one only after the face-agreement check on the recordings. Undo: delete `$D\models\prepared` (and the
+cache folders, as above).
+
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:

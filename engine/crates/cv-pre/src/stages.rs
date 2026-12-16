@@ -779,7 +779,7 @@ fn area_taps(ssize: u32, dsize: u32) -> Result<Vec<(u32, Vec<f32>)>> {
 /// The person-segmentation input from the unclipped pre-chain output (1920x1080 Rgba16f): OpenCV INTER_AREA to
 /// 512x320 (`cv2.resize`, area average with fractional edge weights) of its u8 values `trunc(clip(v, 0, 1) * 255 +
 /// 0.5)`, byte-identical to cv2 on the same u8 image, as RGBX (X = 255) rows of 2048 bytes straight into a
-/// host-readable buffer (the shim's `cvv_seg` input at its tightest pitch).
+/// host-readable buffer (`cv_npu::Nets` drops X as it writes the net's input).
 pub struct SegInput {
     pipe: Pipeline,
     /// `seg_input.comp`'s tap table (the 512 output columns, then the 320 output rows).

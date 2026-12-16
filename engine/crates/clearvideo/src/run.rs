@@ -79,7 +79,7 @@ impl Control {
 
 pub fn run(cfg: &Config, stats: Option<&Path>, record: Option<&Path>) -> Result<()> {
     install_signal_handlers();
-    // Before any thread exists (Vulkan, XRT): they inherit the blocked mask.
+    // Before any thread exists (Vulkan, OpenVINO): they inherit the blocked mask.
     let signals = Signals::block();
     let mut ctl = Control {
         looks: LookFile::new(Look::default_path()),
@@ -136,11 +136,8 @@ fn serve(
              systemd unit must not set NoNewPrivileges"
         );
     }
-    if let Some(dir) = pipe.npu_dir() {
-        eprintln!(
-            "clearvideo: NPU design {} (a newer ./build-npu.sh install is used from the next restart)",
-            dir.display()
-        );
+    if let Some(dir) = pipe.models_dir() {
+        eprintln!("clearvideo: nets from {} (newer prepared models are used from the next restart)", dir.display());
     }
     if let Some(c) = &clip {
         eprintln!("clearvideo: recording the camera packets to {}", c.path().display());
@@ -148,11 +145,11 @@ fn serve(
     let mut e = Engine { gpu, pipe, yuyv, sink, rec, clip };
     ctl.state.set(State::Idle);
     // Before READY=1: the tray reads an active unit without the `background` file as an engine without background
-    // support (whether this build has it was decided when the pipeline loaded the NPU shim, above).
+    // support.
     ctl.background.set(e.pipe.background_state());
     ctl.reactions.set(e.pipe.reactions_state());
-    // Everything the unit's `active` promises is up: GPU, pipeline (NPU open), loopback, and (long since) the SIGHUP
-    // hold. Init failures never get here: the process exits non-zero without READY=1 and systemd fails the start.
+    // Everything the unit's `active` promises is up: GPU, pipeline (nets compiled), loopback, and (long since) the
+    // SIGHUP hold. Init failures never get here: the process exits non-zero without READY=1 and systemd fails the start.
     notify::ready();
     while !shutdown_requested() {
         // A SIGHUP that landed anywhere else (init, the end of a session) is taken here; one that lands in the wait
@@ -197,7 +194,7 @@ fn stream(e: &mut Engine, cfg: &Config, signals: &Signals, ctl: &mut Control) ->
         eprintln!("clearvideo: cannot write the black end-of-session frame: {err}");
     }
     drop(cam);
-    // The stage state starts over and the segmentation handle closes until the next session wants it.
+    // The stage state starts over.
     e.pipe.end_session();
     let exiting = result.is_err() || shutdown_requested();
     if !exiting {
