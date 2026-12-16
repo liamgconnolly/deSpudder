@@ -14,7 +14,8 @@
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
 //!       DXGI (GPU) samples arrive. `run --cpu` makes the source use its CPU copy. `run --d3d-aware` makes the source report
-//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). Saves counts and times only; no pixels are written anywhere.
+//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator` makes the
+//!       source allocate its own GPU samples on its device instead of Frame Server's system-memory ones (experiment). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
 fn main() {
@@ -71,10 +72,10 @@ mod win {
             Some("run") => {
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
-                (run(arg(&args, "--seconds")?, has("--cpu"), has("--d3d-aware"), webcam)?, 0)
+                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), has("--own-allocator")), webcam)?, 0)
             }
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -177,11 +178,12 @@ mod win {
     }
 
     /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
-    fn run(seconds: Option<f64>, cpu: bool, d3d_aware: bool, webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu, d3d_aware, webcam).map_err(|e| e.to_string()) }
+    /// `exp`: the GPU-path experiments (--d3d-aware, --own-allocator).
+    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, bool), webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, exp, webcam).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, d3d_aware: bool, webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, bool), webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -244,6 +246,7 @@ mod win {
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_D3D_AWARE), d3d_aware as u32).map_err(|e| e.to_string())?;
+            cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), own_alloc as u32).map_err(|e| e.to_string())?;
             // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
@@ -440,6 +443,7 @@ mod win {
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
+                ("own_allocator", own_alloc.to_string()),
                 ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
                 ("webcam", q(&cams.name)),
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),

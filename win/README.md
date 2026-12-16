@@ -284,6 +284,7 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
        .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
        .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
+       .\vcamctl.exe run --own-allocator --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
        powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
 
 Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
@@ -295,7 +296,10 @@ config reached the source and every attribute it was given. On every open it als
 LUID ("transport created ..."), the first sample's kind ("first sample: DXGI buffer ..., D3D manager ..."), whether
 Frame Server called `SetD3DManager`, and on the GPU path which device it copies on and both adapter LUIDs ("GPU path
 ..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
-sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
+sample count, not the buffer kind. Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager;
+`run --own-allocator` makes the source report a custom allocator and allocate shared NV12 GPU samples on its own device
+(log: "GetAllocatorUsage: custom", "own GPU allocator", then "first sample: DXGI buffer true, D3D manager true" and
+"GPU path"). If Frame Server refuses that, the stream fails to start: the log says why; drop the flag. Without a D3D manager the GPU copy needs Frame Server's device to be
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).

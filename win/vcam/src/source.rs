@@ -77,6 +77,8 @@ struct Cfg {
     sid: String,
     session: u32,
     force_cpu: bool,
+    /// Report a custom allocator and make GPU samples on our own device (Frame Server's gives system memory only).
+    own_alloc: bool,
     via: &'static str,
 }
 
@@ -99,6 +101,7 @@ unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
                 sid: get_string(a, &GUID::from_u128(ATTR_SID))?,
                 session: a.GetUINT32(&GUID::from_u128(ATTR_SESSION)).ok()?,
                 force_cpu: a.GetUINT32(&GUID::from_u128(ATTR_FORCE_CPU)).unwrap_or(0) != 0,
+                own_alloc: a.GetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC)).unwrap_or(0) != 0,
                 via: "virtual camera attributes",
             })
         };
@@ -341,7 +344,7 @@ impl MediaSource {
             MFCreateAttributes(&mut a, 8)?;
             let attrs = a.unwrap();
             act.CopyAllItems(&attrs)?;
-            for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU, ATTR_D3D_AWARE] {
+            for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU, ATTR_D3D_AWARE, ATTR_OWN_ALLOC] {
                 let _ = attrs.DeleteItem(&GUID::from_u128(k)); // apps can read source attributes; keep the engine's to us
             }
             // Frame Server gives its D3D manager to Device MFTs that report this; it may gate SetD3DManager the same way.
@@ -357,7 +360,7 @@ impl MediaSource {
 
             let cfg = read_cfg(act);
             match &cfg {
-                Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}", c.via, c.suffix, c.session, c.sid, c.force_cpu)),
+                Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}, own_alloc {}", c.via, c.suffix, c.session, c.sid, c.force_cpu, c.own_alloc)),
                 None => log("no usable config from the engine (virtual camera attributes): stream start will fail"),
             }
             let stream = ComObject::new(MediaStream::new(cfg)?);
@@ -511,9 +514,11 @@ impl IMFSampleAllocatorControl_Impl for MediaSource_Impl {
         if input.is_null() || usage.is_null() {
             return Err(E_POINTER.into());
         }
+        let own = self.stream()?.sh.st.lock().unwrap().cfg.as_ref().is_some_and(|c| c.own_alloc);
+        log(&format!("GetAllocatorUsage: {}", if own { "custom (own GPU allocator)" } else { "uses provided" }));
         unsafe {
             *input = id;
-            *usage = MFSampleAllocatorUsage_UsesProvidedAllocator;
+            *usage = if own { MFSampleAllocatorUsage_UsesCustomAllocator } else { MFSampleAllocatorUsage_UsesProvidedAllocator };
         }
         Ok(())
     }
@@ -784,6 +789,10 @@ impl MediaStream {
 
     fn set_allocator(&self, a: IMFVideoSampleAllocatorEx) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
+        if st.cfg.as_ref().is_some_and(|c| c.own_alloc) {
+            log("allocator offered by Frame Server: ignored (own GPU allocator)");
+            return Ok(());
+        }
         if let Some((m, _)) = &st.manager {
             unsafe { a.SetDirectXManager(m)? };
         }
@@ -828,8 +837,10 @@ impl MediaStream {
     fn start(&self, ty: &IMFMediaType) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
         unsafe {
+            let own = st.cfg.as_ref().is_some_and(|c| c.own_alloc);
             let alloc = match st.allocator.clone() {
-                Some(a) => a,
+                Some(a) => Some(a),
+                None if own => None, // made below, on the transport's device
                 None => return e(MF_E_NOT_INITIALIZED, "stream start: Frame Server gave no sample allocator"),
             };
             if !st.running {
@@ -837,7 +848,9 @@ impl MediaStream {
                     Some(c) => c,
                     None => return e(MF_E_NOT_INITIALIZED, "no engine config: is vcamctl running?"),
                 };
-                logged("InitializeSampleAllocator", alloc.InitializeSampleAllocator(10, ty))?;
+                if let (false, Some(a)) = (own, &alloc) {
+                    logged("InitializeSampleAllocator", a.InitializeSampleAllocator(10, ty))?;
+                }
                 st.ty = Some(ty.clone());
                 // A previous session's objects can linger a moment after Stop (the engine closing its handles): retry.
                 let mut tries = 0;
@@ -853,11 +866,25 @@ impl MediaStream {
                         }
                         Err(er) => {
                             log(&format!("transport create failed: {er}"));
-                            let _ = alloc.UninitializeSampleAllocator();
+                            if let (false, Some(a)) = (own, &alloc) {
+                                let _ = a.UninitializeSampleAllocator();
+                            }
                             return Err(er);
                         }
                     }
                 };
+                if own {
+                    // Our allocator and D3D manager on the device that owns the ring: shared NV12 textures, and
+                    // deliver()'s manager path copies the ring slot into them on one device.
+                    match logged("own GPU allocator", own_allocator(&t, ty)) {
+                        Ok((a, m, h)) => {
+                            log("own GPU allocator: shared NV12 samples on our device");
+                            st.allocator = Some(a);
+                            st.manager = Some((m, h));
+                        }
+                        Err(er) => return Err(er), // the Transport drops here and signals the engine's Stop
+                    }
+                }
                 let frame_evt = t.frame_evt;
                 SetEvent(t.start_evt)?;
                 st.transport = Some(t);
@@ -921,6 +948,15 @@ impl MediaStream {
                 let _ = a.UninitializeSampleAllocator();
             }
         }
+        // Our own allocator lives on this session's device: the next Start makes a new one.
+        if st.cfg.as_ref().is_some_and(|c| c.own_alloc) {
+            st.allocator = None;
+            if let Some((m, h)) = st.manager.take() {
+                unsafe {
+                    let _ = m.CloseDeviceHandle(h);
+                }
+            }
+        }
         unsafe { self.sh.queue.QueueEventParamVar(MEStreamStopped.0 as u32, &GUID::zeroed(), S_OK, core::ptr::null()) }
     }
 
@@ -938,6 +974,30 @@ impl MediaStream {
             }
         }
         st.allocator = None;
+    }
+}
+
+/// A sample allocator of our own with a D3D manager on the transport's device (multithread-protected, since Frame
+/// Server's threads use the samples): NV12 textures that can be shared across processes.
+unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType) -> Result<(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, HANDLE)> {
+    unsafe {
+        let _ = t._dev.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        let (mut token, mut m) = (0u32, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut m)?;
+        let m = m.ok_or(Error::from(E_UNEXPECTED))?;
+        m.ResetDevice(&t._dev, token)?;
+        let mut p = core::ptr::null_mut();
+        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)?;
+        let a = IMFVideoSampleAllocatorEx::from_raw(p);
+        a.SetDirectXManager(&m.cast::<IUnknown>()?)?;
+        let mut at = None;
+        MFCreateAttributes(&mut at, 3)?;
+        let at = at.unwrap();
+        at.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+        at.SetUINT32(&MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 1)?;
+        a.InitializeSampleAllocatorEx(4, 10, &at, ty)?;
+        let h = m.OpenDeviceHandle()?;
+        Ok((a, m, h))
     }
 }
 
