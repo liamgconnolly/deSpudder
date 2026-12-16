@@ -1,13 +1,13 @@
 //! `PreChain`: `AdaptiveDenoise` (bench/chains.py) per frame, plus the NPU inputs.
 
-use crate::calib::{Calib, HIST_BYTES, band_results};
+use crate::calib::{Calib, CalibPass, HIST_BYTES, STATE_BYTES, band_results};
 use crate::hands::HandWork;
 use crate::stages::{
     Analysis224, BandStats, Deblock, DenoiseParams, FaceLuma, Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean,
     RGB224_BYTES, ScenePercentile, SegInput, Sigma,
 };
 use anyhow::{Result, ensure};
-use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
+use cv_gpu::{Buffer, Cmd, Fmt, Gpu, Image, Mem, Timestamps};
 
 /// Word slots of the scalar buffer the shaders write and read.
 const SIGMA_DEBLOCK: u32 = 0; // + 1: the deblock threshold t
@@ -62,6 +62,10 @@ pub struct PreA<'a> {
 /// input), guided clean, the 224² backbone input and, while a background mode is on, the segmentation work
 /// ([`SegWork`]). The warp and the MCTF use the gated flow. The first frame (after `new` or `reset`) only deblocks,
 /// builds its pyramid and returns x (and runs its segmentation work in a submission of its own).
+///
+/// [`PreChain::submit`] runs the same passes in the same order as ONE submission: the calibration update runs on the
+/// GPU (`CalibPass`, f32) between the band statistics and B's passes, which read the NLF and rejection scale from its
+/// state buffer; the CPU reads the state back after the wait. `submit_a` + `submit_b` stay the reference path.
 pub struct PreChain {
     w: u32,
     h: u32,
@@ -78,6 +82,9 @@ pub struct PreChain {
     face: FaceLuma,
 
     calib: Calib,
+    calib_pass: CalibPass,
+    /// The calibration state as `CalibPass` reads and writes it (`Calib::store`/`load`).
+    state: Buffer,
     denoise: DenoiseParams,
     first: bool,
     /// Index of this frame's slot in the double-buffered history images; the other one is the history.
@@ -136,6 +143,8 @@ impl PreChain {
             seg: SegInput::new(gpu, w, h)?,
             face: FaceLuma::new(gpu)?,
             calib: Calib::default(),
+            calib_pass: CalibPass::new(gpu)?,
+            state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
             denoise: DenoiseParams::default(),
             first: true,
             cur: 0,
@@ -179,6 +188,43 @@ impl PreChain {
     /// frame that runs face detection, a host-readable buffer of at least `FACE_BYTES`, which then holds the 640x360
     /// stretched face-detection input of the decoded `input`; None skips that stage.
     pub fn submit_a<'a>(&'a mut self, gpu: &Gpu, input: &'a Image, face_luma: Option<&Buffer>) -> Result<PreA<'a>> {
+        self.check_input(input)?;
+        let mut cmd = gpu.begin()?;
+        self.record_a(&mut cmd, input, face_luma)?;
+        self.ts = [Some(cmd.submit_wait()?), None];
+        (self.deblock_sigma, self.deblock_t) = self.read_scalar(SIGMA_DEBLOCK);
+        let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
+        Ok(PreA { chain: self, input, scene_p95 })
+    }
+
+    /// The whole frame as one submission, waited for: submission A's passes, the calibration update on the GPU, then
+    /// submission B's (`seg`'s work included), in the reference order. Same arguments and output as
+    /// `submit_a` + `submit_b`.
+    pub fn submit<'a>(
+        &'a mut self,
+        gpu: &Gpu,
+        input: &'a Image,
+        face_luma: Option<&Buffer>,
+        seg: SegWork<'_>,
+    ) -> Result<PreOut<'a>> {
+        self.check_input(input)?;
+        let first = self.first;
+        self.calib.store(self.state.mapped_mut());
+        let mut cmd = gpu.begin()?;
+        self.record_a(&mut cmd, input, face_luma)?;
+        if !first {
+            self.calib_pass.record(&mut cmd, &self.hist, &self.state);
+            cmd.timestamp("calib");
+        }
+        self.record_b(&mut cmd, input, seg, true)?;
+        self.ts = [Some(cmd.submit_wait()?), None];
+        (self.deblock_sigma, self.deblock_t) = self.read_scalar(SIGMA_DEBLOCK);
+        let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
+        self.calib = Calib::load(self.state.mapped());
+        Ok(self.finish(scene_p95))
+    }
+
+    fn check_input(&self, input: &Image) -> Result<()> {
         ensure!(
             input.width() == self.w && input.height() == self.h && input.format() == Fmt::Rgba16f,
             "PreChain input: {}x{} {:?}, expected {}x{} Rgba16f",
@@ -188,61 +234,102 @@ impl PreChain {
             self.w,
             self.h
         );
+        Ok(())
+    }
+
+    /// Submission A's passes.
+    fn record_a<'c>(&'c self, cmd: &mut Cmd<'c>, input: &'c Image, face_luma: Option<&'c Buffer>) -> Result<()> {
         let (c, p) = (self.cur, self.cur ^ 1);
         let first = self.first;
         // The first frame's x is its own history (prev_out = x): deblock writes it straight into the history slot.
         // Later frames have no x image: the MCTF computes x from the input and y.
         let x = first.then_some(&self.blend[c]);
-
-        let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        self.sigma_st.input(&mut cmd, input, &self.calib.nlf, &self.scal, SIGMA_DEBLOCK)?;
+        self.sigma_st.input(cmd, input, &self.calib.nlf, &self.scal, SIGMA_DEBLOCK)?;
         cmd.timestamp("sigma");
-        self.deblock.record(&mut cmd, input, &self.scal, SIGMA_DEBLOCK + 1, &self.y[c], x, &self.y8[c])?;
+        self.deblock.record(cmd, input, &self.scal, SIGMA_DEBLOCK + 1, &self.y[c], x, &self.y8[c])?;
         cmd.timestamp("deblock");
-        self.scene.record(&mut cmd, &self.y[c])?;
+        self.scene.record(cmd, &self.y[c])?;
         cmd.timestamp("scene_p95");
         if let Some(out) = face_luma {
-            self.face.record(&mut cmd, input, out)?;
+            self.face.record(cmd, input, out)?;
             cmd.timestamp("face_luma");
         }
-        self.gate.record_half(&mut cmd, &self.y8[c], &self.half[c])?;
+        self.gate.record_half(cmd, &self.y8[c], &self.half[c])?;
         cmd.timestamp("half_mean");
         // Every frame's pyramid, the first's too: the next frame's previous pyramid.
-        self.flow.pyramid(&mut cmd, &self.y8[c], &self.pyr[c])?;
+        self.flow.pyramid(cmd, &self.y8[c], &self.pyr[c])?;
         if first {
-            self.an224.record(&mut cmd, &self.blend[c], &self.rgb224)?;
+            self.an224.record(cmd, &self.blend[c], &self.rgb224)?;
             cmd.timestamp("analysis224");
         } else {
-            self.flow.record(&mut cmd, &self.y8[c], &self.pyr[c], &self.y8[p], &self.pyr[p], &self.flow_img)?;
+            self.flow.record(cmd, &self.y8[c], &self.pyr[c], &self.y8[p], &self.pyr[p], &self.flow_img)?;
             cmd.timestamp("flow");
             // The NLF before this frame's calibration (the update in B).
-            self.gate.record(
-                &mut cmd,
-                &self.flow_img,
-                &self.half[p],
-                &self.half[c],
-                &self.calib.nlf,
-                &self.flow_gated,
-            )?;
+            self.gate.record(cmd, &self.flow_img, &self.half[p], &self.half[c], &self.calib.nlf, &self.flow_gated)?;
             cmd.timestamp("flow_gate");
-            self.warp.record(
-                &mut cmd,
-                &self.blend[p],
-                &self.y[p],
-                &self.y[c],
-                &self.flow_gated,
-                &self.warped_y,
-                &self.d,
-            )?;
+            self.warp.record(cmd, &self.blend[p], &self.y[p], &self.y[c], &self.flow_gated, &self.warped_y, &self.d)?;
             cmd.timestamp("flow_warp");
-            self.bands.record(&mut cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
+            self.bands.record(cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
             cmd.timestamp("band_stats");
         }
-        self.ts = [Some(cmd.submit_wait()?), None];
-        (self.deblock_sigma, self.deblock_t) = self.read_scalar(SIGMA_DEBLOCK);
-        let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
-        Ok(PreA { chain: self, input, scene_p95 })
+        Ok(())
+    }
+
+    /// Submission B's passes (of a first frame: only `seg`'s work), the NLF and rejection scale from the CPU
+    /// calibration or, `resident`, from the GPU state.
+    fn record_b<'c>(&'c self, cmd: &mut Cmd<'c>, input: &'c Image, seg: SegWork<'c>, resident: bool) -> Result<()> {
+        let (c, p) = (self.cur, self.cur ^ 1);
+        if let Some((alpha, mask)) = seg.mask {
+            cmd.copy_buffer_to_image(alpha, mask);
+            cmd.timestamp("mask_upload");
+        }
+        // The first frame's output is x, in the history slot.
+        let out = if self.first { &self.blend[c] } else { &self.pre };
+        if !self.first {
+            if resident {
+                self.sigma_st.luma_state(cmd, &self.y[c], &self.state, &self.scal, SIGMA_PUBLISHED)?;
+            } else {
+                self.sigma_st.luma(cmd, &self.y[c], &self.calib.nlf, &self.scal, SIGMA_PUBLISHED)?;
+            }
+            cmd.timestamp("sigma");
+            self.mctf.record_with(
+                cmd,
+                input,
+                &self.y[c],
+                &self.blend[p],
+                &self.flow_gated,
+                &self.d,
+                if resident { Err(&self.state) } else { Ok(&self.calib.rej) },
+                &self.denoise,
+                &self.scal,
+                SIGMA_PUBLISHED,
+                &self.blend[c],
+                &self.pre,
+            )?;
+            cmd.timestamp("guided_out");
+            self.an224.record(cmd, &self.pre, &self.rgb224)?;
+            cmd.timestamp("analysis224");
+        }
+        if let Some(o) = seg.input {
+            self.seg.record(cmd, out, o)?;
+            cmd.timestamp("seg_input");
+        }
+        if let Some(h) = seg.hands {
+            h.pass.record(cmd, out, h.palm, h.crops)?;
+            cmd.timestamp("hands_input");
+        }
+        Ok(())
+    }
+
+    /// After a frame's last submission: the output, and the state moved on to the next frame.
+    fn finish(&mut self, scene_p95: f32) -> PreOut<'_> {
+        let c = self.cur;
+        self.cur ^= 1;
+        self.out_first = std::mem::take(&mut self.first);
+        let sigma = if self.out_first { self.deblock_sigma } else { self.read_scalar(SIGMA_PUBLISHED).0 };
+        let (image, flow) = if self.out_first { (&self.blend[c], None) } else { (&self.pre, Some(&self.flow_gated)) };
+        PreOut { image, rgb224: self.rgb224.mapped(), sigma, scene_p95, flow }
     }
 
     fn read_scalar(&mut self, slot: u32) -> (f32, f32) {
@@ -278,71 +365,17 @@ impl<'a> PreA<'a> {
     /// completed. The first frame has no B: its segmentation work, if any, runs in a submission of its own.
     pub fn submit_b(self, gpu: &Gpu, seg: SegWork<'_>) -> Result<PreOut<'a>> {
         let PreA { chain: s, input, scene_p95 } = self;
-        let (c, p) = (s.cur, s.cur ^ 1);
-        if s.first {
-            s.first = false;
-            s.out_first = true;
-            s.cur = p;
-            if seg.input.is_some() || seg.mask.is_some() || seg.hands.is_some() {
-                let mut cmd = gpu.begin()?;
-                cmd.timestamp("start");
-                if let Some((alpha, mask)) = seg.mask {
-                    cmd.copy_buffer_to_image(alpha, mask);
-                    cmd.timestamp("mask_upload");
-                }
-                if let Some(out) = seg.input {
-                    s.seg.record(&mut cmd, &s.blend[c], out)?;
-                    cmd.timestamp("seg_input");
-                }
-                if let Some(h) = seg.hands {
-                    h.pass.record(&mut cmd, &s.blend[c], h.palm, h.crops)?;
-                    cmd.timestamp("hands_input");
-                }
-                s.ts[1] = Some(cmd.submit_wait()?);
-            }
-            let sigma = s.deblock_sigma;
-            return Ok(PreOut { image: &s.blend[c], rgb224: s.rgb224.mapped(), sigma, scene_p95, flow: None });
+        let any_seg = seg.input.is_some() || seg.mask.is_some() || seg.hands.is_some();
+        if !s.first {
+            let bands = band_results(s.hist.mapped());
+            s.calib.update(&bands);
         }
-        let bands = band_results(s.hist.mapped());
-        s.out_first = false;
-        s.calib.update(&bands);
-
-        let mut cmd = gpu.begin()?;
-        cmd.timestamp("start");
-        if let Some((alpha, mask)) = seg.mask {
-            cmd.copy_buffer_to_image(alpha, mask);
-            cmd.timestamp("mask_upload");
+        if !s.first || any_seg {
+            let mut cmd = gpu.begin()?;
+            cmd.timestamp("start");
+            s.record_b(&mut cmd, input, seg, false)?;
+            s.ts[1] = Some(cmd.submit_wait()?);
         }
-        s.sigma_st.luma(&mut cmd, &s.y[c], &s.calib.nlf, &s.scal, SIGMA_PUBLISHED)?;
-        cmd.timestamp("sigma");
-        s.mctf.record(
-            &mut cmd,
-            input,
-            &s.y[c],
-            &s.blend[p],
-            &s.flow_gated,
-            &s.d,
-            &s.calib.rej,
-            &s.denoise,
-            &s.scal,
-            SIGMA_PUBLISHED,
-            &s.blend[c],
-            &s.pre,
-        )?;
-        cmd.timestamp("guided_out");
-        s.an224.record(&mut cmd, &s.pre, &s.rgb224)?;
-        cmd.timestamp("analysis224");
-        if let Some(out) = seg.input {
-            s.seg.record(&mut cmd, &s.pre, out)?;
-            cmd.timestamp("seg_input");
-        }
-        if let Some(h) = seg.hands {
-            h.pass.record(&mut cmd, &s.pre, h.palm, h.crops)?;
-            cmd.timestamp("hands_input");
-        }
-        s.ts[1] = Some(cmd.submit_wait()?);
-        let sigma = s.read_scalar(SIGMA_PUBLISHED).0;
-        s.cur = p;
-        Ok(PreOut { image: &s.pre, rgb224: s.rgb224.mapped(), sigma, scene_p95, flow: Some(&s.flow_gated) })
+        Ok(s.finish(scene_p95))
     }
 }

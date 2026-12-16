@@ -1,0 +1,14 @@
+#version 450
+// sigma.comp with the NLF read from the calibration state calib.comp wrote earlier in the submission (binding 2).
+
+#include "common.glsl"
+
+layout(binding = 0, r32f) uniform readonly image2D y;
+layout(binding = 2) readonly buffer State { float nlf[8]; } st;
+#define NLF st.nlf
+
+float luma_at(ivec2 p) {
+    return imageLoad(y, p).r;
+}
+
+#include "sigma_body.glsl"

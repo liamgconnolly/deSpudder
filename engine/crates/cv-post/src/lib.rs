@@ -498,6 +498,38 @@ mod tests {
         assert!((face_fade(0.20) - 0.104).abs() < 1e-6 && (face_fade(0.35) - 0.896).abs() < 1e-6);
     }
 
+    /// Pins today's `PostState` EMAs (the oracle for a GPU port): 40 steps of exposure, two face slots (one born
+    /// `First`, one starting at 0 as `Later`, with gaps without a measurement) and the toe, on seeded random inputs.
+    #[test]
+    fn post_state_emas_are_pinned() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let look = LookParams::default();
+        let mut s = PostState { log_gain: [None, Some(0.0), None, None], ..PostState::default() };
+        let mut sum = [0.0f64; 4];
+        for i in 0..40 {
+            sum[0] += s.exposure_step_with(&look, (0.3 + 1.2 * rnd()) as f32) as f64;
+            let fade = face_fade((0.1 + 0.4 * rnd()) as f32);
+            for slot in 0..2 {
+                let med = (i % 7 != 3).then(|| (0.02 + 0.3 * rnd()) as f32);
+                sum[1 + slot] += s.face_step_with(slot, &look, med, fade).unwrap_or(0.0) as f64;
+            }
+            sum[3] += s.toe_step((0.05 * rnd()) as f32) as f64;
+        }
+        println!("{sum:?} {s:?}");
+        // printed by this code at 1c728b9
+        let pinned = [28.989959478378296, 7.221129046753049, 3.934208096936345, 0.744183111935854];
+        for (got, want) in sum.into_iter().zip(pinned) {
+            assert!((got / want - 1.0).abs() < 1e-12, "{got} vs pinned {want}");
+        }
+        assert_eq!(s.exposure, Some(0.82389444));
+    }
+
     /// A face 4x too dark would be lifted by the largest gain; a faded-out lift gives it less, none in the dark.
     #[test]
     fn the_fade_scales_the_largest_face_gain_in_the_log_domain() {

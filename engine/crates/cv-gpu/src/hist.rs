@@ -118,4 +118,32 @@ mod tests {
             assert!(rel_error(&smooth, q) < 0.005);
         }
     }
+
+    /// Pins today's `quantile` (the oracle for a GPU port) on seeded random histograms: sparse and dense, the
+    /// percentiles the engine reads (0.005, 0.5, 0.95) and the ends.
+    #[test]
+    fn quantile_is_pinned() {
+        let mut seed = 0x0123456789abcdefu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut sum = 0.0f64;
+        for h in 0..20 {
+            let mut counts = vec![[0u8; 4]; BINS];
+            let (lo, n) = (rnd() as usize % 6000, if h % 2 == 0 { 30 } else { 3000 });
+            for _ in 0..n {
+                let i = (lo + rnd() as usize % 2000).min(BINS - 1);
+                counts[i] = (u32::from_le_bytes(counts[i]) + (rnd() % 50) as u32).to_le_bytes();
+            }
+            for q in [0.0, 0.005, 0.5, 0.95, 1.0] {
+                sum += quantile(&counts, q).unwrap();
+            }
+        }
+        println!("{sum:?}");
+        let pinned = 3.5911769427687004; // printed by this code at 1c728b9
+        assert!((sum / pinned - 1.0).abs() < 1e-12, "{sum} vs pinned {pinned}");
+    }
 }

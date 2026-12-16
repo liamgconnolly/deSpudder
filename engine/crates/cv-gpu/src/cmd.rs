@@ -1,5 +1,6 @@
 //! Command recording: dispatch with a barrier after it, copies, timestamps, submit and wait.
 
+#[cfg(target_os = "linux")]
 use crate::decoder::Imported;
 use crate::gpu::{Dev, Gpu, MAX_TIMESTAMPS, Slot};
 use crate::resources::{Bind, Buffer, BufferInner, Image, ImageInner, Pipeline, PipelineInner, Res, color_range};
@@ -18,6 +19,7 @@ pub(crate) enum Keep {
     Image(Arc<ImageInner>),
     Buffer(Arc<BufferInner>),
     Pipeline(Arc<PipelineInner>),
+    #[cfg(target_os = "linux")]
     Imported(Arc<Imported>),
 }
 
@@ -347,6 +349,7 @@ impl<'a> Cmd<'a> {
 
     /// First use of an imported dma-buf image: UNDEFINED -> GENERAL, released to the foreign producer (the VA-API
     /// decoder). Between frames the image is always in this state: GENERAL, owned by `QUEUE_FAMILY_FOREIGN_EXT`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn init_foreign(&mut self, img: &Arc<Imported>) {
         self.slot().keep.push(Keep::Imported(img.clone()));
         // The first use takes the image on this queue family (implicitly); the layout transition happens here,
@@ -366,6 +369,7 @@ impl<'a> Cmd<'a> {
 
     /// Acquire an imported dma-buf image from the foreign producer: invalidates the device caches for it so
     /// shaders read what the decoder wrote. Pair with `release_foreign` after the last read.
+    #[cfg(target_os = "linux")]
     pub(crate) fn acquire_foreign(&mut self, img: &Arc<Imported>) {
         self.slot().keep.push(Keep::Imported(img.clone()));
         self.image_barrier(
@@ -383,6 +387,7 @@ impl<'a> Cmd<'a> {
 
     /// Release an imported dma-buf image back to the foreign producer after the last shader read, so the next
     /// decode may overwrite it.
+    #[cfg(target_os = "linux")]
     pub(crate) fn release_foreign(&mut self, img: &Arc<Imported>) {
         self.image_barrier(
             vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -425,6 +430,7 @@ impl<'a> Cmd<'a> {
                 dev.device.queue_submit(*q, &submit, slot.fence)
             })
         };
+        dev.submits.fetch_add(submitted.is_ok() as u64, Ordering::Relaxed);
         if let Err(e) = submitted {
             // Nothing reached the queue.
             recycle(&dev, slot);

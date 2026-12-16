@@ -97,6 +97,7 @@ impl Deblock {
 /// Writes `out[slot] = sigma_med` and `out[slot + 1] = max(3 sigma_med, 0.01)` (the deblock threshold).
 pub struct Sigma {
     on_y: Pipeline,
+    on_y_state: Pipeline,
     on_rgb: Pipeline,
     w: u32,
     h: u32,
@@ -107,6 +108,7 @@ impl Sigma {
         ensure!(w.div_ceil(16) * h.div_ceil(16) <= 8192, "Sigma samples at most 8192 points, {w}x{h} has more");
         Ok(Sigma {
             on_y: pipe(gpu, shaders::SIGMA, &[SI, SB], 44)?,
+            on_y_state: pipe(gpu, shaders::SIGMA_STATE, &[SI, SB, SB], 44)?,
             on_rgb: pipe(gpu, shaders::SIGMA_RGB, &[SI, SB], 44)?,
             w,
             h,
@@ -137,6 +139,27 @@ impl Sigma {
     ) -> Result<()> {
         check(y, self.w, self.h, Fmt::R32f, "Sigma y")?;
         self.record(cmd, &self.on_y, y, nlf, out, slot)
+    }
+
+    /// `luma` with the NLF read from the calibration state buffer (`CalibPass`) on the GPU.
+    pub(crate) fn luma_state<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        y: &'a Image,
+        state: &'a Buffer,
+        out: &'a Buffer,
+        slot: u32,
+    ) -> Result<()> {
+        check(y, self.w, self.h, Fmt::R32f, "Sigma y")?;
+        ensure!(out.size() >= 4 * (slot as usize + 2), "Sigma: slot {slot} beyond the output buffer");
+        let push = [[0; 8].as_slice(), &[self.w, self.h, slot]].concat();
+        cmd.dispatch(
+            &self.on_y_state,
+            &[Res::Image(y), Res::Buffer(out), Res::Buffer(state)],
+            push_u32(&push),
+            [1, 1, 1],
+        );
+        Ok(())
     }
 
     fn record<'a>(
@@ -573,6 +596,7 @@ impl Default for DenoiseParams {
 /// `mctf` and `guided_ab` mark the ends of the first two passes.
 pub struct MctfClean {
     mctf: Pipeline,
+    mctf_state: Pipeline,
     ab: Pipeline,
     out: Pipeline,
     ab_c: Image,
@@ -585,6 +609,7 @@ impl MctfClean {
         ensure!(w > 8 && h > 8, "MctfClean needs more than 8 pixels per side");
         Ok(MctfClean {
             mctf: pipe(gpu, shaders::MCTF, &[SI, SI, TX, TX, SI, SI], 44)?,
+            mctf_state: pipe(gpu, shaders::MCTF_STATE, &[SI, SI, TX, TX, SI, SI, SB], 44)?,
             ab: pipe(gpu, shaders::GUIDED_AB, &[SI, SB, SI], 12)?,
             out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SB, SI], 24)?,
             ab_c: gpu.image(w, h, Fmt::Rgba16f)?,
@@ -609,6 +634,27 @@ impl MctfClean {
         blend: &'a Image,
         dst: &'a Image,
     ) -> Result<()> {
+        self.record_with(cmd, input, y, prev_out, flow, d, Ok(rej), look, scal, sigma_index, blend, dst)
+    }
+
+    /// `record` with the rejection scale from `rej` (push constants) or, `Err(state)`, read on the GPU from the
+    /// calibration state buffer (`CalibPass`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_with<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        input: &'a Image,
+        y: &'a Image,
+        prev_out: &'a Image,
+        flow: &'a Image,
+        d: &'a Image,
+        rej: std::result::Result<&[f32; 8], &'a Buffer>,
+        look: &DenoiseParams,
+        scal: &'a Buffer,
+        sigma_index: u32,
+        blend: &'a Image,
+        dst: &'a Image,
+    ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         check(input, w, h, Fmt::Rgba16f, "MctfClean input")?;
         check(y, w, h, Fmt::R32f, "MctfClean y")?;
@@ -622,23 +668,29 @@ impl MctfClean {
             "MctfClean: sigma index {sigma_index} beyond the buffer"
         );
         let mut push = [0u32; 11];
-        for (p, v) in push.iter_mut().zip(rej) {
-            *p = v.to_bits();
+        if let Ok(rej) = rej {
+            for (p, v) in push.iter_mut().zip(rej) {
+                *p = v.to_bits();
+            }
         }
         push[8..].copy_from_slice(&[w, h, look.a_max.to_bits()]);
-        cmd.dispatch(
-            &self.mctf,
-            &[
-                Res::Image(input),
-                Res::Image(y),
-                Res::Image(prev_out),
-                Res::Image(flow),
-                Res::Image(d),
-                Res::Image(blend),
-            ],
-            push_u32(&push),
-            [groups(w, 16), groups(h, 16), 1],
-        );
+        let res = [
+            Res::Image(input),
+            Res::Image(y),
+            Res::Image(prev_out),
+            Res::Image(flow),
+            Res::Image(d),
+            Res::Image(blend),
+        ];
+        let g = [groups(w, 16), groups(h, 16), 1];
+        match rej {
+            Ok(_) => cmd.dispatch(&self.mctf, &res, push_u32(&push), g),
+            Err(state) => {
+                let [a, b, c, d, e, f] = res;
+                let res = [a, b, c, d, e, f, Res::Buffer(state)];
+                cmd.dispatch(&self.mctf_state, &res, push_u32(&push), g)
+            }
+        }
         cmd.timestamp("mctf");
         cmd.dispatch(
             &self.ab,

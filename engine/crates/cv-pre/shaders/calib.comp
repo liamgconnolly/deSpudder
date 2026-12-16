@@ -1,0 +1,168 @@
+#version 450
+// The calibration update on the GPU, one workgroup: calib.rs `band_results` of the BandStats histograms, then
+// `Calib::update`, in f32. Reads and writes the state (nlf, rej, seen) that the later passes of the same submission
+// read (sigma_state.comp, mctf_state.comp) and the host reads after it. Per band and histogram, the prefix sums go to
+// `pre` (one region of n + 1 words each), then threads 0..7 each take one band's order statistics: the median and
+// the MAD by bisection, exactly as calib.rs, on the bin edges the host computed in f64 (`edges`, dy then d).
+
+layout(local_size_x = 256) in;
+
+const uint NB = 4096u;   // DY_BINS
+const uint ND = 2048u;   // D_BINS
+const uint MIN_FLAT = 2000u;
+const float HIST_RANGE = 0.5;
+const float BINS[8] = float[8](0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375);
+
+layout(binding = 0) readonly buffer Hist { uint hist[]; } hb;
+layout(binding = 1) readonly buffer Edges { float e[]; } eb;
+layout(binding = 2) coherent buffer Prefix { uint p[]; } pb;
+layout(binding = 3) buffer State { float nlf[8]; float rej[8]; int seen[8]; } st;
+
+layout(push_constant) uniform P {
+    float e;       // HIST_E
+    float u_max;
+} pc;
+
+shared uint part[256];
+shared uint cnt[8];
+shared float s_band[8];
+shared float dmed_band[8];
+
+// Prefix sums of hb.hist[src .. src + n] into pb.p[dst .. dst + n + 1] (p[dst] = 0), n a multiple of 256.
+void scan(uint src, uint n, uint dst) {
+    uint t = gl_LocalInvocationID.x;
+    uint per = n / 256u;
+    uint s = 0u;
+    for (uint j = 0u; j < per; j++) s += hb.hist[src + t * per + j];
+    part[t] = s;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint v = t >= off ? part[t - off] : 0u;
+        barrier();
+        part[t] += v;
+        barrier();
+    }
+    uint below = part[t] - s;   // exclusive
+    if (t == 0u) pb.p[dst] = 0u;
+    for (uint j = 0u; j < per; j++) {
+        below += hb.hist[src + t * per + j];
+        pb.p[dst + 1u + t * per + j] = below;
+    }
+    barrier();
+}
+
+// One histogram: counts at hb.hist[src], prefix sums at pb.p[pre], edges at eb.e[edge], bins `n` of width du in
+// asinh(v / e) from u0.
+struct H {
+    uint src;
+    uint pre;
+    uint edge;
+    uint n;
+    float u0;
+    float du;
+};
+
+uint total(H h) {
+    return pb.p[h.pre + h.n];
+}
+
+// The k-th smallest value (k < total): the first bin whose prefix sum passes k, its c values evenly spread.
+float order_stat(H h, uint k) {
+    uint lo = 0u, hi = h.n;   // first i in [0, n) with p[i + 1] > k
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2u;
+        if (pb.p[h.pre + mid + 1u] <= k) lo = mid + 1u; else hi = mid;
+    }
+    uint i = lo;
+    float a = eb.e[h.edge + i], b = eb.e[h.edge + i + 1u];
+    float c = float(pb.p[h.pre + i + 1u] - pb.p[h.pre + i]);
+    return a + (float(k - pb.p[h.pre + i]) + 0.5) / c * (b - a);
+}
+
+float median(H h) {
+    uint n = total(h);
+    return 0.5 * (order_stat(h, (n - 1u) / 2u) + order_stat(h, n / 2u));
+}
+
+// The number of values <= v.
+uint count_le(H h, float v) {
+    float x = (asinh(v / pc.e) - h.u0) / h.du;
+    if (x < 0.0) return 0u;
+    if (x >= float(h.n)) return total(h);
+    uint i = uint(x);
+    float a = eb.e[h.edge + i], b = eb.e[h.edge + i + 1u];
+    float c = float(pb.p[h.pre + i + 1u] - pb.p[h.pre + i]);
+    return pb.p[h.pre + i] + uint(clamp(floor((v - a) / (b - a) * c + 0.5), 0.0, c));
+}
+
+// The k-th smallest |v - m|: the least t with #{|v - m| <= t} > k, by bisection.
+float dev(H h, float m, uint k) {
+    float lo = 0.0, hi = 2.0 * HIST_RANGE;
+    for (int it = 0; it < 64; it++) {
+        float t = 0.5 * (lo + hi);
+        if (count_le(h, m + t) - count_le(h, m - t) > k) hi = t; else lo = t;
+    }
+    return hi;
+}
+
+float mad(H h, float m) {
+    uint n = total(h);
+    uint a = (n - 1u) / 2u, b = n / 2u;
+    float da = dev(h, m, a);
+    return a == b ? da : 0.5 * (da + dev(h, m, b));
+}
+
+// np.interp(x, BINS[ok], v[ok]) over the seen bands (at least one).
+float interp_seen(float x, bool ok[8], float v[8]) {
+    int prev = -1;
+    for (int b = 0; b < 8; b++) {
+        if (!ok[b]) continue;
+        if (BINS[b] >= x) return prev < 0 ? v[b] : v[prev] + (x - BINS[prev]) * (v[b] - v[prev]) / (BINS[b] - BINS[prev]);
+        prev = b;
+    }
+    return v[prev];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint b = 0u; b < 8u; b++) {
+        scan(b * NB, NB, b * (NB + 1u));
+        scan(8u * NB + b * ND, ND, 8u * (NB + 1u) + b * (ND + 1u));
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (t < 8u) {
+        H dy = H(t * NB, t * (NB + 1u), 0u, NB, -pc.u_max, 2.0 * pc.u_max / float(NB));
+        H d = H(8u * NB + t * ND, 8u * (NB + 1u) + t * (ND + 1u), NB + 1u, ND, 0.0, pc.u_max / float(ND));
+        cnt[t] = total(dy);
+        if (cnt[t] >= MIN_FLAT) {
+            s_band[t] = max(1.4826 * mad(dy, median(dy)) / sqrt(2.0), 0.0015);
+            dmed_band[t] = median(d);
+        }
+    }
+    barrier();
+    if (t != 0u) return;
+    for (int b = 0; b < 8; b++) {
+        if (cnt[b] < MIN_FLAT) continue;
+        float k = max(0.1, 1.0 / float(st.seen[b] + 1));
+        st.nlf[b] += k * (s_band[b] - st.nlf[b]);
+        float n = st.nlf[b];
+        st.rej[b] += k * (clamp(dmed_band[b], 0.8 * n, 2.0 * n) - st.rej[b]);
+        st.seen[b] += 1;
+    }
+    bool ok[8];
+    bool any = false, all = true;
+    for (int b = 0; b < 8; b++) {
+        ok[b] = st.seen[b] > 0;
+        any = any || ok[b];
+        all = all && ok[b];
+    }
+    if (any && !all) {
+        float nlf[8] = st.nlf, rej[8] = st.rej;
+        for (int b = 0; b < 8; b++) {
+            if (ok[b]) continue;
+            st.nlf[b] = interp_seen(BINS[b], ok, nlf);
+            st.rej[b] = interp_seen(BINS[b], ok, rej);
+        }
+    }
+}

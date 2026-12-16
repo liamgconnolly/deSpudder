@@ -3,11 +3,14 @@
 // significant first: per pass a shared histogram of the keys that match the digits chosen so far, then the bin that
 // holds the wanted rank). The median is then formed as from the sorted samples. Writes out[slot] = sigma_med and
 // out[slot + 1] = the deblock threshold max(3 * sigma_med, 0.01). The including shader binds the image (binding 0)
-// and defines `float luma_at(ivec2 p)`.
+// and defines `float luma_at(ivec2 p)`; NLF is `pc.nlf` unless the including shader defines it (sigma_state.comp).
 
 #define N 8192u
 #define THREADS 1024u
 #define PER (N / THREADS)
+#ifndef NLF
+#define NLF pc.nlf
+#endif
 
 layout(local_size_x = 1024) in;
 
@@ -42,7 +45,7 @@ void main() {
     uint keys[PER];
     for (uint k = 0u; k < PER; k++) {
         uint i = tid + k * THREADS;
-        keys[k] = i < n ? key_of(interp8(luma_at(ivec2((i % cols) * 16u, (i / cols) * 16u)), pc.nlf)) : 0xFFFFFFFFu;
+        keys[k] = i < n ? key_of(interp8(luma_at(ivec2((i % cols) * 16u, (i / cols) * 16u)), NLF)) : 0xFFFFFFFFu;
     }
     // the lower middle: rank (n - 1) / 2 (n odd: the median itself)
     uint r = (n - 1u) / 2u;
