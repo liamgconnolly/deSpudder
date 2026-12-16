@@ -1,6 +1,17 @@
-# Windows tools for round 1 (Framework 13 Pro, Core Ultra X9)
+# Windows tools: run recipes (Framework 13 Pro, Core Ultra X9)
 
-Plan: `plans/R1-PLAN.md` in this repo (active round). Everything here stays out of `bench/` and the engine.
+| Section | Serves |
+|---|---|
+| State changes and undo | every tool: what each changes on the laptop, and how to undo it |
+| Step 0 kit; Steps 1-3 | OpenVINO venv, `fetch_models.py`, `benchmark_app`, `mftool` download; the uv project, `export_svdlut.py` |
+| Recordings; H4 interval log | `mftool record`, `take_stats.py`; `mftool intervals`, `mftool camprops` |
+| H1 and H2 (ovbench, ov_h1h2.py); H3 agreement | `ovbench`, `prep_models.py`, `test_prep_models.py`, `ov_h1h2.py`; `ov_h3.py` |
+| Raw MJPEG probe | `mftool dshow`, `mftool types`, portable ffmpeg (closed, kept for the record) |
+| Round 2 Stage 0: virtual camera probe | `vcam` (`vcamsrc.dll`, `vcamctl.exe`, `vcam.ps1`) |
+| vkprobe v2 | `vkprobe` |
+
+These recipes were written for round 1 (`plans/R1-PLAN.md`, now closed) and later rounds. Everything here stays out of
+`bench/` and the engine.
 Every install and state change is listed under "State changes and undo" below, with its undo.
 
 ## State changes and undo
@@ -80,7 +91,8 @@ The harness scripts also set it themselves.
    If Longpipe's input is not called `rgb`, use `-shape "[1,3,320,512]"`. A model that does not compile on NPU
    is an early stop: report before anything else.
 
-4. `mftool.exe`, the Media Foundation probe. It is built by GitHub Actions on Windows, so the laptop needs no Rust:
+4. `mftool.exe`, the Media Foundation probe. It is built by GitHub Actions on Windows, so the laptop needs no Rust.
+   The branch `dev/r1-step0-kit` in this and the ovbench recipe no longer exists: use the branch under test.
 
        $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
@@ -191,7 +203,7 @@ per net. Make it once per recording with the Python harness on the CPU, then rep
 Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
 the round closes, with the recordings.
 
-N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the compiled model reads back:
+N1 power knobs (h2 only; the N1 plan is not in this repo). Each prints and records what the compiled model reads back:
 
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --no-infer          # harness only, 30 Hz
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --workload EFFICIENT

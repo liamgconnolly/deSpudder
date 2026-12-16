@@ -1,8 +1,7 @@
 # Lessons (deSpudder)
 
 Each line is a rule plus the failure that produced it. Add a line when a run is wasted, an assumption proves wrong, or
-Liam corrects how work is done. Project-neutral lessons are seeded from the scaffold's `template/LESSONS.md` and live
-there; read it too.
+Liam corrects how work is done. The seeded lines below came from the project scaffold, which is not in this repo.
 
 ## Seeded from the scaffold (2026-12-15)
 - Approve at round level (problem, hypothesis, knobs), not per step; then run back to back.

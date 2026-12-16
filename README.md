@@ -1,209 +1,128 @@
 # deSpudder
 
-A fork of [ClearVideo](https://github.com/LLJY/clearvideo) for one machine: the **Framework Laptop 13 Pro with an Intel
-Core Ultra X7/X9 (Panther Lake)**, Windows first, Linux second. It is work in progress: upstream ran on AMD laptops under
-Linux only, its AMD NPU backend has been removed, and the neural networks are being moved to the Intel NPU through
-OpenVINO, with the image processing on the Arc iGPU (Vulkan).
+deSpudder is a webcam clean-up pipeline for one machine: the **Framework Laptop 13 Pro with an Intel Core Ultra X7/X9
+(Panther Lake), on Windows**. It is a fork of [ClearVideo](https://github.com/LLJY/clearvideo), which targets AMD
+laptops on Linux.
 
-ClearVideo lights your face, removes noise and JPEG blockiness, corrects colour, and can blur or replace your
-background. It shows up as a camera called **ClearVideo** in Zoom, Google Meet, Teams, Discord, OBS, Firefox and
-Chrome. The rest of this page describes upstream's features, which deSpudder keeps.
+The aim is to make everything the webcam shoots look better and closer to real life: the whole scene, in normal light.
+Five neural nets run on the Intel NPU through OpenVINO, and the image processing runs on the Arc iGPU through Vulkan.
+The result is meant to appear in video-call apps as a Windows virtual camera.
 
-| Webcam only | ClearVideo on |
-|:---:|:---:|
-| [![Face in shadow against a bright wall](screenshots/chain_off.jpg)](screenshots/chain_off.jpg) | [![ClearVideo brightens the face and tones down the wall](screenshots/chain_on.jpg)](screenshots/chain_on.jpg) |
+It is work in progress and non-commercial personal research.
 
-The neural networks run on the NPU and the image processing on the iGPU. Everything stays on your machine.
+## Status
 
-- **Face lighting:** brightens each face (up to four) and keeps bright walls and windows in check.
-- **Noise reduction:** removes dark-room grain without leaving ghost trails when you move.
-- **Colour:** a portrait-retouching model (SVDLUT) adjusts tone and colour every frame.
-- **Background:** blur your room, or replace it with a picture.
-- **[macOS-style reactions](#macos-style-reactions):** trigger animated effects with hand gestures.
-- **Tray app:** change all of it live.
-- **Off when unused:** the webcam (and its LED) is on only while an app is using ClearVideo.
+There is no installer and no end-user app. Nothing here is ready for everyday use.
 
-## Requirements and install
+What exists today:
 
-- A Framework Laptop 13 Pro with an Intel Core Ultra X7/X9 (Panther Lake): Intel NPU (OpenVINO) and Arc iGPU (Vulkan).
-- A webcam that streams 1080p30. ClearVideo is tuned for the Framework Laptop Webcam Module (2nd Gen).
+- **Windows tools** in `win/`: `mftool` (webcam formats, frame timing, camera properties, raw NV12 recordings),
+  `ovbench` (times the nets through the Rust `openvino` crate), `vkprobe` (checks that Vulkan can write the shared
+  D3D11 texture the virtual camera reads), `vcam` (the virtual camera: a media source DLL and a test driver), and
+  Python helpers (model download and export, prepared 8-bit models, agreement checks, webcam statistics).
+- **GPU stage crates** in `engine/crates`: `cv-gpu` (Vulkan device and helpers), `cv-pre` (clean-up) and `cv-post`
+  (finishing).
+- **`cv-npu`**: the five nets on OpenVINO, with their output decoders and the CPU half of the colour net.
+- **`bench/`**: the Python prototype of the whole pipeline. It is the reference the engine must match stage by stage.
 
-There is no release yet. The Windows tools are in `win/` (see [win/README.md](win/README.md)). On Linux,
-`engine/setup/install.sh` builds and installs the Arch package from a checkout; the engine runs once its nets are on
-OpenVINO.
+On the laptop so far, all five nets have compiled and run on the NPU, and `vcam` has delivered synthetic test frames to
+a test app reading the virtual camera. No webcam frame has gone through the pipeline to an app yet.
 
-## Using it
-
-The tray icon shows whether ClearVideo is streaming, idle, stopped or failed, turns it on and off, and changes the look
-while you are on a call:
-
-| Menu | Choices (default in bold) |
-|---|---|
-| Room brightness | Much darker · Darker · **Default** · Brighter · No darkening |
-| Face brightness | Dimmer · Slightly dimmer · **Default** · Brighter · Much brighter |
-| Colour | Camera colour · Subtle · **Default** · Rich · Vivid |
-| Warmth | Much cooler · Cooler · **Default** · Warmer · Much warmer |
-| Sharpness | Off · Soft · **Default** · Crisp · Maximum |
-| Noise reduction | Minimum · Less · **Default** · More · Maximum: more is cleaner but softer |
-
-### Background
-
-<p align="center">
-  <a href="screenshots/bg_blur.jpg"><img src="screenshots/bg_blur.jpg" width="640" alt="Background blur keeps the person in focus and softens the room behind them"></a>
-</p>
-
-| Menu | Choices (default in bold) |
-|---|---|
-| Mode | **Off** · Blur · Image |
-| Blur strength | Lightest · Light · **Default** · Strong · Strongest |
-| Edge | Tighter · Tight · **Default** · Soft · Softer: how sharply you are cut out |
-| Quality | **Full (30 fps)** · Light (15 fps, less power, follows fast movement less closely) |
-| Timing | **Low latency** · Exact (follows you more precisely, about 10 ms more latency) |
-| Choose image… | any picture; the five most recent ones are listed below it |
-
-- A person segmentation network on the NPU finds you in every frame. Until it has found you, the whole frame is
-  treated as background, so your room is never shown by accident.
-- Pictures can be JPEG, PNG, WebP, AVIF, HEIC (iPhone photos), GIF, BMP, TIFF, JPEG XL or SVG. They are scaled and
-  cropped to fill the frame. HDR pictures are not supported. If a picture can't be loaded, ClearVideo blurs instead.
-- If Background is greyed out, the menu says why (see [Troubleshooting](#troubleshooting)).
-
-### macOS-style reactions
-
-Turn **Reactions → On** in the tray to add animated effects to your video. Reactions are **Off** by default.
-
-| Thumbs up | Two thumbs up | Two thumbs down |
-|:---:|:---:|:---:|
-| [![Thumbs-up bubble](screenshots/reaction.jpg)](screenshots/reaction.jpg) | [![Fireworks above the speaker](screenshots/reaction_fireworks.jpg)](screenshots/reaction_fireworks.jpg) | [![Storm cloud and falling rain](screenshots/reaction_thunderstorms.jpg)](screenshots/reaction_thunderstorms.jpg) |
-
-Hold a gesture for about half a second. Fingers can bend slightly and thumbs can tilt up to 45°.
-A hand is ignored when its palm centre is inside a face box; two-hand gestures work on either side of your face.
-
-| Gesture | Effect |
-|---|---|
-| Thumbs up, one hand | 👍 bubble rising from the hand |
-| Thumbs down, one hand | 👎 bubble |
-| Thumbs up, both hands | Fireworks |
-| Thumbs down, both hands | Storm cloud and rain |
-| Peace, one hand | Balloons |
-| Peace, both hands | Confetti |
-| Heart (curve both hands, index tips together above the thumbs) | Floating hearts |
-| Rock on (index and pinky extended on both hands) | Laser beams |
-
-**Detection rate** offers **5 Hz (less power)**, **10 Hz** (default) and **15 Hz (most responsive)**.
-If Reactions is greyed out, its menu says why; Off is always available.
-
-## Settings files
-
-The tray saves your choices to `~/.config/clearvideo/look.toml`. After editing it by hand, run
-`systemctl --user reload clearvideo`.
-
-```toml
-room = 0          # each of these six is a step from -2 to 2; 0 is the default
-face = 0
-color = 0
-warmth = 0
-sharpness = 0
-denoise = 0       # noise reduction
-background = "off"                 # "off", "blur" or "image"
-blur = 0                           # -2 (lightest) to 2 (strongest)
-edge = 0                           # -2 (tighter) to 2 (softer)
-background_image = ""              # a picture converted by the tray (a .cvbg file)
-segmentation = "full"              # "full" (30 fps) or "light" (15 fps)
-segmentation_timing = "previous"   # "previous" (low latency) or "current" (exact)
-reactions = "off"                  # "off" or "on"
-reactions_rate = 10                # 5, 10 or 15 Hz
-```
-
-To convert a picture without the tray, run `python3 /usr/lib/clearvideo/cvbg.py PICTURE`.
-
-Device settings go in `~/.config/clearvideo/config.toml` (all optional):
-
-```toml
-camera = "/dev/video0"          # your webcam
-loopback_label = "ClearVideo"   # the virtual camera to publish on
-enhance = true                  # false: pass the camera through unchanged
-face_roi = true                 # point the webcam's auto-exposure at your face
-```
+Not built yet: a Windows engine program that joins capture, the GPU stages, the nets and the virtual camera; settings;
+an installer.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  cam[Webcam, 1080p30 MJPEG] --> dec[GPU video engine: decode]
-  dec --> pre[GPU: deblock, denoise]
-  dec -->|faces, every 2nd frame| yunet[NPU: YuNet face detection]
-  pre -->|thumbnail| resnet[NPU: ResNet-18 colour model]
-  pre -->|512x320| seg[NPU: person segmentation]
-  resnet --> post[GPU: colour, face lighting, sharpening, background]
-  yunet --> post
-  seg --> post
-  yunet -->|exposure on your face| cam
-  post --> out[Virtual camera 'ClearVideo']
+  cam[Webcam, NV12 1080p30, Media Foundation] --> pre[Arc GPU: clean]
+  pre --> nets[Intel NPU: five nets]
+  pre --> post[Arc GPU: finish]
+  nets --> post
+  post --> ring[Shared D3D11 texture ring]
+  ring --> vcam[Windows virtual camera]
 ```
 
-1. **Capture:** the webcam's own sharpening is turned off and its auto-exposure is pointed at your face.
-2. **Decode:** the GPU's video engine decodes each frame straight into GPU memory, with no copy.
-3. **Clean (GPU):** removes the JPEG block grid, then averages each frame with the previous one wherever optical flow
-   says they match. Moving areas get less of this, so movement doesn't leave ghosts. All thresholds follow the noise
-   measured from the camera, so the same settings work in a bright room and a dark one.
-4. **Analyse (NPU):** [SVDLUT](https://github.com/WontaeaeKim/SVDLUT) predicts colour lookup tables from a thumbnail,
-   YuNet finds the faces, and [Longpipe](https://github.com/sb2702/longpipe) finds you for the background. They run
-   with OpenVINO on the Intel NPU.
-5. **Finish (GPU):** applies the colour tables, holds back highlights, brightens the faces, deepens the blacks,
-   sharpens, and blurs or replaces the background.
-6. **Output:** writes the frame to the virtual camera, `/dev/video42`.
+1. **Capture:** the webcam delivers NV12 1080p30 through Media Foundation.
+2. **Clean (GPU):** deblocking and denoising guided by optical flow, so movement does not leave ghosts.
+3. **Nets (NPU):** YuNet finds faces; SVDLUT, a colour and tone net, predicts colour tables from a thumbnail;
+   Longpipe separates the person from the background; the MediaPipe palm detector and hand landmarks read gestures.
+4. **Finish (GPU):** colour tables, face lighting, sharpening, background blur or replacement, and reactions.
+5. **Output:** the frame goes into a shared D3D11 texture ring that the virtual camera's media source reads.
 
-When no app is using the ClearVideo camera, the webcam is closed, the NPU sleeps and the engine uses no CPU.
+## Principles
 
-## Performance
+- **Real hardware only.** Every claim about speed, power, latency or image quality comes from a run on the target
+  laptop with its real webcam. This page quotes no numbers.
+- **Low power first.** Minimal added power draw is a top goal. Where power and raw speed conflict, the lower-power
+  design wins.
+- **Natural fidelity.** The goal is a faithful, natural picture of the whole scene. Fixing lighting is in scope;
+  brightening a face in a dark room is a secondary aim.
+- **No beauty filters.** No skin smoothing, beauty filters or face retouching, ever.
+- **Webcam privacy.** Frames stay on the laptop. No webcam image or recording is ever committed to this repository;
+  recordings live in a private data folder outside it.
 
-Upstream's measurements were made on AMD hardware and do not apply here. deSpudder's numbers come only from runs on the
-target laptop with its webcam, reported in this order: frame rate, added package power over the bare webcam,
-webcam-to-app latency, processing time per frame, CPU, then image quality against the reference.
-
-## Troubleshooting
-
-Logs: `journalctl --user -u clearvideo`.
-
-- **No "ClearVideo" camera in any app:** run `sudo clearvideo-setup-camera`, and check that the service is running
-  (`systemctl --user status clearvideo`). The camera only appears while it runs.
-- **"ClearVideo" missing in OBS's PipeWire source or in browser camera lists, but listed by `v4l2-ctl --list-devices`:**
-  run `sudo clearvideo-setup-camera` again and log out and back in. To fix it for the current session only, run
-  `systemctl --user restart wireplumber`.
-- **Background greyed out:**
-  - "engine not running": turn on *ClearVideo Enabled* in the tray.
-  - "needs a newer ClearVideo engine": update the package.
-- **"GPU queue priority default" in the log:** reinstall the package, or run
-  `sudo setcap cap_sys_nice+ep /usr/bin/clearvideo`. ClearVideo still works; frame times just vary more while other
-  apps use the GPU.
-- **The webcam LED stays on:** an app still has the ClearVideo camera open.
-
-## Development
+## Repository layout
 
 ```text
-engine/   Rust engine: camera, Vulkan shaders, net host code, virtual camera output
-bench/    Python prototype of the whole pipeline (the reference), model ports, test fixture tools
-win/      Windows tools: OpenVINO benchmarks, camera tools, Vulkan probe, virtual camera
-tray/     GTK tray app and its picture converter
+engine/crates/cv-gpu       Vulkan device, buffers, commands, colour conversion
+engine/crates/cv-pre       GPU clean-up: deblock, denoise, optical flow, net inputs
+engine/crates/cv-post      GPU finishing: colour tables, face lighting, sharpen, background, reactions
+engine/crates/cv-npu       the five nets on OpenVINO (Intel NPU), their decoders, the CPU half of SVDLUT
+engine/crates/clearvideo   pipeline orchestration (pipeline, face tracking, look, stats)
+engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji
+bench/                     Python prototype of the whole pipeline: the reference
+win/                       Windows tools (mftool, ovbench, vkprobe, vcam) and Python helpers (uv project)
+plans/                     closed round plans, kept for the record
 ```
 
-`bench/chains.py` and `bench/background.py` are the reference: the engine must match them stage by stage. The networks'
-reference is their published float model run in fp32 on the CPU (onnxruntime or OpenVINO). The test recordings are not
-published because they show a face. Record your own with `bench/capture.py` and render the test fixtures with
-`bench/golden.py`.
+Inherited Linux code, being removed:
 
-```sh
-bench/setup.sh                          # Python environment and model weights (Linux)
-sudo engine/setup/loopback/install.sh   # the virtual camera, once (Linux)
-engine/setup/install.sh                 # builds and installs the package from your working tree (Linux)
+```text
+engine/crates/cv-camera    V4L2 webcam capture
+engine/crates/cv-output    v4l2loopback output
+engine/crates/clearvideo   its Linux front end (main.rs, run.rs and their helpers)
+engine/crates/cv-gpu       its VA-API MJPEG decode (decoder.rs, va.rs)
 ```
 
-```sh
-python3 -m pytest tray/                          # tray, no hardware needed
-cd engine && cargo test --release -p cv-post     # needs the GPU and the test fixtures
+## Building and testing
+
+The Windows tools are built on GitHub Actions by `.github/workflows/mftool.yml`, which runs `cargo test --release
+--locked` and `cargo build --release --locked` for `win/mftool`, `win/ovbench`, `win/vkprobe` and `win/vcam` on
+`windows-latest` and uploads one artifact per tool. To build one locally, run `cargo build --release` in its folder;
+this needs Rust with the MSVC toolchain on Windows (`win/vcam` pins its toolchain in `rust-toolchain.toml`).
+
+The Python side is a uv project in `win/` (`pyproject.toml`, `uv.lock`, Python 3.12):
+
+```powershell
+uv sync --project win --locked
+uv run --project win python win\fetch_models.py      # the four ONNX models, sha256-checked
+uv run --project win python win\export_svdlut.py     # the SVDLUT backbone to ONNX
+uv run --project win python win\prep_models.py       # 8-bit prepared copies the engine loads
+uv run --project win python win\test_prep_models.py  # checks them against the sources
 ```
 
-## License
+[win/README.md](win/README.md) has the full recipes for each tool, including every state change and its undo.
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe, MediaPipe and
-Noto Color Emoji are under their own licenses, listed in [NOTICE](NOTICE).
+The engine crates are a Cargo workspace in `engine/` (for example `cargo test --release -p cv-npu` from `engine/`).
+What each needs:
+
+- `cv-gpu`, `cv-pre` and `cv-post` compile their shaders with `glslc` (from shaderc) at build time, and their tests
+  need a Vulkan GPU.
+- `cv-npu` loads the OpenVINO runtime at run time and reads the prepared models from the data folder.
+- Most engine tests compare against golden fixtures rendered by `bench/golden.py`. The fixtures are made from webcam
+  recordings, so they are never in the repository; tests skip or fail with a message when they are missing.
+
+## Upstream, Linux and AMD
+
+deSpudder supports Windows only for now. The inherited Linux layer (V4L2 capture, v4l2loopback output, VA-API decode,
+Arch and systemd packaging, the GTK tray app) is being removed, and Linux support will be rebuilt later from scratch.
+AMD support has been removed. If you want ClearVideo on Linux or an AMD Ryzen AI laptop today, use upstream
+[ClearVideo](https://github.com/LLJY/clearvideo).
+
+## Licence and credits
+
+GPL-3.0-or-later; see [LICENSE](LICENSE). deSpudder is a modified fork of ClearVideo, Copyright (C) 2026 Lucas Lee
+Jing Yi. Third-party code and models (SVDLUT, YuNet, Longpipe, MediaPipe hand models, Noto Color Emoji, VCamSample and
+others) are under their own licences, listed in [NOTICE](NOTICE). The colour net's published weights were trained on
+the PPR10K dataset, which is licensed for non-commercial research only.

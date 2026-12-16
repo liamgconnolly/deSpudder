@@ -4,15 +4,17 @@ Copyright (C) 2026 Lucas Lee Jing Yi
 ClearVideo is free software, licensed under the GNU General Public License version 3 or (at your option) any later
 version; see LICENSE.
 
+deSpudder is a modified fork of ClearVideo, by Liam G. Connolly, 2026, under the same licence.
+
 Third-party code and models
 ---------------------------
 
 SVDLUT (https://github.com/WontaeaeKim/SVDLUT), Apache License 2.0
   - bench/enhance_lut.py re-implements its network and its CPU slicing/LUT-transform kernel in PyTorch.
   - bench/parity/svd/ holds a copy of its CPU kernel and an adapted binding (parity tests only).
-  - The engine runs the PPR10K retoucher "c" checkpoint (pretrained/ppr10K_c.pth). bench/setup.sh downloads it;
-    win/export_svdlut.py exports its ResNet-18 backbone to ONNX (run with OpenVINO) and bench/export_heads.py its
-    heads (svdlut_heads.bin), both derived from that checkpoint.
+  - The engine runs the PPR10K retoucher "c" checkpoint (pretrained/ppr10K_c.pth) as its colour and tone net.
+    bench/setup.sh and win/export_svdlut.py download it; win/export_svdlut.py exports its ResNet-18 backbone to ONNX
+    (run with OpenVINO) and bench/export_heads.py its heads (svdlut_heads.bin), both derived from that checkpoint.
 
 Image-Adaptive-3DLUT (https://github.com/HuiZeng/Image-Adaptive-3DLUT), Apache License 2.0
   - bench/enhance_lut.py re-implements its network and trilinear kernel; bench/parity/tri3d/ holds a copy and an
@@ -23,7 +25,8 @@ LPTN (https://github.com/csjliang/LPTN) and MobileIE (https://github.com/AVC2-UE
 
 YuNet face detector (https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), MIT License,
 Copyright (c) 2020 Shiqi Yu
-  - bench/setup.sh downloads face_detection_yunet_2023mar.onnx; it runs with OpenVINO on the Intel NPU.
+  - bench/setup.sh and win/fetch_models.py download face_detection_yunet_2023mar.onnx; it runs with OpenVINO on the
+    Intel NPU.
 
 Longpipe person matting (https://github.com/sb2702/longpipe, weights https://huggingface.co/Longpipe/longpipe),
 MIT License, Copyright (c) 2026 Sam Bhattacharyya
@@ -35,12 +38,17 @@ MIT License, Copyright (c) 2026 Sam Bhattacharyya
 MediaPipe hand models, Apache License 2.0, via OpenCV Zoo:
   - Palm detection: https://github.com/opencv/opencv_zoo/tree/main/models/palm_detection_mediapipe
   - Hand landmarks: https://github.com/opencv/opencv_zoo/tree/main/models/handpose_estimation_mediapipe
-  - bench/setup.sh downloads the 2023feb ONNX models; both run with OpenVINO on the Intel NPU for gesture reactions.
+  - bench/setup.sh and win/fetch_models.py download the 2023feb ONNX models; both run with OpenVINO on the Intel NPU
+    for gesture reactions.
 
 Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font License 1.1
-  - engine/setup/emoji_atlas.py renders glyphs from the system font into reactions.atlas at package build time.
-    The package installs the atlas in /usr/share/clearvideo/reactions.atlas; no font file is bundled.
+  - engine/setup/emoji_atlas.py renders four glyphs from the installed Noto Color Emoji font into reactions.atlas,
+    outside the repository; no font file is bundled.
   - License: https://github.com/googlefonts/noto-emoji/blob/main/LICENSE
+
+VCamSample (https://github.com/smourier/VCamSample), MIT License
+  - win/vcam's media source is "a Rust port of the structure of smourier/VCamSample's VCamSampleSource (MIT)"
+    (win/vcam/src/lib.rs). .github/workflows/vcamsample.yml builds the unmodified sample and ships its LICENSE with it.
 
 PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
 Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on. The PPR10K dataset is

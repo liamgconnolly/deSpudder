@@ -1,5 +1,9 @@
 # Round 2: a thin end-to-end path to apps on Windows, and what it costs in power (rev 7, APPROVED by Liam 2026-12-16 00:31 UTC)
 
+> Closed: an approved round plan, kept for the record. It is not updated; paths and facts in it may be out of date.
+> The R1 power figures quoted under "What R1 settled" were later declared invalid: the baselines were taken in Modern
+> Standby (DECISIONS, 2026-12-16 01:58 UTC).
+
 Planning lead, 2026-12-16. Status: DRAFT, reviews complete (rev 7 folds in the strongest model's second look: 3 fixes), to Liam.
 Builds on R1 (rounds/R1-PLAN.md rev 11; leads/results/reports/2026-12-15_r1-*.md, 2026-12-16_r1-steps1-3.md).
 Reviews: orchestrator/reviews/2026-12-16-R2-plan/ (1-5 cheaper model, 6 strongest: 8 must-fix and 6 optional, folded in).
