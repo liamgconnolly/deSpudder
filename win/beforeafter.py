@@ -211,9 +211,9 @@ def main():
     if a.blur and not a.variant_only:
         import background
 
-        if not background.QNET.exists():
-            sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
-                     "calibrate` (bench's NPU build step) first, or leave --blur off")
+        if not background.LONGPIPE.exists():
+            sys.exit(f"--blur needs the segmentation net {background.LONGPIPE}: run bench/setup.sh first, "
+                     "or leave --blur off")
     # Variants: suffix -> (look, the chain sees faces, SVDLUT on, net). The flags below make one extra variant.
     face_step = f"-face{a.face:+d}" if a.face else ""
     look = {**({"color": -2} if a.sat1 else {}), **({"face": a.face} if a.face else {})} or None
