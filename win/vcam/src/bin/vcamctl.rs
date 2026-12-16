@@ -25,6 +25,10 @@
 //!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
 //!       bright window down and a dark room up, keeping detail and colour. Off by default. `--tone-mid` keeps the
 //!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
+//!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
+//!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
+//!       off .. 1), `tone_mid` (true/false). Command-line values hold until the file sets them; unknown keys are
+//!       reported and ignored.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -805,6 +809,83 @@ mod win {
         (hi as f32 * 100.0 / n as f32, mean)
     }
 
+    /// Live settings from the settings file (M1): each key the file sets.
+    #[derive(Debug, Default, PartialEq)]
+    struct Settings {
+        tonemap: Option<f32>,
+        tone_mid: Option<bool>,
+    }
+
+    /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one warning
+    /// per line it skipped (unknown key, bad value).
+    fn parse_settings(text: &str) -> (Settings, Vec<String>) {
+        let (mut s, mut warn) = (Settings::default(), Vec::new());
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+                warn.push(format!("line {}: expected key = value", n + 1));
+                continue;
+            };
+            match k {
+                "tonemap" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => s.tonemap = Some(x),
+                    _ => warn.push(format!("line {}: tonemap takes 0..1, got {v}", n + 1)),
+                },
+                "tone_mid" => match v.parse::<bool>() {
+                    Ok(b) => s.tone_mid = Some(b),
+                    Err(_) => warn.push(format!("line {}: tone_mid takes true or false, got {v}", n + 1)),
+                },
+                _ => warn.push(format!("line {}: unknown key {k}", n + 1)),
+            }
+        }
+        (s, warn)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn settings_parse() {
+        let (s, w) = parse_settings("# look\ntonemap = 0.4 # live\n\ntone_mid=true\nfoo = 1\ntonemap = 2\nbad line\n");
+        assert_eq!(s, Settings { tonemap: Some(0.4), tone_mid: Some(true) });
+        assert_eq!(w.len(), 3, "{w:?}");
+    }
+
+    /// The settings file watch: its path, the modification time last read, and when it was last checked.
+    struct Watch {
+        path: Option<std::path::PathBuf>,
+        stamp: Option<std::time::SystemTime>,
+        checked: Option<Instant>,
+    }
+
+    impl Watch {
+        fn new() -> Watch {
+            let path = std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("settings.txt"));
+            Watch { path, stamp: None, checked: None }
+        }
+
+        /// The file's settings when it changed since the last call (checked at most once a second).
+        fn poll(&mut self) -> Option<Settings> {
+            if self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return None;
+            }
+            self.checked = Some(Instant::now());
+            let path = self.path.as_ref()?;
+            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            if self.stamp == Some(stamp) {
+                return None;
+            }
+            self.stamp = Some(stamp);
+            let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
+            let (s, warn) = parse_settings(&text);
+            for w in warn {
+                eprintln!("settings: {w} (ignored)");
+            }
+            Some(s)
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn luma_stats_counts_clip_and_face_core() {
@@ -855,6 +936,7 @@ mod win {
         /// (0..255 code values) over the AE face's core, input then output (frames with a face only).
         clip: [Vec<f32>; 2],
         face_y: [Vec<f32>; 2],
+        watch: Watch,
     }
 
     impl Engine {
@@ -874,6 +956,7 @@ mod win {
                 setup_submits: None,
                 clip: [vec![], vec![]],
                 face_y: [vec![], vec![]],
+                watch: Watch::new(),
             })
         }
 
@@ -882,6 +965,17 @@ mod win {
         unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
             let t = Instant::now();
             self.setup_submits.get_or_insert(self.gpu.submissions());
+            if let Some(s) = self.watch.poll() {
+                if let Some(v) = s.tonemap {
+                    TONEMAP.store(v.to_bits(), Ordering::Relaxed);
+                }
+                if let Some(m) = s.tone_mid {
+                    TONE_MID.store(m, Ordering::Relaxed);
+                }
+                let (v, m) = (f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
+                self.pipe.set_tonemap(v, m);
+                eprintln!("settings: tonemap {v}{}", if m { " mid" } else { "" });
+            }
             // bench's assumption when MF reports nothing: BT.601 studio range
             let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
             let fmt = cv_gpu::Nv12Format { full_range: yuv.1 == MFNominalRange_0_255.0 as u32, ..base };

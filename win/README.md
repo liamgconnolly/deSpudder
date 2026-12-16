@@ -498,7 +498,10 @@ when the session ends; if vcamctl is killed instead, `mftool camprops restore` f
 (with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
-and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. beforeafter takes the same
+and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
+is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies it from the next frame, with no camera
+reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
+sets a key). The JSON keys report the last values. beforeafter takes the same
 `--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 
