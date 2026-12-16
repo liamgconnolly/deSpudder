@@ -1,0 +1,103 @@
+"""Before/after look at one webcam take (plans: orchestrator Q1-PLAN rev 1). A CPU stand-in for the real engine: it
+shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
+anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
+
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur]
+
+Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
+  beforeafter-<take>.mp4          left: the raw take, right: 14_maf
+  beforeafter-<take>-blur.mp4     the same with background blur on (--blur; needs the segmentation model)
+  beforeafter-<take>-<frame>.png  3 stills, side by side
+Prints numbers only (frames, s/frame). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
+win\\export_svdlut.py fetches into <data>\\models\\weights.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchwin  # noqa: E402  (paths, stubs, private-folder guard; before any bench module)
+
+os.environ.setdefault("CLEARVIDEO_WEIGHTS", str(benchwin.MODELS / "weights"))
+import chains  # noqa: E402
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+
+def encoder(path, w, h):
+    """ffmpeg reading raw RGB frames on stdin, writing H.264 (plays in Windows' own players)."""
+    ff = Path(os.environ["DESPUDDER_FFMPEG"]) / "ffmpeg" if os.environ.get("DESPUDDER_FFMPEG") else "ffmpeg"
+    return subprocess.Popen([str(ff), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{w}x{h}", "-r", "30", "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+                             "-pix_fmt", "yuv420p", str(path)], stdin=subprocess.PIPE)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("take")
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--frames", type=int, default=None, help="default: to the end of the take")
+    ap.add_argument("--blur", action="store_true", help="also write a version with background blur on")
+    a = ap.parse_args()
+
+    take = Path(a.take)
+    take = take if take.exists() else benchwin.RECORDINGS / take
+    take = benchwin.private(take.with_suffix(".nv12"))
+    meta = benchwin.take_meta(take)
+    if (meta["width"], meta["height"]) != (chains.W, chains.H):
+        sys.exit(f"the take is {meta['width']}x{meta['height']}; the chain expects {chains.W}x{chains.H}")
+    stop = meta["frames"] if a.frames is None else min(meta["frames"], a.start + a.frames)
+    n = stop - a.start
+    if n < 1:
+        sys.exit("no frames in that range")
+    out = benchwin.private(benchwin.DATA / "results" / "private")
+    out.mkdir(parents=True, exist_ok=True)
+
+    if a.blur:
+        import background
+
+        if not background.QNET.exists():
+            sys.exit(f"--blur needs the segmentation net's calibration {background.QNET}: run `python npu\\longpipe.py "
+                     "calibrate` (bench's NPU build step) first, or leave --blur off")
+    looks = {"": None, **({"-blur": {"background": "blur"}} if a.blur else {})}
+    runs = {k: chains.build_stages(chains.SHIPPED_CHAIN, look) for k, look in looks.items()}
+    encs = {k: encoder(out / f"beforeafter-{take.stem}{k}.mp4", 2 * chains.W, chains.H) for k in runs}
+    stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
+    tracker = chains.FaceTracker()
+    t_cpu, t0 = 0.0, time.perf_counter()
+    try:
+        for j, (i, _, rgb) in enumerate(benchwin.take_frames(take, a.start, stop)):
+            # as chains.run_chain: the face tracker ticks every frame and sees YuNet every FACE_EVERY-th
+            tracker.tick(chains.frame_ns(j))
+            if j % chains.FACE_EVERY == 0:
+                tracker.observe(chains.faces_of(rgb))
+            tracker.settle()
+            for k, stages in runs.items():
+                ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
+                x = rgb.astype(np.float32) / 255
+                c0 = time.process_time()
+                for s in stages:
+                    x = s(x, ctx)
+                t_cpu += time.process_time() - c0
+                pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
+                encs[k].stdin.write(pair.tobytes())
+                if i in stills and k == "":
+                    cv2.imwrite(str(out / f"beforeafter-{take.stem}-{i}.png"), cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
+            if j in (9, n - 1) or (j + 1) % 60 == 0:
+                print(f"frame {j + 1}/{n}: {t_cpu / (j + 1) / len(runs):.2f} s/frame per chain (CPU), "
+                      f"{(time.perf_counter() - t0) / (j + 1):.2f} s/frame wall", flush=True)
+    finally:
+        for e in encs.values():
+            e.stdin.close()
+            e.wait()
+    bad = [k for k, e in encs.items() if e.returncode]
+    if bad:
+        sys.exit(f"ffmpeg failed for {bad}")
+    print(f"done: {n} frames, {len(runs)} chain(s), {len(stills)} stills, outputs in <data>\\results\\private")
+
+
+if __name__ == "__main__":
+    main()

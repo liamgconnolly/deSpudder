@@ -248,3 +248,18 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 
    These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
    If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
+
+## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
+
+A CPU stand-in for the engine: upstream's shipped chain 14_maf at the default look, offline, on one take. It shows the
+look only (about 1 s per frame on CPU), not speed or power. Outputs go to `$D\results\private` only and never leave
+the laptop; delete them with the take unless Liam says keep. Prints numbers only.
+
+       & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
+       uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur]
+
+Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264, needs ffmpeg as above) and three
+side-by-side PNG stills. `--blur` adds `beforeafter-<take>-blur.mp4`; it needs bench's segmentation calibration
+(`npu\longpipe.py calibrate`) and stops with that instruction if it is missing. Undo:
+`Remove-Item -Recurse $D\results\private`.
