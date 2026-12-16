@@ -54,7 +54,8 @@ pub fn current_user_sid() -> windows::core::Result<String> {
 
 /// Rejects anything that is not a plain SID string, so it can be pasted into SDDL safely.
 pub fn is_sid(s: &str) -> bool {
-    s.starts_with("S-1-") && s.len() < 200 && s[4..].split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    // A domain or local account (S-1-5-21-...) only: never a well-known group such as Everyone.
+    s.starts_with("S-1-5-21-") && s.len() < 200 && s[4..].split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Rejects a name suffix with anything but [0-9a-f] (it becomes part of Global\ object names).

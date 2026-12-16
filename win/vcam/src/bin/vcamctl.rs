@@ -7,8 +7,8 @@
 //!       Removes the camera on exit. Prints and saves counts and times only.
 //!   vcamctl consume [--gpu] [--frames N] [--out consume.json]
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
-//!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device so it can get DXGI
-//!       (GPU) samples. Saves counts and times only; no pixels are written anywhere.
+//!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
+//!       DXGI (GPU) samples arrive. `run --cpu` makes the source ignore any D3D manager (system-memory samples). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
 fn main() {
@@ -28,6 +28,7 @@ fn main() {
 mod win {
     use core::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    use vcamsrc::keyed_acquire;
     use vcamsrc::proto::*;
     use vcamsrc::sec::{Sa, current_user_sid};
     use windows::Win32::Devices::Properties::*;
@@ -61,9 +62,9 @@ mod win {
         }
         let out: Option<String> = arg(&args, "--out")?;
         let (json, code) = match args.first().map(String::as_str) {
-            Some("run") => (run(arg(&args, "--seconds")?)?, 0),
+            Some("run") => (run(arg(&args, "--seconds")?, args.iter().any(|a| a == "--cpu"))?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -109,17 +110,18 @@ mod win {
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         frame_evt: HANDLE,
         tex: Vec<ID3D11Texture2D>,
+        ctx: ID3D11DeviceContext,
     }
     impl Opened {
         fn hdr(&self) -> &Header {
             unsafe { &*(self.view.Value as *const Header) }
         }
-        unsafe fn open(suffix: &str, dev: &ID3D11Device1) -> Res<Opened> {
+        unsafe fn open(suffix: &str, dev: &ID3D11Device1, ctx: &ID3D11DeviceContext) -> Res<Opened> {
             unsafe {
                 let n = wide(&name(suffix, "section"));
                 let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
                 let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
-                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![] };
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone() };
                 if view.Value.is_null() {
                     return Err("map section failed".into());
                 }
@@ -144,6 +146,10 @@ mod win {
     impl Drop for Opened {
         fn drop(&mut self) {
             unsafe {
+                // Let go of the textures now, so the source's next session can reuse their names at once.
+                self.tex.clear();
+                self.ctx.ClearState();
+                self.ctx.Flush();
                 if !self.view.Value.is_null() {
                     let _ = UnmapViewOfFile(self.view);
                 }
@@ -156,11 +162,11 @@ mod win {
         }
     }
 
-    fn run(seconds: Option<f64>) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds).map_err(|e| e.to_string()) }
+    fn run(seconds: Option<f64>, cpu: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -221,6 +227,7 @@ mod win {
             cam.SetString(&GUID::from_u128(ATTR_SUFFIX), &HSTRING::from(&suffix)).map_err(|e| e.to_string())?;
             cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
+            cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
             let prop = |pid: u32, ty: DEVPROPTYPE, data: &[u8]| {
                 let key = DEVPROPKEY { fmtid: GUID::from_u128(ATTR_BASE), pid };
                 if let Err(e) = cam.AddProperty(&key, ty, data) {
@@ -231,6 +238,7 @@ mod win {
             prop(2, DEVPROP_TYPE_STRING, &wbytes(&suffix));
             prop(3, DEVPROP_TYPE_STRING, &wbytes(&sid));
             prop(4, DEVPROP_TYPE_UINT32, &session.to_le_bytes());
+            prop(5, DEVPROP_TYPE_UINT32, &(cpu as u32).to_le_bytes());
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
 
@@ -245,6 +253,7 @@ mod win {
             let mut next = MFGetSystemTime();
             let mut seq = 0u64;
             let mut end_reason = "ctrl+c";
+            let mut skipped = 0u64;
 
             let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
                 if let Some(o) = o {
@@ -267,7 +276,8 @@ mod win {
                     end_reason = "seconds";
                     break;
                 }
-                let due = -((next - MFGetSystemTime()).max(1));
+                // Not streaming: no frame timer, only a 1 s wake for the deadline.
+                let due = if opened.is_some() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
                 SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
                 let w = WaitForMultipleObjects(&[QUIT, start_evt, stop_evt, timer], false, 1000);
                 match w.0 {
@@ -275,7 +285,7 @@ mod win {
                     1 => {
                         starts += 1;
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
-                        match Opened::open(&suffix, &dev1) {
+                        match Opened::open(&suffix, &dev1, &ctx) {
                             Ok(o) => {
                                 eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
                                 last_reads = (0, Instant::now());
@@ -308,7 +318,14 @@ mod win {
                             continue;
                         }
                         let time = MFGetSystemTime();
-                        write_frame(&ctx, &staging, o, seq, time)?;
+                        match write_frame(&ctx, &staging, o, seq, time) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                skipped += 1; // the source held the slot: drop this frame, keep going
+                                continue;
+                            }
+                            Err(er) => return Err(er),
+                        }
                         seq += 1;
                         frames += 1;
                         if written.len() < 1_000_000 {
@@ -338,7 +355,9 @@ mod win {
                 ("source_stops", stops.to_string()),
                 ("open_errors", open_errors.to_string()),
                 ("stale_closes", stale_closes.to_string()),
+                ("force_cpu", cpu.to_string()),
                 ("frames_written", frames.to_string()),
+                ("frames_skipped_slot_busy", skipped.to_string()),
                 ("write_interval_median_ms", format!("{med:.3}")),
                 ("write_interval_p95_ms", format!("{p95:.3}")),
                 ("write_intervals", n.to_string()),
@@ -353,7 +372,8 @@ mod win {
 
     /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
     /// chroma. Written through the staging texture into ring slot seq % RING under its keyed mutex.
-    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, seq: u64, time: i64) -> Res<()> {
+    /// Ok(false): the slot's keyed mutex was busy for 100 ms and the frame was dropped.
+    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, seq: u64, time: i64) -> Res<bool> {
         unsafe {
             let (w, h) = (W as usize, H as usize);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -370,19 +390,21 @@ mod win {
             stamp(y, pitch, time);
             ctx.Unmap(staging, 0);
 
-            let slot = (seq % RING as u64) as usize;
             let hd = o.hdr();
+            let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
+            let slot = ((wseq - 1) % RING as u64) as usize; // the slot the source reads for write_seq
             let km: IDXGIKeyedMutex = o.tex[slot].cast().map_err(|e| e.to_string())?;
-            km.AcquireSync(0, 100).map_err(|e| format!("keyed mutex: {e}"))?;
+            if !keyed_acquire(&km, 0, 100).map_err(|e| format!("keyed mutex: {e}"))? {
+                return Ok(false);
+            }
             ctx.CopyResource(&o.tex[slot], staging);
             ctx.Flush();
             km.ReleaseSync(0).map_err(|e| e.to_string())?;
-            let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
             hd.slot_time[slot].store(time, Ordering::Relaxed);
             hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
             hd.write_seq.store(wseq, Ordering::Release);
             SetEvent(o.frame_evt).map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -471,10 +493,9 @@ mod win {
                 times.push(ts);
                 arrivals.push(MFGetSystemTime());
                 let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
-                if buf.cast::<IMFDXGIBuffer>().is_ok() {
-                    dxgi += 1;
-                    continue; // shortcut: GPU samples are counted, not read back; the CPU run checks the stamp.
-                }
+                // GPU samples are counted and also read back (MF copies a DXGI buffer to memory on Lock2D), so the
+                // stamp is checked on both paths; a buffer that cannot be locked is counted, not failed.
+                dxgi += buf.cast::<IMFDXGIBuffer>().is_ok() as usize;
                 let (mut p, mut pitch) = (core::ptr::null_mut(), 0i32);
                 let b2 = buf.cast::<IMF2DBuffer>().ok();
                 let locked = match &b2 {
@@ -484,7 +505,7 @@ mod win {
                         buf.Lock(&mut p, None, None).is_ok()
                     }
                 };
-                if locked && pitch > 0 {
+                if locked && pitch >= W as i32 {
                     let y = core::slice::from_raw_parts(p, pitch as usize * STAMP_BLOCK);
                     stamp_checked += 1;
                     stamp_ok += (read_stamp(y, pitch as usize) == ts) as usize;
@@ -505,7 +526,8 @@ mod win {
             lat.sort_by(f64::total_cmp);
             let lat_med = lat.get(lat.len() / 2).copied().unwrap_or(0.0);
             let lat_p95 = lat.get((lat.len() * 95 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
-            let pass = got == frames && (gpu || stamp_ok == stamp_checked && stamp_checked > 0);
+            // --gpu must really get GPU samples; without it the stamp must be read on every frame it could lock.
+            let pass = got == frames && stamp_ok == stamp_checked && if gpu { dxgi > 0 } else { stamp_checked > 0 };
             Ok((
                 vec![
                     ("mode", q("consume")),

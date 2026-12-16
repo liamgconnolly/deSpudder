@@ -23,6 +23,24 @@ $D = "$env:USERPROFILE\Projects\deSpudder"
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 New-Item -ItemType Directory -Force "$D\snapshots", "$D\results" | Out-Null
 
+if (-not [Environment]::Is64BitProcess) { throw "use 64-bit PowerShell (the camera services and vcamsrc.dll are 64-bit)" }
+if (Get-Process vcamctl -ErrorAction SilentlyContinue) { throw "stop vcamctl first (Ctrl+C in its window)" }
+
+# Delete (or replace) a file the camera services may hold loaded: retry, restarting them once if it stays locked.
+function Free-Dll([scriptblock]$op) {
+    for ($i = 0; $i -lt 10; $i++) {
+        try { & $op; return } catch {
+            if ($i -eq 0) {
+                # Both are demand-start services and come back on the next camera use.
+                Write-Host "vcamsrc.dll is in use: restarting FrameServer and FrameServerMonitor (open camera apps lose the camera briefly)"
+                Restart-Service -Force FrameServerMonitor, FrameServer -ErrorAction SilentlyContinue
+            }
+            Start-Sleep 1
+        }
+    }
+    & $op   # last try: let its error stop the script
+}
+
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "run this from an elevated (Administrator) PowerShell"
 }
@@ -57,10 +75,13 @@ if ($Action -eq "install") {
     $src = Join-Path $PSScriptRoot "vcamsrc.dll"
     if (-not (Test-Path $src)) { throw "vcamsrc.dll is not next to this script ($PSScriptRoot)" }
     New-Item -ItemType Directory -Force $bin, $logs | Out-Null
-    Copy-Item -Force $src $dll
-    # LocalService (S-1-5-19) runs Frame Server; it may create and append files in the logs folder, nothing else here.
+    Free-Dll { Copy-Item -Force $src $dll }
+    # Only Administrators and SYSTEM own the data folder (ProgramData would let any user create files in it, and undo
+    # deletes it recursively); LocalService (S-1-5-19), which runs Frame Server, may write the logs folder only.
+    & icacls $data /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $data failed ($LASTEXITCODE)" }
     & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "icacls $logs failed ($LASTEXITCODE)" }
     $p = Start-Process regsvr32 -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "regsvr32 failed ($($p.ExitCode))" }
     Write-Host "installed. Undo: powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo"
@@ -72,16 +93,7 @@ if ($Action -eq "install") {
     }
     if (Test-Path $dll) { Start-Process regsvr32 -ArgumentList "/u", "/s", "`"$dll`"" -Wait | Out-Null }
     if (Test-Path $key) { Remove-Item -Recurse -Force $key }
-    if (Test-Path $dll) {
-        try { Remove-Item -Force $dll }
-        catch {
-            # The camera services keep the DLL loaded; both are demand-start and come back on the next camera use.
-            Write-Host "vcamsrc.dll is in use: restarting FrameServer and FrameServerMonitor (open camera apps lose the camera briefly)"
-            Restart-Service -Force FrameServerMonitor, FrameServer -ErrorAction SilentlyContinue
-            Start-Sleep 2
-            Remove-Item -Force $dll
-        }
-    }
+    if (Test-Path $dll) { Free-Dll { Remove-Item -Force $dll } }
     if ((Test-Path $bin) -and -not (Get-ChildItem $bin)) { Remove-Item $bin }
     $log = Join-Path $logs "vcamsrc.log"
     if (Test-Path $log) { Copy-Item $log "$D\results\vcamsrc-$stamp.log"; Write-Host "log kept: $D\results\vcamsrc-$stamp.log" }

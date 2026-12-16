@@ -24,6 +24,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::Security::IsTokenRestricted;
 use windows::core::*;
 
 fn e<T>(hr: HRESULT, why: &str) -> Result<T> {
@@ -63,6 +64,7 @@ struct Cfg {
     suffix: String,
     sid: String,
     session: u32,
+    force_cpu: bool,
     via: &'static str,
 }
 
@@ -103,6 +105,7 @@ unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
                 suffix: get_string(a, &GUID::from_u128(ATTR_SUFFIX))?,
                 sid: get_string(a, &GUID::from_u128(ATTR_SID))?,
                 session: a.GetUINT32(&GUID::from_u128(ATTR_SESSION)).ok()?,
+                force_cpu: a.GetUINT32(&GUID::from_u128(ATTR_FORCE_CPU)).unwrap_or(0) != 0,
                 via: "virtual camera attributes",
             })
         };
@@ -113,6 +116,7 @@ unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
                 suffix: s(dev_prop(a, 2)?),
                 sid: s(dev_prop(a, 3)?),
                 session: u32::from_le_bytes(sess.get(..4)?.try_into().ok()?),
+                force_cpu: dev_prop(a, 5).and_then(|b| b.first().copied()).unwrap_or(0) != 0,
                 via: "device properties",
             })
         };
@@ -179,6 +183,11 @@ impl IMFActivate_Impl for Activator_Impl {
             }
             *ppv = core::ptr::null_mut();
             let mut s = self.source.lock().unwrap();
+            // A source Frame Server already shut down answers MF_E_SHUTDOWN: make a fresh one for the next client.
+            if s.as_ref().is_some_and(|x| x.GetCharacteristics().is_err()) {
+                log("cached source was shut down: creating a new one");
+                *s = None;
+            }
             if s.is_none() {
                 dump(&self.attrs, "ActivateObject");
                 *s = Some(MediaSource::create(&self.attrs)?);
@@ -188,6 +197,11 @@ impl IMFActivate_Impl for Activator_Impl {
     }
     fn ShutdownObject(&self) -> Result<()> {
         log("ShutdownObject");
+        if let Some(s) = self.source.lock().unwrap().take() {
+            unsafe {
+                let _ = s.Shutdown();
+            }
+        }
         Ok(())
     }
     fn DetachObject(&self) -> Result<()> {
@@ -345,7 +359,7 @@ impl MediaSource {
 
             let cfg = read_cfg(act);
             match &cfg {
-                Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}", c.via, c.suffix, c.session, c.sid)),
+                Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}", c.via, c.suffix, c.session, c.sid, c.force_cpu)),
                 None => log("no usable config from the engine (attributes or device properties): stream start will fail"),
             }
             let stream = ComObject::new(MediaStream::new(cfg)?);
@@ -387,9 +401,11 @@ impl IMFMediaEventGenerator_Impl for MediaSource_Impl {
 
 impl IMFMediaSource_Impl for MediaSource_Impl {
     fn GetCharacteristics(&self) -> Result<u32> {
+        self.stream()?;
         Ok(MFMEDIASOURCE_IS_LIVE.0 as u32)
     }
     fn CreatePresentationDescriptor(&self) -> Result<IMFPresentationDescriptor> {
+        self.stream()?;
         unsafe { self.descriptor.Clone() }
     }
     fn Start(&self, pd: Ref<IMFPresentationDescriptor>, fmt: *const GUID, _pos: *const PROPVARIANT) -> Result<()> {
@@ -450,6 +466,7 @@ impl IMFMediaSource_Impl for MediaSource_Impl {
 
 impl IMFMediaSourceEx_Impl for MediaSource_Impl {
     fn GetSourceAttributes(&self) -> Result<IMFAttributes> {
+        self.stream()?;
         Ok(self.attrs.clone())
     }
     fn GetStreamAttributes(&self, id: u32) -> Result<IMFAttributes> {
@@ -459,8 +476,11 @@ impl IMFMediaSourceEx_Impl for MediaSource_Impl {
         Ok(self.stream()?.attrs.clone())
     }
     fn SetD3DManager(&self, m: Ref<IUnknown>) -> Result<()> {
-        let m = m.ok()?;
-        self.stream()?.set_manager(m.cast()?)
+        let s = self.stream()?;
+        match m.as_ref() {
+            Some(m) => s.set_manager(Some(m.cast()?)),
+            None => s.set_manager(None),
+        }
     }
 }
 
@@ -557,11 +577,12 @@ impl Transport {
                 let n = wname(name(&c.suffix, what));
                 OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(n.as_ptr()))
             };
-            let start_evt = open_evt("start").unwrap_or_else(|er| {
-                log(&format!("engine start event not opened: {er}"));
-                HANDLE::default()
-            });
-            let stop_evt = open_evt("stop").unwrap_or_default();
+            let mut g = Guard(vec![section, frame_evt], Some(view));
+            let restricted = IsTokenRestricted(HANDLE(-4isize as *mut c_void)).is_ok(); // -4: GetCurrentProcessToken()
+            let start_evt = open_evt("start").map_err(|er| Error::new(er.code(), format!("engine Start event not opened (token restricted: {restricted}): {er}")))?;
+            g.0.push(start_evt);
+            let stop_evt = open_evt("stop").map_err(|er| Error::new(er.code(), format!("engine Stop event not opened (token restricted: {restricted}): {er}")))?;
+            g.0.push(stop_evt);
 
             let mut dev = None;
             let mut ctx = None;
@@ -596,6 +617,7 @@ impl Transport {
                 let t = t.unwrap();
                 let n = wname(tex_name(&c.suffix, i));
                 let h = t.cast::<IDXGIResource1>()?.CreateSharedHandle(Some(&sa.sa), (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0, PCWSTR(n.as_ptr()))?;
+                g.0.push(h);
                 tex.push(t);
                 tex_handles.push(h);
             }
@@ -606,6 +628,7 @@ impl Transport {
             let mut staging = None;
             dev.CreateTexture2D(&td, None, Some(&mut staging))?;
 
+            core::mem::forget(g); // the Transport owns the handles and view from here
             let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
@@ -615,6 +638,23 @@ impl Transport {
             h.magic.store(MAGIC, Ordering::Release); // last: the engine checks it before anything else
             log(&format!("transport created for session {} (section, frame event, {RING} NV12 textures)", c.session));
             Ok(t)
+        }
+    }
+}
+
+/// Closes what Transport::create opened if it fails part way (a leaked named section would block every retry).
+struct Guard(Vec<HANDLE>, Option<MEMORY_MAPPED_VIEW_ADDRESS>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(v) = self.1 {
+                let _ = UnmapViewOfFile(v);
+            }
+            for h in &self.0 {
+                if !h.is_invalid() {
+                    let _ = CloseHandle(*h);
+                }
+            }
         }
     }
 }
@@ -645,6 +685,9 @@ struct State {
     transport: Option<Transport>,
     pending: VecDeque<Option<IUnknown>>,
     last_sent: u64,
+    /// Deliver failures in a row, and whether the stream is paused (Frame Server pauses a shared stream).
+    fails: u32,
+    paused: bool,
     waiter: Option<(std::thread::JoinHandle<()>, HANDLE)>,
 }
 
@@ -700,6 +743,8 @@ impl MediaStream {
                         transport: None,
                         pending: VecDeque::new(),
                         last_sent: 0,
+                        fails: 0,
+                        paused: false,
                         waiter: None,
                     }),
                     queue: MFCreateEventQueue()?,
@@ -723,22 +768,26 @@ impl MediaStream {
         Ok(())
     }
 
-    fn set_manager(&self, m: IMFDXGIDeviceManager) -> Result<()> {
+    fn set_manager(&self, m: Option<IMFDXGIDeviceManager>) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
+        // The engine can force system-memory samples (vcamctl run --cpu) to exercise the CPU copy path.
+        let m = m.filter(|_| !st.cfg.as_ref().is_some_and(|c| c.force_cpu));
         unsafe {
             if let Some(a) = &st.allocator {
-                a.SetDirectXManager(&m)?;
+                a.SetDirectXManager(m.as_ref().map(|m| m.cast::<IUnknown>()).transpose()?.as_ref())?;
             }
             if let Some((old, h)) = st.manager.take() {
                 let _ = old.CloseDeviceHandle(h);
             }
-            let h = m.OpenDeviceHandle()?;
-            st.manager = Some((m, h));
+            if let Some(m) = m {
+                let h = m.OpenDeviceHandle()?;
+                st.manager = Some((m, h));
+            }
         }
         if let Some(t) = st.transport.as_mut() {
             t.mgr_tex = None;
         }
-        log("D3D manager set: GPU samples");
+        log(if st.manager.is_some() { "D3D manager set: GPU samples" } else { "no D3D manager: system-memory samples" });
         Ok(())
     }
 
@@ -752,11 +801,26 @@ impl MediaStream {
                     None => return e(MF_E_NOT_INITIALIZED, "no engine config: is vcamctl running?"),
                 };
                 alloc.InitializeSampleAllocator(10, ty)?;
-                let t = Transport::create(&cfg)?;
+                // A previous session's objects can linger a moment after Stop (the engine closing its handles): retry.
+                let mut tries = 0;
+                let t = loop {
+                    match Transport::create(&cfg) {
+                        Ok(t) => break t,
+                        Err(er) if tries < 20 => {
+                            tries += 1;
+                            if tries == 1 {
+                                log(&format!("transport create failed, retrying for 1 s: {er}"));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(er) => {
+                            log(&format!("transport create failed: {er}"));
+                            return Err(er);
+                        }
+                    }
+                };
                 let frame_evt = t.frame_evt;
-                if !t.start_evt.is_invalid() {
-                    SetEvent(t.start_evt)?;
-                }
+                SetEvent(t.start_evt)?;
                 st.transport = Some(t);
                 st.last_sent = 0;
                 // The waiter: one thread blocked on the engine's frame event (or quit); no timer, no polling.
@@ -787,6 +851,7 @@ impl MediaStream {
         let w = {
             let mut st = self.sh.st.lock().unwrap();
             st.running = false;
+            st.paused = false;
             st.pending.clear();
             st.waiter.take()
         };
@@ -836,19 +901,30 @@ impl MediaStream {
 
 /// Answer pending requests with the newest engine frame not yet sent: one frame per request, newest wins.
 fn deliver_pending(sh: &Shared, st: &mut State) {
-    while !st.pending.is_empty() && st.running {
+    while !st.pending.is_empty() && st.running && !st.paused {
         let Some(t) = st.transport.as_ref() else { return };
         let seq = t.hdr().write_seq.load(Ordering::Acquire);
         if seq == 0 || seq == st.last_sent {
             return;
         }
         let token = st.pending.pop_front().unwrap();
-        match unsafe { deliver(sh, st, seq, token) } {
-            Ok(()) => st.last_sent = seq,
+        match unsafe { deliver(sh, st, seq, token.clone()) } {
+            Ok(()) => {
+                st.last_sent = seq;
+                st.fails = 0;
+            }
             Err(er) => {
-                log(&format!("deliver failed: {er}"));
-                unsafe {
-                    let _ = sh.queue.QueueEventParamVar(MEError.0 as u32, &GUID::zeroed(), er.code(), core::ptr::null());
+                // A missed keyed mutex or a device hiccup: keep the request and try again on the next frame. Only a
+                // second of failures in a row ends the client's stream.
+                st.fails += 1;
+                log(&format!("deliver failed ({} in a row): {er}", st.fails));
+                if st.fails >= 30 {
+                    unsafe {
+                        let _ = sh.queue.QueueEventParamVar(MEError.0 as u32, &GUID::zeroed(), er.code(), core::ptr::null());
+                    }
+                } else {
+                    st.pending.push_front(token);
+                    st.last_sent = seq; // wait for the next engine frame
                 }
                 return;
             }
@@ -881,8 +957,12 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                     }
                     let src = &t.mgr_tex.as_ref().unwrap()[slot];
                     let km: IDXGIKeyedMutex = src.cast()?;
-                    km.AcquireSync(0, 100)?;
-                    d.GetImmediateContext()?.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
+                    if !crate::keyed_acquire(&km, 0, 100)? {
+                        return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
+                    }
+                    let c = d.GetImmediateContext()?;
+                    c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
+                    c.Flush();
                     km.ReleaseSync(0)
                 })();
                 let _ = m.UnlockDevice(*h, false);
@@ -891,7 +971,9 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
             }
             _ => {
                 let km: IDXGIKeyedMutex = t.tex[slot].cast()?;
-                km.AcquireSync(0, 100)?;
+                if !crate::keyed_acquire(&km, 0, 100)? {
+                    return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "ring slot busy"));
+                }
                 t.ctx.CopyResource(&t.staging, &t.tex[slot]);
                 km.ReleaseSync(0)?;
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -903,6 +985,10 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         Ok(b) => {
                             let (mut p, mut pitch) = (core::ptr::null_mut(), 0i32);
                             b.Lock2D(&mut p, &mut pitch)?;
+                            if pitch < W as i32 {
+                                let _ = b.Unlock2D();
+                                return Err(Error::new(E_UNEXPECTED, format!("buffer pitch {pitch} (bottom-up or short)")));
+                            }
                             (p, pitch as usize, Some(b))
                         }
                         Err(_) => {
@@ -983,7 +1069,23 @@ impl IMFMediaStream2_Impl for MediaStream_Impl {
         log(&format!("SetStreamState {}", v.0));
         match v {
             MF_STREAM_STATE_STOPPED => self.stop(),
+            MF_STREAM_STATE_PAUSED => {
+                let mut st = self.sh.st.lock().unwrap();
+                if !st.running {
+                    return Err(MF_E_INVALID_STATE_TRANSITION.into());
+                }
+                st.paused = true;
+                Ok(())
+            }
             MF_STREAM_STATE_RUNNING => {
+                {
+                    let mut st = self.sh.st.lock().unwrap();
+                    if st.running && st.paused {
+                        st.paused = false;
+                        deliver_pending(&self.sh, &mut st);
+                        return Ok(());
+                    }
+                }
                 let ty = unsafe { self.descriptor.GetMediaTypeHandler()?.GetCurrentMediaType()? };
                 self.start(&ty)
             }
@@ -991,7 +1093,12 @@ impl IMFMediaStream2_Impl for MediaStream_Impl {
         }
     }
     fn GetStreamState(&self) -> Result<MF_STREAM_STATE> {
-        Ok(if self.running() { MF_STREAM_STATE_RUNNING } else { MF_STREAM_STATE_STOPPED })
+        let st = self.sh.st.lock().unwrap();
+        Ok(match (st.running, st.paused) {
+            (false, _) => MF_STREAM_STATE_STOPPED,
+            (true, true) => MF_STREAM_STATE_PAUSED,
+            (true, false) => MF_STREAM_STATE_RUNNING,
+        })
     }
 }
 

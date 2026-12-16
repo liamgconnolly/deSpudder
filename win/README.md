@@ -282,9 +282,12 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe run --seconds 120 --out $D\results\vcam-run.json        # terminal 1, normal user
        .\vcamctl.exe consume --frames 300 --out $D\results\vcam-cpu.json     # terminal 2: system-memory samples
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
-       powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated
+       .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # source ignores the GPU: CPU copy path
+       powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
 
-`consume` passes (exit 0) when it read every frame and, for system-memory samples, every stamped time equals the
-sample time the app got (the engine's time passed through). `run` reports how the source started and stopped, frames
+Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
+stamped time equal to the sample time the app got (the engine's time passed through); with `--gpu` it must also have
+got GPU (DXGI) samples. Run `consume` (without `--gpu`) once against `run --cpu` too, so the source's CPU copy is
+exercised whatever Frame Server hands it. `run` reports how the source started and stopped, frames
 written, and what the source delivered (GPU vs CPU samples). `C:\ProgramData\deSpudder\logs\vcamsrc.log` says how the
 config reached the source (virtual camera attributes or device properties) and every attribute it was given.

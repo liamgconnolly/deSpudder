@@ -25,6 +25,16 @@ pub fn log(msg: &str) {
     }
 }
 
+/// IDXGIKeyedMutex::AcquireSync; Ok(false) on a timeout, which the generated wrapper reports as success (WAIT_TIMEOUT
+/// is a success code), so it must be read from the raw HRESULT.
+#[cfg(windows)]
+pub fn keyed_acquire(km: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex, key: u64, ms: u32) -> windows::core::Result<bool> {
+    use windows::core::Interface;
+    let hr = unsafe { (Interface::vtable(km).AcquireSync)(km.as_raw(), key, ms) };
+    hr.ok()?;
+    Ok(hr.0 == 0)
+}
+
 #[cfg(windows)]
 mod dll {
     use crate::proto::CLSID_VCAM;
