@@ -329,8 +329,9 @@ opened on the app's device too); only the misc flags do. "stream stopped" report
 GPU copy was known done (the wait is bounded at 10 ms).
 
 To find where a latency tail comes from: "stream stopped" also gives the median, p99 and max time from the engine's
-stamp to the hand-over to Frame Server, and consume's JSON adds `read_wait_p99_ms` (time blocked in ReadSample) and
-`app_work_p99_ms` (consume's own time between frames). A large `engine_to_app_p99_ms` with a small hand-over p99
+stamp to the sample being queued on the source's event queue (this includes the GPU copy and its bounded wait), and
+consume's JSON adds `read_wait_p99_ms` (time blocked in a ReadSample that returned a frame) and `app_work_p99_ms`
+(consume's own time from a frame's arrival to its next ReadSample call). A large `engine_to_app_p99_ms` with a small hand-over p99
 points at Frame Server or the app side, not the source.
 
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each

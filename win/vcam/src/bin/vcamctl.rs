@@ -1038,10 +1038,14 @@ mod win {
             let mut times = vec![];
             let mut arrivals = vec![];
             let mut calls = vec![]; // when each ReadSample that returned a frame was called
+            let (mut last_arrival, mut app_work) = (None::<i64>, vec![]); // frame arrival to the very next ReadSample call
             let mut first_ms = None;
             while got < frames && t0.elapsed() < Duration::from_secs(60 + frames as u64 / 10) {
                 let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
                 let called = MFGetSystemTime();
+                if let Some(a) = last_arrival.take() {
+                    app_work.push((called - a) as f64 / 1e4);
+                }
                 reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
                 if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
                     gaps += 1;
@@ -1054,8 +1058,10 @@ mod win {
                 got += 1;
                 PROGRESS.store(got, Ordering::Relaxed);
                 times.push(ts);
-                arrivals.push(MFGetSystemTime());
+                let arrived = MFGetSystemTime();
+                arrivals.push(arrived);
                 calls.push(called);
+                last_arrival = Some(arrived);
                 let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
                 // GPU samples are counted and also read back (MF copies a DXGI buffer to memory on Lock2D), so the
                 // stamp is checked on both paths; a buffer that cannot be locked is counted, not failed.
@@ -1117,7 +1123,7 @@ mod win {
                 v.get((v.len() * 99 / 100).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
             };
             let read_wait_p99 = p99(calls.iter().zip(&arrivals).map(|(c, a)| (a - c) as f64 / 1e4).collect());
-            let app_work_p99 = p99(arrivals.iter().zip(calls.iter().skip(1)).map(|(a, c)| (c - a) as f64 / 1e4).collect());
+            let app_work_p99 = p99(app_work);
             // --gpu must really get GPU samples; without it the stamp must be read on every frame it could lock.
             let pass = got == frames && stamp_ok == stamp_checked && if gpu { dxgi > 0 } else { stamp_checked > 0 };
             Ok((
