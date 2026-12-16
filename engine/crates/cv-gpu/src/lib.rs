@@ -17,7 +17,7 @@ mod shaders {
 }
 
 pub use cmd::{Cmd, Timestamps};
-pub use convert::{PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
+pub use convert::{Nv12Format, Nv12In, PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
 pub use gpu::Gpu;
 pub use hist::Hist;
 

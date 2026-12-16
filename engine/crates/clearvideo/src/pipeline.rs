@@ -248,8 +248,8 @@ impl Pipeline {
     /// Processes one decoded camera frame captured at `ts_ns` (source time, ns: the capture timestamp, or the frame
     /// index at 30 fps in a replay; the face tracker's holds and the primary's 2 s run on it) and packs it into `out`:
     /// the post-chain's last pass writes it, the bypass converts `frame`. `frame` is an Rgba16f `WIDTH` x `HEIGHT`
-    /// image of sRGB-encoded RGB on the 8-bit grid (k/255 in [0, 1], full-range BT.601 from the camera's YCbCr), alpha
-    /// 1: what the VA-API MJPEG decoder handed the pre-chain, and what `cv_gpu::upload_rgb` makes of rgb24 / 255. Its
+    /// image of sRGB-encoded RGB on the 8-bit grid (k/255 in [0, 1]), alpha 1: what `cv_gpu::Nv12In` makes of the
+    /// camera's NV12 (bench's conversion, bit-exact) and `cv_gpu::upload_rgb` of rgb24 / 255. Its
     /// writes must be submitted to the queue before this call. The bytes are valid until `out`'s converter is used
     /// again.
     pub fn process<'o>(&mut self, gpu: &Gpu, frame: &Image, ts_ns: u64, out: PackOut<'o>) -> Result<&'o [u8]> {

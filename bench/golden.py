@@ -32,6 +32,8 @@ Layout, `~/.cache/clearvideo/golden/<take>/` (Windows: `<data>/bench-home/.cache
 the engine's tests find both through `cv_gpu::cache_dir()`; regenerable; never commit):
     <take>.rgb       NV12 takes: the N input frames as rgb24, back to back (benchwin.nv12_to_rgb with the take's range
                      and matrix: the same conversion win/beforeafter.py uses). index.json: source "nv12", input, assumed
+    <take>.nv12      NV12 takes: the same N frames as the camera gave them (index.json: nv12, nominal_range,
+                     yuv_matrix as MF reported them, -1 = not reported): the engine's NV12 input pass is checked on them
     <take>.mjpeg     MJPEG clips: the N JPEG packets of those frames, concatenated, byte-exact copies of the .mkv packets
                      (ffmpeg -c:v copy). ffmpeg-decoding it to rgb24 equals `chains.read_frames` (verified at
                      render time). Each packet is a baseline 4:2:2 JPEG (SOI, DQT, ... with DHT tables, no JFIF
@@ -727,8 +729,13 @@ def _source(take, start, n, d):
             sys.exit(f"{nv12}: {len(frames)} frames from frame {start}, {n} wanted: record a longer take")
         bw.private(d)
         (d / f"{take}.rgb").write_bytes(frames.tobytes())
-        return frames, {"source": "nv12", "input": f"{take}.rgb", "assumed": meta["assumed"], "start": start,
-                        "start_s": round(float(meta["qpc_ns"][start]) / 1e9, 3)}
+        size = meta["frame_bytes"]
+        with open(nv12, "rb") as f:  # the same frames as the camera gave them: the engine's NV12 input pass is checked
+            f.seek(start * size)     # against <take>.rgb with them
+            (d / f"{take}.nv12").write_bytes(f.read(len(frames) * size))
+        return frames, {"source": "nv12", "input": f"{take}.rgb", "nv12": f"{take}.nv12", "assumed": meta["assumed"],
+                        "nominal_range": meta.get("nominal_range", -1), "yuv_matrix": meta.get("yuv_matrix", -1),
+                        "start": start, "start_s": round(float(meta["qpc_ns"][start]) / 1e9, 3)}
     src = CLIPS / take / f"{CLIP}.mkv"
     frames = chains.read_frames(src, start, n)
     sizes = _write_mjpeg(src, start, frames, d / f"{take}.mjpeg")
