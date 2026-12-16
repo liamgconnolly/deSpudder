@@ -120,8 +120,9 @@ What each needs:
 
 ## Upstream, Linux and AMD
 
-deSpudder supports Windows only for now. The inherited Linux layer (V4L2 capture, v4l2loopback output, VA-API decode,
-Arch and systemd packaging, the GTK tray app) is being removed, and Linux support will be rebuilt later from scratch.
+deSpudder supports Windows only for now. The inherited Linux layer (V4L2 capture, v4l2loopback output, Arch and
+systemd packaging, the GTK tray app) has been removed, apart from the replay path listed above, and Linux support will
+be rebuilt later from scratch.
 AMD support has been removed. If you want ClearVideo on Linux or an AMD Ryzen AI laptop today, use upstream
 [ClearVideo](https://github.com/LLJY/clearvideo).
 

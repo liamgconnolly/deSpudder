@@ -13,7 +13,7 @@ engine/crates/cv-gpu       Vulkan device, buffers, commands, colour conversion
 engine/crates/cv-pre       GPU pre-processing: deblock, denoise, optical flow, net inputs
 engine/crates/cv-post      GPU finishing: colour LUTs, face lighting, sharpen, background, reactions
 engine/crates/cv-npu       the five nets on OpenVINO (Intel NPU): Nets::open, Nets::run, float decoders, SVDLUT heads
-engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji
+engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji (needs fontconfig: Linux only today)
 bench/                     Python prototype of the whole pipeline: the reference the engine must match stage by stage
                            (float; nets run fp32 on the CPU), net_ref.py (net inputs, SVDLUT heads), export_heads.py
 win/                       Windows tools: camera (mftool), OpenVINO bench (ovbench, ov_h1h2, ov_h3), Vulkan probe

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Run candidate enhancement chains over a recorded take (bench/capture.py) and
+"""Run candidate enhancement chains over a recorded take and
 write comparison sheets. A CPU prototype for judging *quality*: the stages are
 stand-ins for the GPU shaders / NPU models of the real pipeline, so the
 timings say nothing about the runtime design.
 
-    ~/.cache/clearvideo/venv/bin/python bench/chains.py [take_dir] [--frames N] [--only 12_pp_light,...]
+    ~/.cache/clearvideo/venv/bin/python bench/chains.py [take_dir] [--frames N] [--only 14_maf,...]
         [--clip slow_flat]            feed the processing chains from another camera configuration
-        [--sheet 0_stock,12_pp_light] build pick_* sheets from just these outputs
+        [--sheet 0_stock,14_maf] build pick_* sheets from just these outputs
 
 Takes default to the newest in ~/.local/share/clearvideo/clips. Writes to
 ~/.cache/clearvideo/samples/<take>/ (regenerable): grid.png (last frame of every
@@ -815,14 +815,13 @@ class Background:
 
 
 class Model:
-    """A pretrained enhancer from enhance_lut.py / enhance_pix.py. ema smooths the
+    """A pretrained enhancer from enhance_lut.py. ema smooths the
     predicted parameters of LUT/grid models across frames."""
 
     def __init__(self, name, ema=0.8):
         import torch
         self.torch = torch
-        mod = "enhance_lut" if name.startswith(("lut3d", "svdlut")) else "enhance_pix"
-        self.e = importlib.import_module(mod).ENHANCERS[name]()
+        self.e = importlib.import_module("enhance_lut").ENHANCERS[name]()
         self.ema = ema
 
     def __call__(self, x, ctx):
