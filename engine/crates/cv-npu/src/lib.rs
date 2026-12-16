@@ -21,6 +21,22 @@ pub use nets::{
 };
 pub use svdlut::{FEATURES, GTAB_LEN, HEADS_FILE, LTAB_LEN, Params, Svdlut};
 
+/// bench/'s fixture cache, where `bench/golden.py` writes the golden fixtures: `$CLEARVIDEO_CACHE`, else on Windows
+/// `<data>/bench-home/.cache/clearvideo` (`win/benchwin.py` redirects bench's home there; `<data>` is
+/// `$DESPUDDER_DATA`, else `%USERPROFILE%/Projects/deSpudder`), else `~/.cache/clearvideo`.
+pub fn cache_dir() -> PathBuf {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("CLEARVIDEO_CACHE").unwrap_or_else(|| {
+        if cfg!(windows) {
+            let data = var("DESPUDDER_DATA")
+                .unwrap_or_else(|| var("USERPROFILE").unwrap_or_default().join("Projects").join("deSpudder"));
+            data.join("bench-home").join(".cache").join("clearvideo")
+        } else {
+            var("HOME").unwrap_or_default().join(".cache").join("clearvideo")
+        }
+    })
+}
+
 /// The prepared models (`manifest.json`) and `svdlut_ppr10k_b_heads.bin`: `<data>/models/prepared`, `<data>` being
 /// `$DESPUDDER_DATA`, else `~/Projects/deSpudder` (`%USERPROFILE%` on Windows), as `win/fetch_models.py` has it.
 pub fn models_dir() -> PathBuf {

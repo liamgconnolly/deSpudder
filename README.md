@@ -137,10 +137,11 @@ What each needs:
 - `cv-npu` loads the OpenVINO runtime at run time and reads the prepared models from the data folder.
 - Most engine tests compare against golden fixtures rendered by `bench/golden.py`. The fixtures are made from webcam
   recordings, so they are never in the repository; tests skip or fail with a message when they are missing.
-- There is currently no whole-pipeline replay check against `bench/`: the stage tests remain, and a Windows replay
-  check is still to be built.
-- `bench/` and the golden fixture tools were written for Linux (they read `HOME` and `~/.cache`) and have not been
-  moved to Windows yet.
+- The whole-pipeline replay check (`engine/crates/clearvideo/tools/e2e.py`) runs every golden take through
+  `Pipeline::process` and compares the output with `bench/`'s metrics. On Windows the fixtures come from four raw NV12
+  takes; win/README.md has the recipe. Tests find the fixtures through `cv_gpu::cache_dir()`.
+- Still Linux-bound: the synthetic multi-face and gesture fixtures, and the tests that start bench's Python through
+  `systemd-run`.
 
 ## Roadmap
 

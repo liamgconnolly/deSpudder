@@ -4,10 +4,10 @@
 
 use std::path::PathBuf;
 
-pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
+pub const TAKES: [&str; 3] = ["still", "moving", "empty"];
 
 fn cache() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cache/clearvideo")
+    cv_npu::cache_dir()
 }
 
 /// One golden take: `~/.cache/clearvideo/golden/<take>/`, arrays as raw little-endian `<name>.bin`.

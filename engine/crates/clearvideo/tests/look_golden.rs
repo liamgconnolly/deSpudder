@@ -6,11 +6,10 @@
 use clearvideo::look::Look;
 use serde_json::Value;
 
-const TAKE: &str = "20261206-145214";
+const TAKE: &str = "moving";
 
 fn index(dir: &str, hint: &str) -> Value {
-    let path = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-        .join(format!(".cache/clearvideo/{dir}/{TAKE}/index.json"));
+    let path = cv_gpu::cache_dir().join(dir).join(TAKE).join("index.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{}: {e}; render it with bench/golden.py --look {hint}", path.display()));
     serde_json::from_str(&text).unwrap()

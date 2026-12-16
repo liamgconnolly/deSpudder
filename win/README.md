@@ -152,6 +152,42 @@ video-range codes (16-235, clipped counts codes >= 235), so it is not comparable
 
 Delete the recordings (and `$D\inputs`) when the round closes, unless Liam says keep.
 
+## Reference fixtures and the whole-pipeline replay check (W1)
+
+The engine is checked against `bench/` (the Python reference) on four takes, recorded as raw NV12 with these exact
+names. Webcam data: everything below stays in `$D` (the fixtures go to `$D\bench-home\.cache\clearvideo`).
+
+       & $D\bin\mftool.exe record 300 still     # lit room, sitting still facing the camera, 10 s
+       & $D\bin\mftool.exe record 300 moving    # lit room, face in view, moving (turn, lean, wave), 10 s
+       & $D\bin\mftool.exe record 300 empty     # the same room with nobody in it, 10 s
+       & $D\bin\mftool.exe record 1300 dark     # lights off, face in view: still for the first 15 s, then move the
+                                               # head until 30 s, then anything (43 s)
+
+An earlier `empty` or `dark` from the H3/H4 recipes above can be reused only if it matches: `dark` needs the 1300
+frames and the still-then-moving script. Then, from the repo root (needs `win\fetch_models.py` and
+`win\export_svdlut.py` done; about 8 minutes per take):
+
+       uv run --project win python bench\golden.py                    # the four takes' fixtures
+       uv run --project win python bench\golden.py --check
+       uv run --project win python bench\golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2
+       uv run --project win python bench\golden.py --look denoise=-2 --frames 20
+       uv run --project win python bench\golden.py --look denoise=2 --frames 20
+       uv run --project win python bench\golden.py --background --take still
+       uv run --project win python bench\golden.py --background --take dark
+
+`golden.py` converts each take to RGB once, with the range and matrix in its `.json` (as beforeafter.py does), and
+stores that input beside the fixtures, so bench and the engine see the same pixels. Engine checks, in `engine\`:
+
+       cargo test --release -p cv-pre --test chain -- --nocapture              # the pre-chain on every take
+       cargo test --release -p clearvideo --test alloc face_frames_do_not_allocate -- --nocapture
+       cargo test --release -p cv-post -p cv-pre -p cv-npu -p clearvideo       # every stage test against the fixtures
+       cargo build --release --example replay
+       uv run --project win python engine\crates\clearvideo\tools\e2e.py     # (repo root) whole pipeline vs bench
+
+Not covered yet: the synthetic multi-face takes (`bench\multiface_synth.py` needs more source takes), the gesture
+fixtures and the tests that start bench's Python through `systemd-run`. Undo: delete `$D\bench-home\.cache\clearvideo`
+and the four takes.
+
 ## H4 interval log
 
 `mftool intervals` reads native NV12 1080p30 from the webcam through Media Foundation (no conversion) for N seconds and logs each frame's arrival

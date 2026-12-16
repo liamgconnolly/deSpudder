@@ -14,7 +14,7 @@ Three takes of 29 s together go to ~/.local/share/clearvideo/clips/multi-synth-<
     c (10 s)  a challenger at 1.25x of the primary for 3.4 s (no switch), then at 1.36x (the primary changes after 2 s),
               up to a fifth face (4 slots), the primary leaving (the widest remaining takes over once its slot frees)
 
-The base is the `empty-window` take (ping-pong looped); each person is a face-and-shoulders cut-out (a feathered
+The base is the `empty` take (ping-pong looped); each person is a face-and-shoulders cut-out (a feathered
 head-and-shoulders alpha) of another take (ping-pong looped too, or one frozen frame: a "photo" whose detection does
 not jitter, for the width ratios), pasted at a scripted path and size. Every frame is JPEG-encoded like the camera
 (PIL quality 69, 4:2:2), concatenated to take.mjpeg; tuned_flat.mkv is `ffmpeg -f mjpeg -framerate 30 -i take.mjpeg -c
@@ -46,8 +46,8 @@ import chains as C  # noqa: E402
 
 CLIPS = C.CLIPS
 W, H, FPS = C.W, C.H, 30
-BASE = "empty-window"
-SOURCES = {"lit": "20261206-145214", "dim": "20261206-235558", "eve": "20261207-012544", "day": "20261206-143831"}
+BASE = "empty"
+SOURCES = {"lit": "moving", "dim": "20261206-235558", "eve": "20261207-012544", "day": "still"}
 
 
 def pingpong(i, n):
@@ -384,7 +384,7 @@ def render(name, out_dir):
 
 
 PROVENANCE = """multi-synth-{name}: SYNTHETIC multi-face take, {n} frames ({s} s at 30 fps), made by bench/multiface_synth.py.
-There is no second person: the base is the user's `empty-window` take (no person, ping-pong looped), and every face is a
+There is no second person: the base is the user's `empty` take (no person, ping-pong looped), and every face is a
 head-and-shoulders cut-out (feathered alpha) of the user's own other takes ({sources}), scaled, dimmed and pasted on a
 scripted path (events.json: people, intervals, expected primary). Not a camera recording: the compositing, not the room,
 makes the seams. Each frame is JPEG-encoded like the camera (PIL quality 69, 4:2:2) and concatenated to take.mjpeg;

@@ -17,7 +17,7 @@ const FRAMES: usize = 200;
 
 #[test]
 fn post_chain_gpu_ms() {
-    let g = Golden::load("20261206-143831");
+    let g = Golden::load("still");
     let f = 10;
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();
@@ -150,7 +150,7 @@ fn post_chain_gpu_ms_per_face() {
 /// default step and at the widest kernel (step 2), Blur at the edge's widest box (step 2: radius 4), and Image.
 #[test]
 fn background_gpu_ms() {
-    let g = Golden::load("20261206-143831");
+    let g = Golden::load("still");
     let f = 10;
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();

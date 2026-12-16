@@ -36,8 +36,8 @@ plans/                     closed round plans (R1, R2), kept for the record
   whole scene in normal light, not a flattering face in bad light. Lighting fixes are fine.
 - **No skin smoothing, beauty filters or face retouching, ever (Liam, 2026-12-16).**
 - **No webcam image in the repo.** Recordings and frames stay in the private data folder outside the tree.
-- **No whole-pipeline reference check exists yet** (the Linux replay harness is gone): stage tests only, until a
-  Windows replay check is built.
+- **Whole-pipeline reference check:** `engine/crates/clearvideo/tools/e2e.py` on the four golden NV12 takes
+  (win/README.md, "Reference fixtures"). Multi-face and gesture fixtures are not on Windows yet.
 - **Licensing:** keep GPL-3.0, upstream copyright and NOTICE; credit third-party models.
 
 ## Top-line reporting order

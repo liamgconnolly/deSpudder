@@ -3,7 +3,7 @@
 state of the shipped chain (bench/chains.py) on the recorded takes. The engine's ports
 (cv-pre, cv-post, cv-npu) are tested against these.
 
-    P=~/.cache/clearvideo/venv/bin/python
+    P=~/.cache/clearvideo/venv/bin/python    (Windows: P="uv run --project win python", from the repo root)
     $P bench/golden.py [--take X] [--force]   render the fixtures (2 passes, ~8 min per take)
     $P bench/golden.py --check [--take X]     frame-30 metrics per take, from the stored arrays
     $P bench/golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2 [--take X] [--frames N] [--out DIR] [--force]
@@ -12,26 +12,32 @@ state of the shipped chain (bench/chains.py) on the recorded takes. The engine's
     $P bench/golden.py --background [--take X] [--force]  the background stage's fixtures (see "Background fixture")
     $P bench/golden.py --background --check               recompute them from their stored inputs
 
-    import golden; g = golden.load("20261206-143831")      # numpy only; no cv2/torch import
+    import golden; g = golden.load("still")      # numpy only; no cv2/torch import
     g.seq("feat")                 (N, 512) float32 memmap        g.spatial(10, "flow")  (H, W, 2) memmap
-    g["f10/flow"]                 same, by full name             g.packets()            list of JPEG bytes
+    g["f10/flow"]                 same, by full name             g.decode()             (N, H, W, 3) input u8
     golden.psnr(a, b), golden.max_abs(a, b), golden.metrics(frames_u8, face)
 
-Setup (every take): clip `tuned_flat`, source frames START=5 .. 5+N-1 (the dark take `dark-20261208-015240`:
+Takes, by role: `still` (lit room, the user sitting still facing the camera), `moving` (lit, real motion with the face
+in view), `empty` (the room, nobody in it) and `dark` (lights off: still for 15 s, then the head moves until 30 s).
+On Windows each is a raw NV12 take recorded with `mftool record` as `<data>/recordings/<role>.nv12` (+ .json; see
+win/README.md); elsewhere an MJPEG clip `CLIPS/<take>/tuned_flat.mkv`.
+
+Setup (every take): clip `tuned_flat` (or the NV12 take), source frames START=60 .. 60+N-1 (the first 2 s are the camera's exposure settling; the dark take `dark`:
 STARTS, frames 300-359, inside its still segment), fresh state, shipped chain,
 face detection on processed frames 0, 2, 4, ... (chains.FACE_EVERY, 15 Hz; the face box is `chains.FaceTrack`'s
 smoothed box and holds in between).
-**N = min(60, frames available after the first frame)**: the recordings hold 60 / 74 / 61 frames, so N is 55 for
-`20261206-143831`, 60 for `20261206-145214` and 56 for `empty-window`; the dark take has 1231, so N is 60.
-Always read N from index.json.
+**N = min(60, frames available after the first frame)**. Always read N from index.json.
 
-Layout, `~/.cache/clearvideo/golden/<take>/` (regenerable; never commit):
-    <take>.mjpeg     the N JPEG packets of those frames, concatenated, byte-exact copies of the .mkv packets
+Layout, `~/.cache/clearvideo/golden/<take>/` (Windows: `<data>/bench-home/.cache/clearvideo/golden/<take>/`;
+the engine's tests find both through `cv_gpu::cache_dir()`; regenerable; never commit):
+    <take>.rgb       NV12 takes: the N input frames as rgb24, back to back (benchwin.nv12_to_rgb with the take's range
+                     and matrix: the same conversion win/beforeafter.py uses). index.json: source "nv12", input, assumed
+    <take>.mjpeg     MJPEG clips: the N JPEG packets of those frames, concatenated, byte-exact copies of the .mkv packets
                      (ffmpeg -c:v copy). ffmpeg-decoding it to rgb24 equals `chains.read_frames` (verified at
                      render time). Each packet is a baseline 4:2:2 JPEG (SOI, DQT, ... with DHT tables, no JFIF
                      APP0). Packet boundaries: `packet_sizes`
-    index.json       {take, chain, clip, start, frames (=N), width, height, spatial_frames, motion_frame,
-                      mjpeg, packet_sizes, complete, metrics30, pre_noise_mean, arrays: [...]}
+    index.json       {take, chain, clip | source + input + assumed, start, frames (=N), width, height, spatial_frames,
+                      motion_frame, mjpeg + packet_sizes (clips only), complete, metrics30, pre_noise_mean, arrays: [...]}
                       arrays[i] = {name, dtype, shape, file, first_frame | frame}; `complete` is false until
                       the render has finished (arrays may still be missing).
     <name>.bin       raw little-endian row-major (C order) array, no header, the file names are the array names
@@ -122,8 +128,8 @@ Output metrics (final u8 output of every frame, exactly run_chain's):
 
 == Spatial fixtures (4 processed frames per take: 0, 1, 10 and the highest-motion frame) ===========
 Names `f<NN>/<name>`, NN = the processed frame, zero padded. `motion_frame` = the frame with the largest
-flow_mag_mean, or the next largest if that is 0, 1 or 10 (rendered: 9 / 54 / 31). Only take 20261206-145214 has real
-motion there (the ceiling fan: mean |flow| 8 px, p99 117 px); on the other two the mean is 0.3-0.6 px. All float16
+flow_mag_mean, or the next largest if that is 0, 1 or 10. The `moving` take is the one with real motion there.
+All float16
 unless stated; full resolution.
     RGB (H,W,3):  in        decoded input / 255 (what the first stage sees)
                   x         deblocked RGB
@@ -152,7 +158,7 @@ Frame 0 has none of the [frame >= 1] arrays; the temporal-stage tests skip it.
 == Look fixture ===================================================================================
 `--look room=R,face=F,color=C,sharpness=S,warmth=W,denoise=D` (steps -2..2, missing = 0; chains.LOOK) renders the
 same chain with `AdaptiveDenoise(look=look)`, `MafTone(look)` and `AdaptiveSharpen(look=look)` into
-`~/.cache/clearvideo/golden-look/<take>/` (default take `20261206-145214`, 10 frames: the frames are the take's first
+`~/.cache/clearvideo/golden-look/<take>/` (default take `moving`, 10 frames: the frames are the take's first
 ones, so everything above holds with N = 10, face detection on frames 0, 2, ... and the box filter as above). Layout
 and arrays are the same, except that only frames 0, 1 and N-1 have spatial fixtures, there is no `motion_frame`, and
 the spatial arrays are those of the chain the look moves: for the post-chain steps (all but `denoise`) `pre`, `svdlut`,
@@ -169,8 +175,8 @@ calibration after frame 10 is compared too.
 
 == Background fixture =============================================================================================
 `--background` renders the background stage (bench/background.py; its docstring is the GPU spec) into
-`~/.cache/clearvideo/golden-bg/<take>/` for BG_TAKES: 20261206-143831 source frames 5-16 (lit, still),
-dark-20261208-015240 565-576 (the busiest run of its motion section) and multi-synth-a 40-67 (person B enters fast;
+`~/.cache/clearvideo/golden-bg/<take>/` for BG_TAKES: still source frames 60-71 (lit, still),
+dark 565-576 (the busiest run of its motion section) and multi-synth-a 40-67 (person B enters fast;
 it also holds the fail-closed case). The shipped chain at the default look from fresh state, face detection on
 frames 0, 2, ... (as above), the network = the fp32 Longpipe reference (background.Oracle) on every frame. Layout as
 above (index.json, raw .bin, the .mjpeg packets); index.json adds `background`: the constants, the blur sigmas, the
@@ -224,19 +230,23 @@ from pathlib import Path
 
 import numpy as np
 
+if sys.platform == "win32":  # bench's home, data paths and ffmpeg as win/benchwin.py sets them up (before any Path.home())
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "win"))
+    import benchwin  # noqa: F401
+
 GOLDEN = Path.home() / ".cache/clearvideo/golden"
 GOLDEN_LOOK = Path.home() / ".cache/clearvideo/golden-look"
-LOOK_TAKE, LOOK_FRAMES = "20261206-145214", 10
+LOOK_TAKE, LOOK_FRAMES = "moving", 10
 LOOK_SPATIAL = ("pre", "svdlut", "facetone", "toe", "final")
 PRE_SPATIAL = ("in", "x", "prev_out", "warped", "mctf", "pre", "y", "prev_y", "warped_y", "d", "w", "y8", "prev_y8", "flow")
 GOLDEN_DENOISE = Path.home() / ".cache/clearvideo/golden-denoise"
 CLIPS = Path.home() / ".local/share/clearvideo/clips"
-DARK = "dark-20261208-015240"
-TAKES = ("20261206-143831", "20261206-145214", "empty-window", DARK)
+DARK = "dark"
+TAKES = ("still", "moving", "empty", DARK)
 # The synthetic multi-face takes (bench/multiface_synth.py): their `events.json` names the frames and the spatial window.
 MULTI = ("multi-synth-a", "multi-synth-b", "multi-synth-c")
 MULTI_SPATIAL = ("pre", "final")
-CLIP, START, FRAMES = "tuned_flat", 5, 60
+CLIP, START, FRAMES = "tuned_flat", 60, 60  # START: past the exposure settling of an NV12 take (win/README.md)
 # The dark take is rendered from the middle of its still segment (it is still 0-15 s; the head moves 15-30 s), source frames 300-359
 # (10-12 s): its first seconds hold the camera's exposure settling. Every other take starts at START.
 STARTS = {DARK: 300}
@@ -341,7 +351,10 @@ class Golden:
         return out
 
     def decode(self):
-        """All N frames, ffmpeg-decoded from the .mjpeg to rgb24: (N, H, W, 3) uint8."""
+        """All N input frames as rgb24: (N, H, W, 3) uint8. A fixture made from an NV12 take stores them (`input`);
+        one made from an MJPEG clip is ffmpeg-decoded from its .mjpeg."""
+        if "input" in self.meta:
+            return np.fromfile(self.root / self.meta["input"], np.uint8).reshape(-1, H, W, 3)
         raw = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.root / self.meta["mjpeg"]),
                               "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                              capture_output=True, check=True).stdout
@@ -428,6 +441,10 @@ def _proto():
     import enhance_lut as el
     import cv2
     import torch
+    if "benchwin" in sys.modules:
+        sys.modules["benchwin"].use_models()
+        if not cp.YUNET.exists():
+            sys.exit(f"{cp.YUNET} missing: run win/fetch_models.py (without YuNet no face is found)")
     return cv2, cp, chains, el, torch
 
 
@@ -679,6 +696,37 @@ def _write_mjpeg(src, start, frames, mjpeg):
     return sizes
 
 
+def _nv12(take):
+    """The raw NV12 take `<data>/recordings/<take>.nv12` from `mftool record` (Windows), else None."""
+    if "benchwin" not in sys.modules:
+        return None
+    p = sys.modules["benchwin"].RECORDINGS / f"{take}.nv12"
+    return p if p.exists() else None
+
+
+def _source(take, start, n, d):
+    """Source frames start..start+n-1 of `take` as rgb24 (k <= n, H, W, 3) and the index.json entries naming the input
+    stored in `d`. An NV12 take is converted with the range and matrix its metadata gives (benchwin.nv12_to_rgb, as
+    win/beforeafter.py) and stored as `<take>.rgb`; an MJPEG clip (CLIPS/<take>/tuned_flat.mkv) as `<take>.mjpeg`."""
+    _, _, chains, _, _ = _proto()
+    nv12 = _nv12(take)
+    if nv12 is not None:
+        bw = sys.modules["benchwin"]
+        meta = bw.take_meta(nv12)
+        if (meta["width"], meta["height"]) != (W, H):
+            sys.exit(f"{nv12}: {meta['width']}x{meta['height']}, the chain expects {W}x{H}")
+        if any(a.startswith("(WARNING") for a in meta["assumed"]):
+            sys.exit(f"{nv12}: the take's range is in doubt ({'; '.join(meta['assumed'])})")
+        frames = np.stack([f for _, _, f in bw.take_frames(nv12, start, start + n)])
+        bw.private(d)
+        (d / f"{take}.rgb").write_bytes(frames.tobytes())
+        return frames, {"source": "nv12", "input": f"{take}.rgb", "assumed": meta["assumed"]}
+    src = CLIPS / take / f"{CLIP}.mkv"
+    frames = chains.read_frames(src, start, n)
+    sizes = _write_mjpeg(src, start, frames, d / f"{take}.mjpeg")
+    return frames, {"clip": CLIP, "mjpeg": f"{take}.mjpeg", "packet_sizes": sizes}
+
+
 def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
     cv2, cp, chains, el, torch = _proto()
     d = root / take
@@ -687,16 +735,13 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
         return
     d.mkdir(parents=True, exist_ok=True)
     start = 0 if take in MULTI else STARTS.get(take, START)
-    src = CLIPS / take / f"{CLIP}.mkv"
     if take in MULTI:
         frames_wanted = json.loads((CLIPS / take / "events.json").read_text())["frames"]
-    frames = chains.read_frames(src, start, frames_wanted)
+    frames, source = _source(take, start, frames_wanted, d)
     n = len(frames)
     assert n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {start}"
-    mjpeg = d / f"{take}.mjpeg"
-    sizes = _write_mjpeg(src, start, frames, mjpeg)
-    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": start, "frames": n, "width": W, "height": H,
-            "mjpeg": mjpeg.name, "packet_sizes": sizes, "complete": False}
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, **source, "start": start, "frames": n, "width": W, "height": H,
+            "complete": False}
     if look is not None:
         meta["look"] = {"steps": look, "params": chains.look_params(look), "denoise": chains.denoise_params(look)}
 
@@ -806,7 +851,7 @@ def render_gestures(source, root=GOLDEN_GESTURES, force=False, rate=10, limit=No
 GOLDEN_BG = Path.home() / ".cache/clearvideo/golden-bg"
 # take -> (first source frame, frames): lit and still; the dark take's motion section (where the teacher's run is);
 # the synthetic take as person B enters fast, which also holds the fail-closed case (it needs HOLD_NS of outage)
-BG_TAKES = {"20261206-143831": (5, 12), DARK: (565, 12), "multi-synth-a": (40, 28)}
+BG_TAKES = {"still": (60, 12), DARK: (565, 12), "multi-synth-a": (40, 28)}
 BG_CASES = {"blur0": {"background": "blur"}, "blur2": {"background": "blur", "blur": 2}, "image": {"background": "image"},
             "edge_m2": {"background": "image", "edge": -2}, "edge_p2": {"background": "image", "edge": 2}}
 BG_LAST_ONLY = ("edge_m2", "edge_p2")  # cases on the last frame only (the others: frames 1 and N-1)
@@ -876,10 +921,8 @@ def render_background(take, root=GOLDEN_BG, force=False):
         return
     d.mkdir(parents=True, exist_ok=True)
     start, n = BG_TAKES[take]
-    src = CLIPS / take / f"{CLIP}.mkv"
-    frames = chains.read_frames(src, start, n)
+    frames, source = _source(take, start, n, d)
     assert len(frames) == n, f"{take}: {len(frames)} frames after {start}"
-    sizes = _write_mjpeg(src, start, frames, d / f"{take}.mjpeg")
     picture = bg.make_backgrounds()[BG_PICTURE]
     bg.write_cvbg(d / "background.cvbg", picture)
     looks = {c: {**v, "background_image": str(d / "background.cvbg")} if v["background"] == "image" else v
@@ -961,8 +1004,8 @@ def render_background(take, root=GOLDEN_BG, force=False):
             d_ = np.abs(arrays["out_blur0"].astype(np.float64) - stage_out[k])
             stage_diff[k] = {"max": float(d_.max()), "p99.9": float(np.percentile(d_, 99.9))}
             assert stage_diff[k]["p99.9"] < 0.01, (k, stage_diff[k])
-    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": start, "frames": n, "width": W,
-            "height": H, "mjpeg": f"{take}.mjpeg", "packet_sizes": sizes, "spatial_frames": spatial,
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, **source, "start": start, "frames": n, "width": W,
+            "height": H, "spatial_frames": spatial,
             "background": {
                 "constants": {k: getattr(bg, k) for k in ("SEG_W", "SEG_H", "FLOW_W", "FLOW_H", "LO", "EMA_A", "GF_R",
                                                           "GF_EPS", "W_FLOOR", "HOLD_NS")},

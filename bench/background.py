@@ -184,8 +184,9 @@ class Oracle:
     """The reference mask: the published fp32 Longpipe medium ONNX on onnxruntime's CPU, fed as `seg_eval.prep("lp")`
     feeds it (u8 / 255, NCHW), its alpha rounded to u8."""
 
-    def __init__(self, path=LONGPIPE, threads=0):
+    def __init__(self, path=None, threads=0):
         import onnxruntime as ort
+        path = path or LONGPIPE  # read at call time: win/benchwin.use_models() repoints it
         so = ort.SessionOptions()
         so.intra_op_num_threads, so.log_severity_level = threads, 3
         self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
@@ -491,7 +492,7 @@ def leak(alpha, sigma, power):
 # --- review material ------------------------------------------------------------------------------------------------
 DUMP = Path.home() / ".cache/clearvideo/blur/review"  # the chain's outputs the review renders from (regenerable)
 # name -> (take, first source frame, end): the shipped chain runs over them from fresh state
-DUMPS = {"lit": ("20261207-012544", 0, 46), "dark": ("dark-20261208-015240", 405, 900),
+DUMPS = {"lit": ("20261207-012544", 0, 46), "dark": ("dark", 405, 900),
          "synth": ("multi-synth-a", 20, 320)}
 DARK_STILL, DARK_MOTION = 15, (15, 495)  # the dark dump's still frame (source 420) and the motion section (420-899)
 LIT_FRAME, SYNTH_MOTION = 40, (0, 300)  # the lit dump's sheet frame; the synthetic take: B enters, crosses, leaves
