@@ -551,6 +551,54 @@ class MafTone:
         return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
 
 
+class LocalTone:
+    """Local tone mapping (L1): an edge-aware base/detail split of log2 linear luma; the base is pulled towards the
+    scene's log-average by `strength` (0 off .. 1 flat), which compresses a bright window and lifts a dark room, while
+    the detail (log luma minus base) and the colour ratios stay as they were: each pixel's linear RGB is scaled by one
+    gain, 2^(-strength (base - m)). Nothing is smoothed: the gain is smooth, the image keeps its texture.
+    Runs before the colour net; the net still predicts its table from the untoned frame (ctx["net_in"]), as in the
+    engine, where the net's input comes from the pre-chain.
+
+    The base is a fast guided filter (He & Sun 2015), self-guided, at 1/8 resolution (240x135: 8x8 box means of log2
+    luma): box radius `radius` (low-res pixels), `eps` (log2 units squared); its a, b are box-averaged and upsampled
+    bilinearly (cv2 INTER_LINEAR: half-pixel centres, clamped) and applied to the full-resolution log luma. `m` is the
+    mean low-res log luma, smoothed over frames (EMA `ema`; the engine uses the previous frame's, a one-frame lag).
+    Pixels the camera clipped stay at their (lowered) level: a soft bright window, no recovered detail."""
+
+    SCALE = 8
+    FLOOR = 2.0 ** -12  # log2 floor of linear luma
+
+    def __init__(self, strength=0.0, radius=4, eps=0.1, ema=0.9):
+        self.s, self.r, self.eps, self.ema, self.m = float(strength), radius, eps, ema, None
+
+    def box(self, a):
+        k = 2 * self.r + 1
+        return cv2.blur(a, (k, k), borderType=cv2.BORDER_REPLICATE)
+
+    def __call__(self, x, ctx):
+        ctx["net_in"] = x
+        if self.s == 0:
+            return x
+        lin = to_lin(x)
+        L = np.log2(np.maximum(lin @ LUMA, np.float32(self.FLOOR))).astype(np.float32)
+        h, w = L.shape
+        lo = cv2.resize(L, (w // self.SCALE, h // self.SCALE), interpolation=cv2.INTER_AREA)
+        mean, sq = self.box(lo), self.box(lo * lo)
+        a = (sq - mean * mean) / (sq - mean * mean + np.float32(self.eps))
+        b = mean - a * mean
+        a, b = self.box(a), self.box(b)
+        a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
+        b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
+        base = a * L + b
+        cur = float(lo.mean())
+        m = cur if self.m is None else self.m  # the previous frame's EMA (the first frame uses its own mean)
+        self.m = cur if self.m is None else self.ema * self.m + (1 - self.ema) * cur
+        if ctx.get("taps") is not None:
+            ctx["taps"].update(tone_m=m, tone_base_p5_p95=np.percentile(lo, (5, 95)).tolist())
+        gain = np.exp2(np.float32(-self.s) * (base - np.float32(m))).astype(np.float32)
+        return to_srgb(np.clip(lin * gain[..., None], 0, 1))
+
+
 # --- generalizable pre-chain for SVDLUT: no per-scene constants --------------
 def deblock_luma(y, t):
     """In-place H.264-style weak filter across the 8x8 MJPEG luma grid: where the
@@ -836,6 +884,16 @@ class Model:
     def __call__(self, x, ctx):
         taps = ctx.get("taps")
         t = self.torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None]
+        net_in = ctx.get("net_in")
+        if net_in is not None and net_in is not x and hasattr(self.e, "_predict"):
+            # LocalTone ran in front: the table comes from the untoned frame (the engine's net input), applied to x.
+            tn = self.torch.from_numpy(np.ascontiguousarray(net_in.transpose(2, 0, 1)))[None]
+            if self.neutral:
+                raise ValueError("LocalTone with the neutral net is not wired up")
+            with self.torch.inference_mode():
+                p = self.e._smooth(self.e._predict(tn), self.ema)
+                y = self.e._transform(t, p).clamp_(0, 1)[0].numpy().transpose(1, 2, 0)
+            return y if self.strength == 1 else np.clip(x + np.float32(self.strength) * (y - x), 0, 1)
         with self.torch.inference_mode():
             if taps is not None and hasattr(self.e, "backbone"):  # SVDLUT: the tensor the backbone sees
                 an = importlib.import_module("enhance_lut")._analysis(t, self.e.size, self.e.antialias)

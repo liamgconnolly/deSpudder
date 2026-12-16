@@ -1,0 +1,34 @@
+"""chains.LocalTone on a synthetic backlit frame: off is identity; on, the window comes down, the room comes up, the
+log-luma detail and the linear colour ratios stay."""
+import numpy as np
+
+import chains
+
+
+def frame():
+    rng = np.random.default_rng(1)
+    x = np.full((1080, 1920, 3), 0.25, np.float32)
+    x[:, 1200:] = 0.97  # a bright window
+    x[300:800, 700:1100] = [0.35, 0.27, 0.22]  # a face
+    return np.clip(x + rng.normal(0, 0.01, x.shape).astype(np.float32), 0, 1)
+
+
+def test_off_is_identity():
+    x = frame()
+    assert chains.LocalTone(0.0)(x, {}) is x
+
+
+def test_compresses_highlights_lifts_shadows_keeps_detail_and_colour():
+    x = frame()
+    ctx = {}
+    y = chains.LocalTone(0.4)(x, ctx)
+    assert ctx["net_in"] is x
+    assert y[:, 1400:].mean() < x[:, 1400:].mean() - 0.1  # window down
+    assert y[:, :500].mean() > x[:, :500].mean() + 0.02  # room up
+    lx, ly = chains.to_lin(x), chains.to_lin(y)
+    # inside the flat room the gain is constant: log-luma detail unchanged
+    dl = lambda v: np.log2(v[100:900, 100:400] @ chains.LUMA)  # noqa: E731
+    assert abs(dl(ly).std() - dl(lx).std()) < 0.02 * dl(lx).std()
+    # one gain per pixel in linear light: channel ratios kept on the face (no clipping there)
+    f = np.s_[400:700, 800:1000]
+    assert np.allclose(ly[f][..., 0] / ly[f][..., 1], lx[f][..., 0] / lx[f][..., 1], rtol=2e-3)

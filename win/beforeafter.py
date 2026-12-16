@@ -3,7 +3,7 @@ shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_ma
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--face N]
-        [--model b|a|c|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
+        [--model b|a|c|fivek] [--strength S] [--neutral] [--tonemap S] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
 Writes only to its own folder <data>\\results\\private\\<take>__<tag> (never committed, uploaded or shared; the tag is
 the extra version's suffix or "base", -blur, -only for --variant-only and the frame range, so earlier runs are kept):
@@ -22,6 +22,9 @@ the extra version's suffix or "base", -blur, -only for --variant-only and the fr
                                   the flags above in one video (not with --no-svdlut)
   beforeafter-<take>-face-1.mp4   the same with the look's face step at N (--face N, -2..2 without 0: the face lift's
                                   target 0.40 .. 0.55, default 0.45, and its largest gain; suffix -face+1 for positive steps); it joins the flags above in the one extra video
+  beforeafter-<take>-tm0.30.mp4   the same with local tone mapping at strength S (--tonemap S, 0..1: chains.LocalTone
+                                  before the colour net, which still predicts from the untoned frame); joins the flags
+                                  above in the one extra video
   beforeafter-<take><suffix>-<frame>.png  3 stills per video (one per window when there are several), side by side
 --variant-only skips the base chain (and --blur): raw against the extra version only. --windows renders only those
 runs of frames, each from fresh chain state, joined in one video; the first 20 of each run but are not scored, and
@@ -29,7 +32,8 @@ the Lab summary is per window.
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
 neutral-pixel b shift, coloured-pixel chroma ratio (with block-mean chroma and C/L ratios beside it), face hue shift in degrees (+ is towards yellow) and face L* change; each for the
 whole chain and up to the colour net (denoise then net), so the net's tint shows apart from the later stages and
-face lift; plus one line with the face lift's mean gain on the primary face). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
+face lift; plus one line with the face lift's mean gain on the primary face, and one with the clipped share of the raw take and
+of the output). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
@@ -138,6 +142,8 @@ def main():
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
                     "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
+    ap.add_argument("--tonemap", type=float, default=0.0, help="also write a version with local tone mapping at "
+                    "strength S in (0, 1] (chains.LocalTone, before the colour net; suffix -tmS)")
     ap.add_argument("--variant-only", action="store_true", help="skip the base chain (and --blur): raw against the "
                     "extra version only")
     ap.add_argument("--windows", help="START:COUNT[,START:COUNT...]: render only these runs of frames, each from fresh "
@@ -148,6 +154,10 @@ def main():
     net = (a.model, a.strength, a.neutral) != (SHIPPED, 1.0, False)
     if not 0 <= a.strength <= 2 or round(a.strength, 2) != a.strength:
         sys.exit("--strength must be in [0, 2] with at most 2 decimals (it names the output)")
+    if not 0 <= a.tonemap <= 1 or round(a.tonemap, 2) != a.tonemap:
+        sys.exit("--tonemap must be in [0, 1] with at most 2 decimals (it names the output)")
+    if a.tonemap and a.neutral:
+        sys.exit("--tonemap does not combine with --neutral yet")
     if net and a.no_svdlut:
         sys.exit("--model, --strength and --neutral change the SVDLUT stage: they do not combine with --no-svdlut")
     if a.windows and (a.start or a.frames is not None):
@@ -200,7 +210,7 @@ def main():
     face_step = f"-face{a.face:+d}" if a.face else ""
     look = {"face": a.face} if a.face else None
     plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != SHIPPED)
-             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
+             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral + f"-tm{a.tonemap:.2f}" * (a.tonemap > 0))
     variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
                 **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
                 **({plain: (look, not a.no_face, not a.no_svdlut,
@@ -228,6 +238,9 @@ def main():
             elif change:
                 model, strength, neutral = change
                 stages[at[0]] = chains.Model(NETS[model], strength=strength, neutral=neutral)
+            if k == plain and a.tonemap:  # before the net (or where it was)
+                stages.insert(at[0], chains.LocalTone(a.tonemap))
+                at[0] += 1
             for s in stages:
                 if isinstance(s, chains.MafTone):
                     s.face = FaceProbe(s.face)
@@ -237,6 +250,7 @@ def main():
 
     # per version and window: lab_stats sums for the whole chain, then up to the net; face lift gain sum, count
     lab = {(k, w): np.zeros(2 * LAB_N + 2) for k in variants for w in range(len(wins))}
+    clip = {(k, w): np.zeros(3) for k in variants for w in range(len(wins))}  # raw %, out % (max channel >= 254), frames
     mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in variants}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
     stills = {s + warm + (c - warm) * q // 4 for s, c in wins for q in ((1, 2, 3) if len(wins) == 1 else (2,))}
@@ -277,6 +291,7 @@ def main():
                             v[LAB_N:2 * LAB_N] += lab_stats(rgb, after_net, tracker.face)
                         if k in probes and sees_face[k] and probes[k].gain is not None:
                             v[-2:] += probes[k].gain, 1
+                        clip[k, w] += ((rgb.max(axis=2) >= 254).mean() * 100, (x.max(axis=2) >= 253.5 / 255).mean() * 100, 1)
                     pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
                     try:
                         encs[k].stdin.write(pair.tobytes())
@@ -316,6 +331,9 @@ def main():
             print(f"lab {k or 'maf'}, {seg}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
                   f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f} (block-mean x{v[8] / max(v[9], 1e-6):.2f}, "
                   f"C/L x{v[2] * v[11] / max(v[3] * v[10], 1e-6):.2f}), face {face}")
+        c = clip[k, w]
+        print(f"lab {k or 'maf'}, {seg}: clipped (max channel >= 254) raw {c[0] / max(c[2], 1):.2f} %, "
+              f"out {c[1] / max(c[2], 1):.2f} %")
         g = v8[-2:]
         print(f"lab {k or 'maf'}, {seg}: face lift mean gain "
               + (f"x{g[0] / g[1]:.3f} (primary face, {g[1]:.0f} sampled frames)" if g[1] else "n/a (no face, or the chain sees none)"))
