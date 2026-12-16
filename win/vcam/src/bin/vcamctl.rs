@@ -111,6 +111,8 @@ mod win {
         frame_evt: HANDLE,
         tex: Vec<ID3D11Texture2D>,
         ctx: ID3D11DeviceContext,
+        /// The source's counters when this engine opened the ring (they run on across a pause/resume or stale close).
+        base: [u64; 3],
     }
     impl Opened {
         fn hdr(&self) -> &Header {
@@ -121,7 +123,7 @@ mod win {
                 let n = wide(&name(suffix, "section"));
                 let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
                 let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
-                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone() };
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone(), base: [0; 3] };
                 if view.Value.is_null() {
                     return Err("map section failed".into());
                 }
@@ -130,6 +132,8 @@ mod win {
                     return Err("section magic/version mismatch".into());
                 }
                 h.engine_pid.store(std::process::id(), Ordering::Relaxed);
+                let base = [h.read_count.load(Ordering::Acquire), h.gpu_samples.load(Ordering::Relaxed), h.cpu_samples.load(Ordering::Relaxed)];
+                o.base = base;
                 let n = wide(&name(suffix, "frame"));
                 o.frame_evt = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open frame event: {e}"))?;
                 for i in 0..RING {
@@ -259,11 +263,11 @@ mod win {
                 if let Some(o) = o {
                     let h = o.hdr();
                     let r = h.read_count.load(Ordering::Acquire);
-                    *reads += r;
-                    *gpu += h.gpu_samples.load(Ordering::Relaxed);
-                    *cpu += h.cpu_samples.load(Ordering::Relaxed);
+                    *reads += r - o.base[0];
+                    *gpu += h.gpu_samples.load(Ordering::Relaxed) - o.base[1];
+                    *cpu += h.cpu_samples.load(Ordering::Relaxed) - o.base[2];
                     let last = h.last_read_time.load(Ordering::Acquire);
-                    if r > 0 && written.contains(&last) {
+                    if r > o.base[0] && written.contains(&last) {
                         *matched += 1;
                     }
                 }
