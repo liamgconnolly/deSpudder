@@ -540,8 +540,8 @@ fn anchor_order_threshold_and_plain_nms() {
 #[test]
 fn recorded_take_replays_events_decoders_and_next_roi_coefficients() {
     use serde_json::Value;
-    use std::{fs, path::PathBuf};
-    let root = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/clearvideo/golden-gestures/gestures");
+    use std::fs;
+    let root = cv_gpu::cache_dir().join("golden-gestures").join("gestures");
     let index: Value =
         serde_json::from_slice(&fs::read(root.join("index.json")).expect("generate bench/golden.py gesture fixtures"))
             .unwrap();

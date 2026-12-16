@@ -152,6 +152,64 @@ video-range codes (16-235, clipped counts codes >= 235), so it is not comparable
 
 Delete the recordings (and `$D\inputs`) when the round closes, unless Liam says keep.
 
+## Reference fixtures and the whole-pipeline replay check (W1)
+
+The engine is checked against `bench/` (the Python reference) on four takes, recorded as raw NV12 with these exact
+names. Webcam data: everything below stays in `$D` (the fixtures go to `$D\bench-home\.cache\clearvideo`).
+
+       & $D\bin\mftool.exe record 300 still     # lit room, sitting still facing the camera, 10 s
+       & $D\bin\mftool.exe record 300 moving    # lit room, face in view, moving (turn, lean, wave), 10 s
+       & $D\bin\mftool.exe record 300 empty     # the same room with nobody in it, 10 s
+       & $D\bin\mftool.exe record 1300 dark     # lights off, face in view: still for the first 15 s, then move the
+                                               # head until 30 s, then anything (43 s)
+
+An earlier `empty` or `dark` from the H3/H4 recipes above can be reused only if it matches: `dark` needs the 1300
+frames and the still-then-moving script. Start times are taken by arrival time (the camera slows in the dark), and
+index.json records the frame and second each fixture starts at.
+
+Once per shell, from the repo root (the engine's NPU nets need the prepared models, the heads file and OpenVINO's C
+library on PATH, as for H1 above):
+
+       $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"; $env:OPENVINO_TELEMETRY_OPTOUT = "1"
+       $env:PATH = "$D\venv-r1\Lib\site-packages\openvino\libs;$env:PATH"     # this shell only
+       uv run --project win python win\fetch_models.py; uv run --project win python win\export_svdlut.py   # once
+       uv run --project win python win\prep_models.py                                                     # once
+       $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared
+
+Then (about 8 minutes per take):
+
+       uv run --project win python bench\golden.py                    # the four takes' fixtures
+       uv run --project win python bench\golden.py --check
+       uv run --project win python bench\golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2
+       uv run --project win python bench\golden.py --look denoise=-2 --frames 20
+       uv run --project win python bench\golden.py --look denoise=2 --frames 20
+       uv run --project win python bench\golden.py --background --take still
+       uv run --project win python bench\golden.py --background --take dark
+
+`golden.py` converts each take to RGB once, with the range and matrix in its `.json` (as beforeafter.py does), and
+stores that input beside the fixtures, so bench and the engine see the same pixels. The engine's checks are built on
+GitHub Actions (workflow `engine`, artifact `engine-tests`: every test binary as `<crate>-<test>.exe`, plus
+`replay.exe`), so the laptop needs neither Rust nor glslc:
+
+       gh run download -R liamgconnolly/deSpudder -w engine -b <branch> -n engine-tests --dir $D\bin\engine
+       $E = "$D\bin\engine"
+       & $E\cv-pre-chain.exe --nocapture                                  # the pre-chain on every take
+       & $E\clearvideo-alloc.exe face_frames_do_not_allocate --nocapture   # a real face, no allocation
+       & $E\cv-pre-stages.exe; & $E\cv-pre-fused.exe                    # the stage tests these takes cover
+       & $E\cv-post-golden.exe --skip multiface; & $E\cv-post-look.exe; & $E\cv-post-pack.exe; & $E\cv-post-fused.exe
+       & $E\cv-post-background.exe                                       # still and dark (multi-synth-a skipped)
+       & $E\clearvideo-look_golden.exe
+       & $E\cv-npu-svdlut.exe; & $E\cv-npu-nets.exe   # their golden checks also need CV_NPU_OPENVINO and CV_NPU_REF
+       uv run --project win python engine\crates\clearvideo\tools\e2e.py --bin $E\replay.exe   # whole pipeline vs bench
+
+`gh run download` picks the branch's latest run: check its commit (`gh run list -w engine -b <branch>`) is the one
+under test. `replay.exe` writes its output only under the fixture cache. With Rust and glslc installed, the same
+tests run with `cargo test --release -p <crate> --test <name>` in `engine\`.
+
+Not covered yet: the synthetic multi-face takes (`bench\multiface_synth.py` needs more source takes), the gesture
+fixtures and the tests that start bench's Python through `systemd-run`. Undo: delete `$D\bench-home\.cache\clearvideo`
+and the four takes.
+
 ## H4 interval log
 
 `mftool intervals` reads native NV12 1080p30 from the webcam through Media Foundation (no conversion) for N seconds and logs each frame's arrival

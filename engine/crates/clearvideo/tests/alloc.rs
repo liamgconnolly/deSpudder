@@ -2,8 +2,8 @@
 //! rgb24 conversion and the scalar record) makes no Rust heap allocation per frame after warm-up, on synthetic frames:
 //! with the background off; with it on, blurred or replaced (the segmentation input pass, the mask upload, the
 //! segmentation calls, the hand-off, the compositor's passes, its scalars and the `background` status); and with
-//! reactions on (the hand sampling schedule and the hands thread). The synthetic frames hold no face or hand, so the
-//! face-box, multi-face and gesture paths are not covered here. A separate test binary, so the counting allocator sees
+//! reactions on (the hand sampling schedule and the hands thread). The synthetic frames hold no face or hand; the
+//! face-box path is covered on the golden `still` take (a real face). Multi-face and gesture paths are not covered. A separate test binary, so the counting allocator sees
 //! only this test's thread and the pipeline's NPU threads; the tests run one at a time, so each sees its own pipeline's.
 
 mod common;
@@ -11,7 +11,7 @@ mod common;
 use clearvideo::face::FACE_EVERY;
 use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Reactions, Segmentation, SegmentationTiming};
 use clearvideo::state::BackgroundState;
-use common::{Replay, frames};
+use common::{Replay, frames, take_frames};
 use cv_gpu::Gpu;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -40,9 +40,7 @@ struct Counting;
 
 fn count() {
     let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
-    let mut name = [0u8; 16];
-    // SAFETY: the calling thread and a buffer of the kernel's 16-byte name limit; this does not allocate.
-    unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len()) };
+    let name = thread_name();
     if name.starts_with(b"cv-face\0") {
         FACE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     } else if name.starts_with(b"cv-seg\0") {
@@ -50,6 +48,42 @@ fn count() {
     } else if name.starts_with(b"cv-hands\0") {
         HAND_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// The calling thread's name, NUL-padded to 16 bytes, without a Rust heap allocation (this runs inside the allocator).
+#[cfg(unix)]
+fn thread_name() -> [u8; 16] {
+    let mut name = [0u8; 16];
+    // SAFETY: the calling thread and a buffer of the kernel's 16-byte name limit; this does not allocate.
+    unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len()) };
+    name
+}
+
+/// Windows: the thread description `std::thread::Builder::name` sets. The string comes from the OS heap (LocalAlloc),
+/// not the Rust allocator, so reading it does not recurse into the counter.
+#[cfg(windows)]
+fn thread_name() -> [u8; 16] {
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadDescription(thread: isize, description: *mut *mut u16) -> i32;
+        fn LocalFree(mem: *mut u16) -> *mut u16;
+    }
+    let mut name = [0u8; 16];
+    let mut p = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle of the calling thread; on success `p` is a NUL-terminated wide string we free.
+    unsafe {
+        if GetThreadDescription(GetCurrentThread(), &mut p) >= 0 && !p.is_null() {
+            for (i, slot) in name.iter_mut().take(15).enumerate() {
+                let c = *p.add(i);
+                if c == 0 {
+                    break;
+                }
+                *slot = if c < 128 { c as u8 } else { b'?' };
+            }
+            LocalFree(p);
+        }
+    }
+    name
 }
 
 // SAFETY: forwards to the system allocator; the counter is a const thread-local without a destructor.
@@ -105,6 +139,37 @@ fn background_off_frames_do_not_allocate() {
     assert_eq!(records.len(), n);
     assert!(detections >= n / FACE_EVERY as usize, "the measured frames must run face detection on its cadence");
     assert_eq!(with_calib, n, "every record carries the calibration");
+    assert_eq!((allocations, face_allocations), (0, 0));
+}
+
+/// The default look over the golden `still` take's first 30 frames (a real face): after a 3-frame warm-up every measured
+/// frame has a face box and the face-core median, face detection runs on its cadence, and neither the frame thread nor
+/// the face thread allocates.
+#[test]
+fn face_frames_do_not_allocate() {
+    const TAKE: &str = "still";
+    let _serial = one_at_a_time();
+    let gpu = Gpu::new().unwrap();
+    let images = take_frames(&gpu, TAKE, 30);
+    let mut off = Replay::new(&gpu);
+    let (mut rgb, mut json) = (BufWriter::with_capacity(1 << 20, sink()), Vec::with_capacity(1 << 20));
+    let mut frames = images.iter().enumerate().map(|(i, img)| off.frame(&gpu, i, img, &mut rgb, &mut json));
+    frames.by_ref().take(3).for_each(drop);
+    let (before, face_before) = (ALLOCATIONS.with(Cell::get), FACE_ALLOCATIONS.load(Ordering::Relaxed));
+    let n = frames.count();
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    let face_allocations = FACE_ALLOCATIONS.load(Ordering::Relaxed) - face_before;
+    let records: Vec<&str> = std::str::from_utf8(&json).unwrap().lines().skip(3).collect();
+    let detections = records.iter().filter(|r| r.contains("\"face_detect\":true")).count();
+    let with_face = records.iter().filter(|r| !r.contains("\"face\":null")).count();
+    let with_median = records.iter().filter(|r| !r.contains("\"face_median\":null")).count();
+    println!(
+        "{allocations} heap allocations ({face_allocations} on the face thread) in {n} steady-state frames of {TAKE} \
+         ({detections} face detections, {with_face} frames with a face box)"
+    );
+    assert_eq!(records.len(), n);
+    assert!(detections >= n / FACE_EVERY as usize && with_face == n, "the measured frames must run the face path");
+    assert_eq!(with_median, n, "every record carries the face-core median");
     assert_eq!((allocations, face_allocations), (0, 0));
 }
 

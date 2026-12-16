@@ -1,5 +1,5 @@
 //! The non-default look against its golden fixture (`bench/golden.py --look room=-2,face=1,color=2,sharpness=1,
-//! warmth=2`, take 20261206-145214, 10 frames): each stage from its golden input with the fixture's resolved look
+//! warmth=2`, take moving, 10 frames): each stage from its golden input with the fixture's resolved look
 //! parameters, the whole chain, and the EMA sequence under that look.
 
 mod common;
@@ -11,7 +11,7 @@ use cv_post::{
     ShadowToe, Sharpen, SvdlutApply, NetMix, WIDTH, face_fade,
 };
 
-const TAKE: &str = "20261206-145214";
+const TAKE: &str = "moving";
 const STAGE_DB: f64 = 45.0;
 const CHAIN_DB: f64 = 42.0;
 

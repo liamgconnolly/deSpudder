@@ -60,6 +60,16 @@ for tool in ("ffmpeg", "ffprobe"):
         print(f"benchwin: {tool} not found on PATH (set DESPUDDER_FFMPEG to its folder)", file=sys.stderr)
 
 
+def use_models():
+    """Point bench's YuNet and Longpipe paths at <data>/models, where fetch_models.py puts them (bench builds them under
+    its own home)."""
+    import background
+    import camera_probe
+
+    camera_probe.YUNET = MODELS / "yunet.onnx"
+    background.LONGPIPE = MODELS / "medium_matting_landscape.onnx"
+
+
 # Raw NV12 takes from `mftool record` (plan rev 11): <name>.nv12 (frames back to back) + <name>.json (format, QPC times).
 _RANGE_FULL, _RANGE_STUDIO = 1, 2  # MFNominalRange_0_255, MFNominalRange_16_235
 _MATRIX = {1: (0.2126, 0.0722), 2: (0.299, 0.114)}  # MFVideoTransferMatrix_BT709, _BT601: (Kr, Kb)

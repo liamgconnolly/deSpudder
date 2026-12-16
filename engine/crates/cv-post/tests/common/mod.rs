@@ -9,9 +9,9 @@ use half::f16;
 use serde_json::Value;
 use std::path::PathBuf;
 
-pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
+pub const TAKES: [&str; 3] = ["still", "moving", "empty"];
 /// The lights-off take: its golden fixtures hold a faded-out face lift (`bench/golden.py`: the scene p95 is below 0.15).
-pub const DARK: &str = "dark-20261208-015240";
+pub const DARK: &str = "dark";
 /// The synthetic multi-face takes (`bench/golden.py --multi`, made by `bench/multiface_synth.py`).
 pub const MULTI: [&str; 3] = ["multi-synth-a", "multi-synth-b", "multi-synth-c"];
 
@@ -30,16 +30,16 @@ impl Golden {
     /// The take's fixtures. Panics, naming bench/golden.py, when they are not rendered, incomplete or without
     /// spatial frames.
     pub fn load(take: &'static str) -> Golden {
-        Golden::load_from(".cache/clearvideo/golden", take, "")
+        Golden::load_from("golden", take, "")
     }
 
     /// The take's look fixture (`bench/golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2`).
     pub fn load_look(take: &'static str) -> Golden {
-        Golden::load_from(".cache/clearvideo/golden-look", take, " --look room=-2,face=1,color=2,sharpness=1,warmth=2")
+        Golden::load_from("golden-look", take, " --look room=-2,face=1,color=2,sharpness=1,warmth=2")
     }
 
     fn load_from(dir: &str, take: &'static str, golden_args: &str) -> Golden {
-        let root = PathBuf::from(std::env::var("HOME").unwrap()).join(dir).join(take);
+        let root = cv_gpu::cache_dir().join(dir).join(take);
         let bytes = std::fs::read(root.join("index.json")).unwrap_or_else(|e| {
             panic!(
                 "{take}: no golden fixtures at {} ({e}); render them with bench/golden.py{golden_args}",

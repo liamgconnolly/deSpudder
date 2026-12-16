@@ -20,4 +20,20 @@ pub use cmd::{Cmd, Timestamps};
 pub use convert::{PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
 pub use gpu::Gpu;
 pub use hist::Hist;
+
+use std::path::PathBuf;
+
+/// bench/'s fixture cache, where `bench/golden.py` writes the golden fixtures: on Windows
+/// `<data>/bench-home/.cache/clearvideo` (`win/benchwin.py` redirects bench's home there; `<data>` is
+/// `$DESPUDDER_DATA`, else `%USERPROFILE%/Projects/deSpudder`), else `~/.cache/clearvideo`.
+pub fn cache_dir() -> PathBuf {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        let data = var("DESPUDDER_DATA")
+            .unwrap_or_else(|| var("USERPROFILE").unwrap_or_default().join("Projects").join("deSpudder"));
+        data.join("bench-home").join(".cache").join("clearvideo")
+    } else {
+        var("HOME").unwrap_or_default().join(".cache").join("clearvideo")
+    }
+}
 pub use resources::{Bind, Buffer, Fmt, Image, Mem, Pipeline, Res, push_u32, spirv_words};

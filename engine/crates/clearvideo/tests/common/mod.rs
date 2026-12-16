@@ -21,6 +21,25 @@ pub fn frames(gpu: &Gpu, n: usize) -> Vec<Image> {
         .collect()
 }
 
+/// The first `n` input frames of a golden take (`bench/golden.py` from an NV12 take: `<take>.rgb` under
+/// `cv_gpu::cache_dir()/golden/<take>/`), uploaded as `Pipeline::process` takes them. Panics, naming golden.py, when the
+/// take is not rendered.
+pub fn take_frames(gpu: &Gpu, take: &str, n: usize) -> Vec<Image> {
+    let root = cv_gpu::cache_dir().join("golden").join(take);
+    let index: serde_json::Value = std::fs::read(root.join("index.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| panic!("{}: no golden fixtures; render them with bench/golden.py", root.display()));
+    let input = index["input"].as_str().unwrap_or_else(|| panic!("{take}: no rgb24 input; re-render from an NV12 take"));
+    let data = std::fs::read(root.join(input)).unwrap();
+    let size = (WIDTH * HEIGHT * 3) as usize;
+    assert!(data.len() >= n * size, "{take}: {} frames, {n} wanted", data.len() / size);
+    data.chunks_exact(size)
+        .take(n)
+        .map(|f| upload_rgb(gpu, &f.iter().map(|&v| v as f32 / 255.0).collect::<Vec<f32>>(), WIDTH, HEIGHT).unwrap())
+        .collect()
+}
+
 /// The pipeline plus its rgb24 output.
 pub struct Replay {
     pub pipe: Pipeline,

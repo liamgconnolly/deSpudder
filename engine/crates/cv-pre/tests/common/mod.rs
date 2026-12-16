@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// The golden takes; the last is the lights-off one (the flow gate and the face fade are exercised there).
-pub const TAKES: [&str; 4] = ["20261206-143831", "20261206-145214", "empty-window", "dark-20261208-015240"];
+pub const TAKES: [&str; 4] = ["still", "moving", "empty", "dark"];
 pub const W: u32 = 1920;
 pub const H: u32 = 1080;
 /// The denoise look fixtures (`bench/golden.py --look denoise=-2 --frames 20`, and `denoise=2`): one take each.
 pub const DENOISE_FIXTURES: [&str; 2] = ["golden-denoise/m2", "golden-denoise/p2"];
-pub const DENOISE_TAKE: &str = "20261206-145214";
+pub const DENOISE_TAKE: &str = "moving";
 
 pub struct Golden {
     pub take: String,
@@ -31,9 +31,9 @@ pub fn golden(take: &str) -> Golden {
     golden_in("golden", take)
 }
 
-/// The take's fixtures under `~/.cache/clearvideo/<dir>` (`golden`, or a look fixture such as `golden-denoise/m2`).
+/// The take's fixtures under `cv_gpu::cache_dir()/<dir>` (`golden`, or a look fixture such as `golden-denoise/m2`).
 pub fn golden_in(dir: &str, take: &str) -> Golden {
-    let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/clearvideo").join(dir).join(take);
+    let root = cv_gpu::cache_dir().join(dir).join(take);
     let text = std::fs::read_to_string(root.join("index.json")).unwrap_or_else(|e| {
         panic!("{take}: no golden fixtures at {} ({e}); render them with bench/golden.py", root.display())
     });
@@ -124,6 +124,21 @@ impl Golden {
         let v: Vec<usize> = self.spatial.iter().copied().filter(|&f| f > 0).collect();
         assert!(!v.is_empty(), "{}: no spatial frame after frame 0; re-render with bench/golden.py", self.take);
         v
+    }
+
+    /// Input frame `i` (`<take>.rgb`, written by bench/golden.py from an NV12 take) as `upload_rgb`'s float RGB.
+    pub fn input(&self, i: usize) -> Vec<f32> {
+        let name = self.meta["input"].as_str().unwrap_or_else(|| {
+            panic!("{}: the fixture holds no rgb24 input (an MJPEG-era render); re-render it from an NV12 take", self.take)
+        });
+        let n = (W * H * 3) as usize;
+        let path = self.root.join(name);
+        let mut f = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut b = vec![0u8; n];
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start((i * n) as u64)).unwrap();
+        f.read_exact(&mut b).unwrap_or_else(|e| panic!("{}: frame {i}: {e}", path.display()));
+        b.into_iter().map(|v| v as f32 / 255.0).collect()
     }
 
     /// Row `i` of an (N, 8) per-band sequence array.
@@ -224,4 +239,31 @@ pub fn psnr(a: &[f32], b: &[f32]) -> f64 {
 pub fn max_abs_u8(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
+}
+
+/// chains.frame_noise between two consecutive u8 RGB outputs (luma via chains.LUMA in f32).
+pub fn frame_noise(prev_rgb: &[u8], rgb: &[u8]) -> f64 {
+    let luma = |c: &[u8; 3]| c[0] as f32 * 0.2126 + c[1] as f32 * 0.7152 + c[2] as f32 * 0.0722;
+    let mut d: Vec<f32> = prev_rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks::<3>().0)
+        .map(|(a, b)| (luma(b) - luma(a)).abs())
+        .collect();
+    let n = d.len();
+    // np.percentile(d, 90), linear interpolation between order statistics
+    let pos = 0.9 * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let (_, &mut a, rest) = d.select_nth_unstable_by(lo, f32::total_cmp);
+    let b = if lo + 1 < n { rest.iter().copied().fold(f32::INFINITY, f32::min) } else { a };
+    let p90 = a as f64 + (b as f64 - a as f64) * (pos - lo as f64);
+    let (mut s, mut c) = (0.0f64, 0usize);
+    for &v in &d {
+        if v as f64 <= p90 {
+            s += v as f64;
+            c += 1;
+        }
+    }
+    s / c as f64 * (std::f64::consts::PI / 2.0).sqrt() / std::f64::consts::SQRT_2
 }

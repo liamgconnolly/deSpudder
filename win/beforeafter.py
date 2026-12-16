@@ -177,8 +177,7 @@ def main():
         if wins[0][1] < 1:
             sys.exit("no frames in that range")
     n = sum(c for _, c in wins)
-    # bench looks for YuNet under its own (redirected) home; fetch_models.py puts it in <data>\models (as take_stats.py)
-    cp.YUNET = benchwin.MODELS / "yunet.onnx"
+    benchwin.use_models()
     if not cp.YUNET.exists():
         sys.exit(f"{cp.YUNET} missing (win\\fetch_models.py): without it no face is found and the face lift never runs")
     if any(w.startswith("(WARNING") for w in meta["assumed"]):

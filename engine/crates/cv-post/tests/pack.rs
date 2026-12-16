@@ -10,7 +10,7 @@ use cv_gpu::{Gpu, Image, PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
 use cv_post::{HEIGHT, LookParams, ShadowToe, Sharpen, WIDTH};
 
 /// The take of the look fixture (`Golden::load_look`).
-const LOOK_TAKE: &str = "20261206-145214";
+const LOOK_TAKE: &str = "moving";
 
 #[test]
 fn fused_last_pass_matches_the_passes_it_replaces() {
