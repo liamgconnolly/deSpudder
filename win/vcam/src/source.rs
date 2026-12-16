@@ -738,6 +738,8 @@ struct State {
     waiter: Option<(std::thread::JoinHandle<()>, HANDLE)>,
     /// Streaming sessions started on this stream (Frame Server asks GetAllocatorUsage once per source, not per session).
     starts: u32,
+    /// RequestSample calls this session.
+    requests: u64,
 }
 
 /// COM pointers here are free-threaded MF/D3D objects; all access goes through the mutex.
@@ -794,6 +796,7 @@ impl MediaStream {
                         last_sent: 0,
                         fails: 0,
                         starts: 0,
+                        requests: 0,
                         ty: None,
                         paused: false,
                         waiter: None,
@@ -917,6 +920,7 @@ impl MediaStream {
                 st.transport = Some(t);
                 st.last_sent = 0;
                 st.fails = 0;
+                st.requests = 0;
                 let sh = self.sh.clone();
                 let (fe, q) = (frame_evt.0 as usize, quit.0 as usize);
                 let j = std::thread::spawn(move || {
@@ -967,10 +971,11 @@ impl MediaStream {
         if let Some(t) = st.transport.take() {
             let h = t.hdr();
             log(&format!(
-                "stream stopped: {} samples delivered ({} GPU, {} CPU), engine wrote {}{}",
+                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}{}",
                 h.read_count.load(Ordering::Relaxed),
                 h.gpu_samples.load(Ordering::Relaxed),
                 h.cpu_samples.load(Ordering::Relaxed),
+                st.requests,
                 h.write_seq.load(Ordering::Relaxed),
                 if own { format!(", sent before the GPU copy was known done {}", t.done_late) } else { String::new() }
             ));
@@ -1021,9 +1026,12 @@ unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType, mode: u32) -> Result<(
         MFCreateDXGIDeviceManager(&mut token, &mut m)?;
         let m = m.ok_or(Error::from(E_UNEXPECTED))?;
         m.ResetDevice(&t._dev, token)?;
-        let a: IMFVideoSampleAllocatorEx = if mode == 3 {
-            // MF's allocator cannot make NT-handle textures: a pool of our own.
-            NtPool::create(&t._dev)?
+        if !(1..=4).contains(&mode) {
+            return Err(Error::new(E_INVALIDARG, format!("own allocator mode {mode}: expected 1 to 4")));
+        }
+        let a: IMFVideoSampleAllocatorEx = if mode >= 3 {
+            // MF's allocator cannot make NT-handle textures: a pool of our own (mode 4 without the keyed mutex).
+            NtPool::create(&t._dev, mode == 3)?
         } else {
             let mut p = core::ptr::null_mut();
             MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)?;
@@ -1038,6 +1046,7 @@ unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType, mode: u32) -> Result<(
             a
         };
         log(&format!("own allocator mode {mode}: {}", match mode {
+            4 => "NT-handle shared NV12 textures, no mutex (our pool)",
             3 => "NT-handle shared NV12 textures with a keyed mutex (our pool)",
             2 => "legacy shared NV12 textures with a keyed mutex (MF_SA_D3D11_SHARED)",
             _ => "legacy shared NV12 textures, no mutex (MF_SA_D3D11_SHARED_WITHOUT_MUTEX)",
@@ -1047,11 +1056,13 @@ unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType, mode: u32) -> Result<(
     }
 }
 
-/// Own-allocator mode 3: NV12 textures shared by NT handle with a keyed mutex (which MF's allocator cannot make), one
+/// Own-allocator modes 3 and 4: NV12 textures shared by NT handle, with a keyed mutex (3) or without (4), which MF's
+/// allocator cannot make; one
 /// sample each. A sample handed out is tracked (IMFTrackedSample): when its last reference goes, it comes back here.
 #[implement(IMFVideoSampleAllocatorEx, IMFAsyncCallback)]
 struct NtPool {
     free: Mutex<Vec<IMFSample>>,
+    empty_logged: AtomicBool,
 }
 
 const NT_POOL: usize = 10;
@@ -1060,7 +1071,7 @@ unsafe impl Send for NtPool {}
 unsafe impl Sync for NtPool {}
 
 impl NtPool {
-    unsafe fn create(dev: &ID3D11Device) -> Result<IMFVideoSampleAllocatorEx> {
+    unsafe fn create(dev: &ID3D11Device, keyed: bool) -> Result<IMFVideoSampleAllocatorEx> {
         unsafe {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: W,
@@ -1072,7 +1083,9 @@ impl NtPool {
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
-                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                    | if keyed { D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 } else { D3D11_RESOURCE_MISC_SHARED.0 })
+                    as u32,
             };
             let mut free = vec![];
             for _ in 0..NT_POOL {
@@ -1086,7 +1099,7 @@ impl NtPool {
                 let _: IMFTrackedSample = s.cast()?; // fail Start here, clearly, if samples cannot be tracked
                 free.push(s);
             }
-            Ok(ComObject::new(NtPool { free: Mutex::new(free) }).to_interface())
+            Ok(ComObject::new(NtPool { free: Mutex::new(free), empty_logged: AtomicBool::new(false) }).to_interface())
         }
     }
 }
@@ -1096,13 +1109,20 @@ impl IMFVideoSampleAllocator_Impl for NtPool_Impl {
         Ok(()) // the textures already live on our device
     }
     fn UninitializeSampleAllocator(&self) -> Result<()> {
-        Ok(()) // samples still out come back to a pool that is about to go
+        // Samples still out come back to a pool that is about to go.
+        log(&format!("own pool: {} of {NT_POOL} samples back at stop", self.free.lock().unwrap().len()));
+        Ok(())
     }
     fn InitializeSampleAllocator(&self, _n: u32, _ty: Ref<IMFMediaType>) -> Result<()> {
         Ok(())
     }
     fn AllocateSample(&self) -> Result<IMFSample> {
-        let s = self.free.lock().unwrap().pop().ok_or(Error::from(MF_E_SAMPLEALLOCATOR_EMPTY))?;
+        let Some(s) = self.free.lock().unwrap().pop() else {
+            if !self.empty_logged.swap(true, Ordering::Relaxed) {
+                log(&format!("own pool empty: all {NT_POOL} samples are out (logged once; the request waits for the next frame)"));
+            }
+            return Err(MF_E_SAMPLEALLOCATOR_EMPTY.into());
+        };
         let cb: IMFAsyncCallback = self.to_object().to_interface();
         if let Err(er) = unsafe { s.cast::<IMFTrackedSample>().and_then(|t| t.SetAllocator(&cb, None)) } {
             self.free.lock().unwrap().push(s); // keep the pool whole
@@ -1229,9 +1249,26 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                 tex.GetDesc(&mut dd);
                 let d = tex.GetDevice().ok()?;
                 let prot = d.cast::<ID3D11Multithread>().map(|m| m.GetMultithreadProtected().as_bool()).ok();
+                let sub = dx.GetSubresourceIndex().ok();
+                // How Frame Server could share this texture with an app: an NT handle, a legacy handle, or neither.
+                let res = |e: Error| format!("failed {:#010x}", e.code().0);
+                let nt = match tex.cast::<IDXGIResource1>() {
+                    Ok(r) => match r.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0, PCWSTR::null()) {
+                        Ok(h) => {
+                            let _ = CloseHandle(h);
+                            "ok".to_string()
+                        }
+                        Err(e) => res(e),
+                    },
+                    Err(e) => res(e),
+                };
+                let legacy = match tex.cast::<IDXGIResource>().and_then(|r| r.GetSharedHandle()) {
+                    Ok(_) => "ok".to_string(), // a legacy handle is not owned: nothing to close
+                    Err(e) => res(e),
+                };
                 Some(format!(
-                    "; texture {}x{} format {} samples {} bind {:#x} misc {:#x}; its device: adapter {:?}, multithread-protected {prot:?}",
-                    dd.Width, dd.Height, dd.Format.0, dd.SampleDesc.Count, dd.BindFlags, dd.MiscFlags, luid(&d)
+                    "; texture {}x{} format {} samples {} array {} subresource {sub:?} bind {:#x} misc {:#x}; its device: adapter {:?}, flags {:#x}, multithread-protected {prot:?}; sharing: CreateSharedHandle (NT) {nt}, GetSharedHandle (legacy) {legacy}",
+                    dd.Width, dd.Height, dd.Format.0, dd.SampleDesc.Count, dd.ArraySize, dd.BindFlags, dd.MiscFlags, luid(&d), d.GetCreationFlags()
                 ))
             });
             log(&format!(
@@ -1452,6 +1489,7 @@ impl IMFMediaStream_Impl for MediaStream_Impl {
         if !st.running {
             return Err(MF_E_MEDIA_SOURCE_WRONGSTATE.into());
         }
+        st.requests += 1;
         st.pending.push_back(token.as_ref().cloned());
         deliver_pending(&self.sh, &mut st);
         Ok(())

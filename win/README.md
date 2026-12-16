@@ -284,7 +284,7 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
        .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
        .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
-       .\vcamctl.exe run --own-allocator [plain|keyed|nt] --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
+       .\vcamctl.exe run --own-allocator [plain|keyed|nt|nt-nomutex] --seconds 60 --out $D\results\vcam-run-own.json  # experiment: source makes its own GPU samples
        .\vcamctl.exe enum --out $D\results\vcam-enum.json  # while run is up: the cameras as Chromium enumerates them
        # against it, once each: consume --gpu, then consume without --gpu (most apps; Frame Server must read GPU samples back)
        powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
@@ -304,7 +304,9 @@ multithread-protected; if it is not, the log says "not multithread-protected" an
 Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. `run --own-allocator`
 (not with `--cpu` or `--d3d-aware`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
 its own device: `plain` (default) legacy shared textures without a mutex, `keyed` legacy shared with a keyed mutex
-(MF_SA_D3D11_SHARED), `nt` NT-handle shared with a keyed mutex from a pool of our own (MF's allocator cannot make those);
+(MF_SA_D3D11_SHARED), `nt` NT-handle shared with a keyed mutex from a pool of our own (MF's allocator cannot make those), `nt-nomutex`
+the same pool without the mutex; the "first sample" line's `sharing:` part says whether an NT handle
+(CreateSharedHandle) or a legacy one (GetSharedHandle) can be made from the texture Frame Server gets;
 the log's "own allocator mode" line names it, and each "stream started" line numbers the session; in this mode "D3D manager true (ours: own allocator)" in the log is our manager, not Frame Server's. Read the outcome
 from vcamsrc.log, the run JSON and consume's JSON:
 

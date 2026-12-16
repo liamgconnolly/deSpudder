@@ -18,7 +18,7 @@
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
 //!       DXGI (GPU) samples arrive. `run --cpu` makes the source use its CPU copy. `run --d3d-aware` makes the source report
-//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator [plain|keyed|nt]` makes the
+//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator [plain|keyed|nt|nt-nomutex]` makes the
 //!       source allocate its own GPU samples on its device instead of Frame Server's system-memory ones (experiment). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
@@ -79,22 +79,23 @@ mod win {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
                 }
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
-                // --own-allocator [plain|keyed|nt]: which shared textures the source's own samples use (plain if bare)
+                // --own-allocator [plain|keyed|nt|nt-nomutex]: which shared textures the source's own samples use (plain if bare)
                 let own = match args.iter().position(|a| a == "--own-allocator") {
                     None => 0,
                     Some(i) => match args.get(i + 1).map(String::as_str) {
                         Some("keyed") => 2,
                         Some("nt") => 3,
+                        Some("nt-nomutex") => 4,
                         Some("plain") | None => 1,
                         Some(v) if v.starts_with("--") => 1,
-                        Some(v) => return Err(format!("--own-allocator {v}: expected plain, keyed or nt")),
+                        Some(v) => return Err(format!("--own-allocator {v}: expected plain, keyed, nt or nt-nomutex")),
                     },
                 };
                 (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -550,7 +551,7 @@ mod win {
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
-                ("own_allocator", q(["off", "plain", "keyed", "nt"][own_alloc as usize])),
+                ("own_allocator", q(["off", "plain", "keyed", "nt", "nt-nomutex"][own_alloc as usize])),
                 ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
                 ("webcam", q(&cams.name)),
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
