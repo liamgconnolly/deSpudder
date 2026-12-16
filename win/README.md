@@ -318,7 +318,8 @@ draws the sample-time stamp (a strip of black/white 16x16 blocks along the top-l
 frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
 check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_buffer_layout` (pitch and bytes of the first
 frame), `webcam_frames_captured`, `webcam_capture_to_arrival_median_ms` (camera capture time to arrival in vcamctl, from
-the `webcam_samples_with_capture_time` frames that carry it), `cpu_percent_of_one_core` (all of vcamctl), and
+the `webcam_samples_with_capture_time` frames that carry it), `cpu_percent_of_one_core` (all of vcamctl over the whole run, idle time included: use a `--seconds` run that
+streams throughout), and
 `arrival_to_ring_median_ms` (from ReadSample returning a frame in vcamctl to its write into the ring, written frames
 only). Only the newest frame is written: a frame is dropped when a newer one arrives first (`webcam_frames_captured`
 minus `frames_written`) or the source holds the slot (`frames_skipped_slot_busy`). vcamctl copies each frame once on the

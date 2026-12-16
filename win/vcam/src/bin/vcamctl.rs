@@ -446,10 +446,10 @@ mod win {
                 ("webcam_buffer_layout", q(&cams.layout)),
                 ("webcam_frames_captured", cams.frames.to_string()),
                 ("webcam_samples_with_capture_time", cams.with_capture_time.to_string()),
-                ("webcam_capture_to_arrival_median_ms", format!("{:.3}", {
+                ("webcam_capture_to_arrival_median_ms", {
                     cams.delays.sort_unstable();
-                    cams.delays.get(cams.delays.len() / 2).map_or(0.0, |&v| v as f64 / 1e4)
-                })),
+                    cams.delays.get(cams.delays.len() / 2).map_or("null".into(), |&v| format!("{:.3}", v as f64 / 1e4))
+                }),
                 ("cpu_percent_of_one_core", format!("{:.2}", cpu_pct(t0.elapsed().as_secs_f64()))),
                 ("arrival_to_ring_median_ms", format!("{:.3}", {
                     to_ring.sort_unstable();
@@ -768,8 +768,10 @@ mod win {
                         Err(_) => (W as i32, buf.GetCurrentLength().map_err(|e| e.to_string())? as usize, false),
                     };
                     let rows = H as usize * 3 / 2;
-                    if pitch < W as i32 || len < pitch as usize * rows || (!two_d && len != bytes) {
-                        return Err(format!("webcam frame layout: pitch {pitch}, {len} bytes, 2D {two_d} (need pitch >= {W} and >= pitch x {rows} bytes)"));
+                    // Less than a row of slack: chroma then sits right after the 1080 luma rows (a padded height would not).
+                    let need = pitch as usize * rows;
+                    if pitch < W as i32 || len < need || len >= need + pitch as usize || (!two_d && len != bytes) {
+                        return Err(format!("webcam frame layout: pitch {pitch}, {len} bytes, 2D {two_d} (need pitch >= {W} and pitch x {rows} bytes, under a row of slack)"));
                     }
                     {
                         let mut l = latest.lock().unwrap_or_else(|p| p.into_inner());
