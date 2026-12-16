@@ -573,6 +573,9 @@ struct Transport {
     mgr_tex: Option<(ID3D11Device, Vec<ID3D11Texture2D>)>,
     /// Whether this stream's first delivered sample has been described in the log.
     first_logged: bool,
+    /// gpu_done's event query (own allocator only) and how many copies it gave up waiting on.
+    done_q: Option<ID3D11Query>,
+    done_late: u64,
     /// The ring could not be opened on the sample's device (another adapter?): use the CPU copy for this stream.
     gpu_off: bool,
 }
@@ -658,7 +661,7 @@ impl Transport {
             // The Transport owns the handles and view from here.
             g.0.clear();
             g.1 = None;
-            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, gpu_off: false };
+            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, done_q: None, done_late: 0, gpu_off: false };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
             h.width.store(W, Ordering::Relaxed);
@@ -863,7 +866,6 @@ impl MediaStream {
                 if let (false, Some(a)) = (own, &alloc) {
                     logged("InitializeSampleAllocator", a.InitializeSampleAllocator(10, ty))?;
                 }
-                st.ty = Some(ty.clone());
                 // A previous session's objects can linger a moment after Stop (the engine closing its handles): retry.
                 let mut tries = 0;
                 let t = loop {
@@ -891,12 +893,17 @@ impl MediaStream {
                 // Stop, which it takes as a no-op with nothing open).
                 let own_objs = if own { Some(logged("own GPU allocator", own_allocator(&t, ty))?) } else { None };
                 let frame_evt = t.frame_evt;
-                SetEvent(t.start_evt)?;
+                // The waiter: one thread blocked on the engine's frame event (or quit); no timer, no polling.
+                // Everything fallible comes before the transport is stored, so a failed Start leaves no state behind.
+                let quit = CreateEventW(None, true, false, None)?;
+                if let Err(er) = SetEvent(t.start_evt) {
+                    let _ = CloseHandle(quit);
+                    return Err(er);
+                }
+                st.ty = Some(ty.clone());
                 st.transport = Some(t);
                 st.last_sent = 0;
                 st.fails = 0;
-                // The waiter: one thread blocked on the engine's frame event (or quit); no timer, no polling.
-                let quit = CreateEventW(None, true, false, None)?;
                 let sh = self.sh.clone();
                 let (fe, q) = (frame_evt.0 as usize, quit.0 as usize);
                 let j = std::thread::spawn(move || {
@@ -1011,21 +1018,35 @@ unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType) -> Result<(IMFVideoSam
     }
 }
 
-/// Wait up to `ms` for the work queued on `c` so far to finish on the GPU (an event query).
-unsafe fn gpu_done(d: &ID3D11Device, c: &ID3D11DeviceContext, ms: u32) {
+/// Wait up to 10 ms for the work queued on `c` so far to finish on the GPU (an event query). A copy takes well under
+/// 1 ms; the bound keeps a busy GPU from holding the stream lock and spinning a core.
+unsafe fn gpu_done(t: &mut Transport, d: &ID3D11Device, c: &ID3D11DeviceContext) {
     unsafe {
-        let mut q = None;
-        if d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q)).is_err() {
-            return;
+        if t.done_q.is_none() {
+            let mut q = None;
+            if let Err(er) = d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q)) {
+                log(&format!("event query not created ({er}): samples go out without waiting for the GPU copy"));
+            }
+            t.done_q = q;
         }
-        let Some(q) = q else { return };
-        c.End(&q);
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
+        let Some(q) = &t.done_q else { return };
+        c.End(q);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(10);
         let mut done = BOOL(0);
-        // S_FALSE (not done) is also Ok: `done` stays FALSE until the GPU signals.
-        while c.GetData(&q, Some(&mut done as *mut BOOL as *mut c_void), size_of::<BOOL>() as u32, 0).is_ok() && !done.as_bool() {
+        loop {
+            // S_FALSE (not done yet) is also Ok in windows-rs: `done` stays FALSE until the GPU signals.
+            if let Err(er) = c.GetData(q, Some(&mut done as *mut BOOL as *mut c_void), size_of::<BOOL>() as u32, 0) {
+                log(&format!("event query failed ({er}): sample sent without waiting"));
+                return;
+            }
+            if done.as_bool() {
+                return;
+            }
             if std::time::Instant::now() >= until {
-                log("GPU copy not finished in time: sample sent anyway (may show a partial frame)");
+                t.done_late += 1;
+                if t.done_late % 100 == 1 {
+                    log(&format!("GPU copy not finished in 10 ms: sample sent anyway, may show a partial frame ({} so far)", t.done_late));
+                }
                 return;
             }
             std::thread::yield_now();
@@ -1076,6 +1097,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
         let sample = alloc.AllocateSample()?;
         let buf = sample.GetBufferByIndex(0)?;
         let force_cpu = st.cfg.as_ref().is_some_and(|c| c.force_cpu);
+        let own = st.cfg.as_ref().is_some_and(|c| c.own_alloc);
         let dxgi = buf.cast::<IMFDXGIBuffer>().ok();
         if !t.first_logged {
             t.first_logged = true;
@@ -1174,7 +1196,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         };
                         t.mgr_tex = Some((d.clone(), ring));
                     }
-                    let src = &t.mgr_tex.as_ref().unwrap().1[slot];
+                    let src = &t.mgr_tex.as_ref().unwrap().1[slot].clone(); // owned: gpu_done below borrows t
                     // Inside ID3D11Multithread::Enter we block Frame Server's own use of its device: keep those waits short.
                     let wait = if manager.is_some() { 100 } else { 8 };
                     let km: IDXGIKeyedMutex = src.cast()?;
@@ -1197,10 +1219,10 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         if let Ok(c) = &c {
                             c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
                             c.Flush();
-                            if dkm.is_none() {
-                                // Nothing orders another device's reads after our copy: wait (bounded) for the GPU to
-                                // finish it before the sample goes out. On timeout, send it anyway and say so.
-                                gpu_done(&d, c, wait);
+                            if own && dkm.is_none() {
+                                // Our samples carry no keyed mutex: nothing orders Frame Server's reads after our copy,
+                                // so wait (bounded) for the GPU to finish it before the sample goes out.
+                                gpu_done(t, &d, c);
                             }
                         }
                         if let Some(k) = &dkm {

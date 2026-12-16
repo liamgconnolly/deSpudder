@@ -305,6 +305,7 @@ its own device (log: "GetAllocatorUsage will answer: custom", "own GPU allocator
 true, D3D manager true" and "GPU path"). If Frame Server refuses that, the stream fails to start and the log says why:
 drop the flag. Pair it with `consume --gpu`, whose JSON gives the app's adapter LUID and how its first GPU texture was
 made (`first_dxgi_texture`).
+
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
 
