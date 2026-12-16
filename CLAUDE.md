@@ -1,7 +1,7 @@
 # deSpudder
 
-A fork of [ClearVideo](https://github.com/LLJY/clearvideo) (GPL-3.0) that targets one machine: the Framework Laptop 13
-Pro with an Intel Core Ultra X7/X9 (Panther Lake). The five nets run on the Intel NPU through OpenVINO, image processing
+A fork of [ClearVideo](https://github.com/LLJY/clearvideo) (GPL-3.0) for laptops with an Intel Core Ultra X7/X9
+(Panther Lake). Tested only on Liam's Framework Laptop 13 Pro; say so wherever support is described. The five nets run on the Intel NPU through OpenVINO, image processing
 on the Arc iGPU through Vulkan; capture and the virtual camera use Media Foundation. **Windows only for now; Linux is
 rebuilt later.** AMD support and upstream's Linux layer are removed. Non-commercial personal research.
 
