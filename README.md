@@ -2,8 +2,6 @@
 
 <img src="docs/logo.png" width="280" alt="deSpudder logo: a white glove pulling a pixel-art potato out of a webcam">
 
-# deSpudder
-
 **Taking the potato out of your webcam.**
 
 A better-looking webcam for Intel Core Ultra X7/X9 (Panther Lake) laptops, powered by the Intel NPU and Arc GPU.
