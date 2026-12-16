@@ -21,6 +21,7 @@ bench-home/
 *.npy
 *.npz
 *.png
+!docs/logo.png
 *.jpg
 *.jpeg
 win/vkprobe/target/
