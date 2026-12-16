@@ -27,7 +27,8 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
   beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
 neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees, + is towards yellow; each for the
-whole chain and for the colour net's output alone, so the net's tint shows apart from the later stages and face lift). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
+whole chain and up to the colour net (denoise then net), so the net's tint shows apart from the later stages and
+face lift). Needs ffmpeg on PATH (or DESPUDDER_FFMPEG), and the SVDLUT checkpoint that
 win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
@@ -87,7 +88,7 @@ class Net:
             if self.neutral:
                 grey = e._transform(self.ramp, p).clamp_(0, 1)[0, :, 0, :19].sum(1).numpy()  # per channel
                 y = np.clip(y * np.clip(grey.mean() / np.maximum(grey, 1e-6), 0.5, 2), 0, 1)  # bounded: a sane fix
-        return x + self.strength * (y - x)
+        return y if self.strength == 1 else x + self.strength * (y - x)  # 1: bit-exact with chains.Model
 
 
 def lab_stats(raw, out, face):
@@ -179,12 +180,6 @@ def main():
         sys.exit(f"the take's range is in doubt ({'; '.join(meta['assumed'])}): both halves would show wrong colours")
     out = benchwin.private(benchwin.DATA / "results" / "private")
     out.mkdir(parents=True, exist_ok=True)
-    # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-face[+-][12])?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
-    for f in out.iterdir():
-        if old.fullmatch(f.name):
-            f.unlink()
-
     if net and a.model != "c":  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
         from export_svdlut import CKPT_SHA, SVD
         from fetch_models import fetch
@@ -193,6 +188,12 @@ def main():
         sha = FIVEK_SHA if a.model == "fivek" else CKPT_SHA[a.model]
         if not fetch(benchwin.MODELS / "weights" / "svdlut" / f"{f}.pth", f"{SVD}/{f}.pth", sha):
             sys.exit(f"the {a.model} checkpoint is missing or does not match its pinned sha256")
+    # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
+    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-face[+-][12])?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
+    for f in out.iterdir():
+        if old.fullmatch(f.name):
+            f.unlink()
+
     if a.blur:
         import background
 
@@ -288,8 +289,8 @@ def main():
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
     for k, w in lab.items():
-        for where, v in (("whole chain", w[:LAB_N]), ("net alone", w[LAB_N:2 * LAB_N])):
-            if where == "net alone" and net_at[k] is None:
+        for where, v in (("whole chain", w[:LAB_N]), ("up to the net", w[LAB_N:2 * LAB_N])):
+            if where == "up to the net" and net_at[k] is None:
                 continue
             face = (f"hue shift {v[4] / v[5]:+.1f} deg ({v[5]:.0f} px), L change {v[6] / max(v[7], 1):+.1f}"
                     if v[5] and v[7] else "no face")
