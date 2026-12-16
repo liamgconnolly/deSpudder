@@ -59,6 +59,13 @@ pub(crate) fn toe_push(b: f32) -> [u32; 2] {
     [b.to_bits(), b_eff.to_bits()]
 }
 
+/// Write the toe's black point `b` as the passes read it (toe.glsl `ToeState`): `toe_push(b)` in the first two words.
+pub(crate) fn write_toe(m: &mut [u8], b: f32) {
+    for (i, w) in toe_push(b).into_iter().enumerate() {
+        m[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
 /// The 0.5th percentile of `x @ LUMA` over `x[::8, ::8]` (with `linear`, of `to_lin(x) @ LUMA`, the anchor's p95),
 /// from a GPU histogram: the stage the golden tests check. The chain counts these histograms in the passes that
 /// write or read the image (`FaceTone::toe_percentile`, `SvdlutStats`).

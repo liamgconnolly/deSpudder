@@ -14,3 +14,12 @@ vec3 shadow_toe(vec3 x, float b, float b_eff) {
     float f = max(y - b_eff * (t * t), 0.0);
     return px16(clamp(x * (f / max(y, 1e-4)), 0.0, 1.0)).rgb;
 }
+
+#ifdef TOE_BIND
+// b and b_eff from a buffer (the chain's passes): written by the host, or by post_state.comp earlier in the same
+// submission (`PostChain::submit`, post_state.glsl begins with them).
+layout(binding = TOE_BIND, std430) readonly buffer ToeState {
+    float b;
+    float b_eff;
+} toe_state;
+#endif

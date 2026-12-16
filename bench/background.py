@@ -18,8 +18,8 @@ Off is not a stage: no pass below runs, the final pass is unchanged.
 
 Inputs (where they come from in the engine):
   pre    cv-pre's output (Rgba16f 1080p): the network input is the INTER_AREA 512x320 of round(255 clip(pre)) as u8
-         RGBX (`seg_input`, the frame cache's definition; cvv_seg's input contract).
-  m      cvv_seg's u8 alpha, 512x320 (255 = person): upload as R8_UINT, m = float(u8) / 255.
+         RGBX (`seg_input`, the frame cache's definition; the segmentation net's input, as float u8 / 255).
+  m      the segmentation net's alpha as u8, 512x320 (255 = person; `Oracle`): upload as R8_UINT, m = float(u8) / 255.
   flow   cv-pre FlowGate's gated flow, Rg32f 960x540 in its own pixels, current -> previous (the MCTF's: zero where
          the gate rejected). The post-chain needs this frame's, so it outlives cv-pre's frame.
   F      the final pass's input: MafTone's fused output (Rgba16f 1080p). I = fp16(toe(F)) with the toe's b and b_eff
@@ -47,7 +47,7 @@ Per frame (frame i at source time t_i; all passes go into cv-post's submission 3
       b. if valid: z_w(x, y) = bilinear(z, x + d.x, y + d.y) (frame 0: z_w = z); else no z_w.
       c. if this frame's mask m arrived: z' = m if not valid, else z_w + EMA_A (m - z_w) (m unwarped); valid = true,
          t_z = t_i. Else z' = z_w (at 15 Hz the frames without a mask keep warping z). One pass as well.
-    Not valid: no mask (startup: cvv_seg_open takes ~121 ms, an NPU outage, a poisoned handle): every pass below
+    Not valid: no mask (startup: the net is still loading, an NPU outage, a failed net): every pass below
     takes alpha = 0, and the frame is all background.
  2. GuideLo, 480x270 R32f: g = the mean of the 16 values y(I) of the texel's 4 x 4 block (sum / 16).
  3. GuideAB, 480x270: p = resample(z' -> 480x270). With box(.) = the mean over the (2r + 1)^2 window, edge texels
@@ -113,7 +113,6 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent / "npu"))
 import chains  # noqa: E402  (frame times, the face detector's cadence, the shipped chain for the review)
 
 W, H = 1920, 1080
@@ -126,7 +125,7 @@ GF_R = 2  # guided-filter box radius at LO (5 x 5 = 20 x 20 px at 1080p: r = 8 t
 GF_EPS = 1e-3  # guided-filter eps (the guide is sRGB-encoded [0, 1])
 W_FLOOR = 1e-12  # the normalised blur's weight floor (only reached where the background is fully hidden)
 HOLD_NS = 500_000_000  # the latest mask is used for at most this long after its frame; then all is background
-QNET = Path.home() / ".cache/clearvideo/npu-build/longpipe_q.npz"
+LONGPIPE = Path.home() / ".cache/clearvideo/models/seg/longpipe/medium_matting_landscape.onnx"  # as seg_eval.MODELS
 REVIEW = Path.home() / ".local/share/clearvideo/clips/blur-review"
 CLIPS = Path.home() / ".local/share/clearvideo/clips"
 
@@ -176,21 +175,27 @@ def cover_fit(rgb):
 # --- the network input and the oracle -------------------------------------------------------------------------------
 def seg_input(pre):
     """The network input from the pre-chain output (float RGB, unclipped): round(255 v) to u8 at 1080p, then the
-    INTER_AREA downscale to 512 x 320 (the frame cache's `pre_NNNN.png` through `longpipe.to_input_u8`). (H, W, 3) u8."""
+    INTER_AREA downscale to 512 x 320 (the frame cache's `pre_NNNN.png` as `seg_eval.prep` resizes it). (H, W, 3) u8."""
     u8 = (np.clip(pre, 0, 1) * 255 + 0.5).astype(np.uint8)
     return cv2.resize(u8, (SEG_W, SEG_H), interpolation=cv2.INTER_AREA)
 
 
 class Oracle:
-    """The integer Longpipe (npu/longpipe.py QNet with the local calibration): bit-identical to the NPU's cvv_seg."""
+    """The reference mask: the published fp32 Longpipe medium ONNX on onnxruntime's CPU, fed as `seg_eval.prep("lp")`
+    feeds it (u8 / 255, NCHW), its alpha rounded to u8."""
 
-    def __init__(self, path=QNET):
-        import longpipe
-        self.q = longpipe.load_qnet(path)
+    def __init__(self, path=LONGPIPE, threads=0):
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads, so.log_severity_level = threads, 3
+        self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+        self.name = self.sess.get_inputs()[0].name
 
     def __call__(self, seg_in):
         """(320, 512, 3) u8 -> (320, 512) u8 alpha, 255 = person."""
-        return self.q.forward(np.ascontiguousarray(seg_in.transpose(2, 0, 1)))["tail"][0].astype(np.uint8)
+        x = np.ascontiguousarray(seg_in.transpose(2, 0, 1)[None], np.float32) / np.float32(255)
+        a = self.sess.run(None, {self.name: x})[0][0, 0]
+        return (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
 _ORACLE = None
@@ -198,10 +203,8 @@ _ORACLE = None
 
 def _oracle_init():
     global _ORACLE
-    import torch
-    torch.set_num_threads(1)
     cv2.setNumThreads(1)
-    _ORACLE = Oracle()
+    _ORACLE = Oracle(threads=1)
 
 
 def _oracle_job(job):
@@ -492,7 +495,7 @@ DUMPS = {"lit": ("20261207-012544", 0, 46), "dark": ("dark-20261208-015240", 405
          "synth": ("multi-synth-a", 20, 320)}
 DARK_STILL, DARK_MOTION = 15, (15, 495)  # the dark dump's still frame (source 420) and the motion section (420-899)
 LIT_FRAME, SYNTH_MOTION = 40, (0, 300)  # the lit dump's sheet frame; the synthetic take: B enters, crosses, leaves
-SEG_READY = 4  # frames before the engine's network is open (cvv_seg_open, ~121 ms after the mode turns on)
+SEG_READY = 4  # frames before the engine's network is open (upstream's AMD net: ~121 ms; unmeasured on OpenVINO)
 OUTAGE = 20  # the fail-closed sheet's NPU outage: no mask from this frame on
 
 

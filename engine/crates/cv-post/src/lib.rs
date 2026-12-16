@@ -13,6 +13,13 @@
 //!    mode is on (`PostParams::background`), the `Compositor`'s passes run first in this submission and the last pass
 //!    composites the frame over the background; Off records none of it and the last pass is the plain one.
 //!
+//! [`PostChain::submit`] runs the same passes in the same order as ONE submission: the CPU steps between them (the
+//! histogram quantiles, the exposure, face log-gain and black-point EMAs, the toe's b) run on the GPU in f32
+//! (`state::StatePass`), writing a state buffer that the tone pass and the last submission's passes read; the CPU
+//! reads the state back after the wait. The face masks' CPU half, the slots' births and the face lift's fade (of the
+//! pre-chain's scene p95, a parameter) stay on the CPU before the submission. `run` and `run_packed` stay the
+//! reference path.
+//!
 //! The SVDLUT and the toe are pointwise, so they have no image of their own: the passes that read their output apply
 //! them to their input themselves, rounded to fp16 as those images held them, and the output is bit-identical to the
 //! chain of separate passes. Those passes are the crate's stages (`SvdlutApply`, `FaceStat`, `LumaPercentile`,
@@ -25,6 +32,7 @@ mod compositor;
 mod opencv;
 mod reactions;
 mod sharpen;
+mod state;
 mod svdlut;
 mod toe;
 mod tone;
@@ -43,8 +51,11 @@ pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};
 pub use tone::{FaceStat, FaceTone};
 
 use anyhow::{Result, ensure};
-use cv_gpu::{Fmt, Gpu, Image, PackOut};
+use compositor::Plan;
+use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut};
+use state::{STATE_BYTES, StatePass};
 use svdlut::{SvdlutStats, SvdlutTables};
+use tone::MaskBuild;
 
 /// The engine's frame size.
 pub const WIDTH: u32 = 1920;
@@ -118,8 +129,8 @@ impl Default for LookParams {
             anchor_target: 0.669,
             anchor_floor: 0.4,
             face_target: 0.45,
-            face_max_gain: 2.0,
-            saturation: 1.2,
+            face_max_gain: 1.4,
+            saturation: 1.0,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
             edge: Edge::default(),
@@ -236,7 +247,7 @@ impl PostState {
     }
 }
 
-/// GPU ms of each stage in the last `PostChain::run` (0 for a stage that did not run).
+/// GPU ms of each stage in the last `PostChain::run` or `PostChain::submit` (0 for a stage that did not run).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PostTimings {
     /// The face mask rebuild, recorded into the first submission (0 when the mask did not change).
@@ -251,11 +262,19 @@ pub struct PostTimings {
     pub sharpen: f32,
     /// The background passes before it (all 0 while it is off).
     pub background: CompositorTimings,
+    /// `PostChain::submit`'s GPU state passes (0 on the reference path, whose state steps run on the CPU).
+    pub state: f32,
 }
 
 impl PostTimings {
     pub fn total(&self) -> f32 {
-        self.face_mask + self.face_stat + self.anchor_pct + self.facetone + self.sharpen + self.background.total()
+        self.face_mask
+            + self.face_stat
+            + self.anchor_pct
+            + self.facetone
+            + self.sharpen
+            + self.background.total()
+            + self.state
     }
 }
 
@@ -271,6 +290,9 @@ pub struct PostChain {
     face_median: [Option<f32>; FACE_SLOTS],
     face_fade: f64,
     look: LookParams,
+    state_pass: StatePass,
+    /// `submit`'s GPU state (state.rs); the reference path uses only its first two words, the toe's b and b_eff.
+    gpu_state: Buffer,
 }
 
 impl PostChain {
@@ -287,6 +309,8 @@ impl PostChain {
             face_median: [None; FACE_SLOTS],
             face_fade: 1.0,
             look: LookParams::default(),
+            state_pass: StatePass::new(gpu)?,
+            gpu_state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
         })
     }
 
@@ -335,7 +359,17 @@ impl PostChain {
         self.frame(gpu, input, p, Some(out))
     }
 
-    fn frame(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
+    /// The frame's CPU half before any pass, shared by both paths: the tables, the background's plan, a mask per face
+    /// whose box changed it (the fallible CPU steps, before any state moves), then the slots' gain states (a free
+    /// slot drops its gain, a new face starts its own) and the faces measured (all but those fading out: ramp < 1,
+    /// their box is stale).
+    #[allow(clippy::type_complexity)]
+    fn start(
+        &mut self,
+        gpu: &Gpu,
+        input: &Image,
+        p: &PostParams,
+    ) -> Result<(Option<Plan>, [Option<MaskBuild>; FACE_SLOTS], [Option<FaceSlot>; FACE_SLOTS])> {
         check_size(input, WIDTH, HEIGHT)?;
         self.tables.set(p.gtab, p.ltab, p.bias)?;
         self.timings = PostTimings::default();
@@ -347,14 +381,12 @@ impl PostChain {
                 None
             }
         };
-        // The slots: a mask per face whose box changed it (the one fallible CPU step, before any state moves)...
         let mut masks = [None; FACE_SLOTS];
         for (i, face) in p.faces.iter().enumerate() {
             if let Some(face) = face {
                 masks[i] = self.facetone.stage_mask(i, face.rect)?;
             }
         }
-        // ...then the gain states: a free slot drops its gain, a new face starts its own.
         for (i, face) in p.faces.iter().enumerate() {
             self.state.log_gain[i] = match face.and_then(|f| f.birth) {
                 _ if face.is_none() => None,
@@ -363,9 +395,12 @@ impl PostChain {
                 None => self.state.log_gain[i],
             };
         }
-        // A face is measured unless it is fading out (ramp < 1: its box is stale).
-        let measured = p.faces.map(|f| f.filter(|f| f.ramp >= 1.0));
+        self.face_fade = face_fade(p.scene_p95);
+        Ok((plan, masks, p.faces.map(|f| f.filter(|f| f.ramp >= 1.0))))
+    }
 
+    fn frame(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
+        let (plan, masks, measured) = self.start(gpu, input, p)?;
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
         for build in masks.iter().flatten() {
@@ -390,7 +425,6 @@ impl PostChain {
         self.timings.face_stat = t[2].1 - t[1].1;
         self.timings.anchor_pct = t[3].1 - t[2].1;
         let exposure = self.state.exposure_step_with(&self.look, self.stats.anchor_p95()?);
-        self.face_fade = face_fade(p.scene_p95);
         let mut lift = [None; FACE_SLOTS];
         for (i, face) in p.faces.iter().enumerate() {
             self.face_median[i] = match measured[i] {
@@ -411,20 +445,99 @@ impl PostChain {
         let t = cmd.submit_wait()?;
         self.timings.facetone = t[1].1 - t[0].1;
         let b = self.state.toe_step(self.facetone.toe_percentile()?);
-        let toned = self.facetone.output();
+        toe::write_toe(self.gpu_state.mapped_mut(), b);
+        let (toned, toe) = (self.facetone.output(), &self.gpu_state);
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
         let composite = match (&p.background, plan) {
-            (Some(bg), Some(plan)) => Some(self.compositor.record(&mut cmd, toned, b, &self.look.edge, bg, plan)),
+            (Some(bg), Some(plan)) => Some(self.compositor.record(&mut cmd, toned, toe, &self.look.edge, bg, plan)),
             _ => None,
         };
-        self.sharpen.record(&mut cmd, toned, b, p.sigma, out, composite.as_ref());
+        self.sharpen.record(&mut cmd, toned, toe, p.sigma, out, composite.as_ref());
         cmd.timestamp("sharpen");
         let t = cmd.submit_wait()?;
         self.timings.background = CompositorTimings::read(&t);
         self.timings.sharpen = t[t.len() - 1].1 - t[t.len() - 2].1;
         Ok(())
+    }
+
+    /// One frame as ONE submission, waited for: the reference path's passes in its order, with its CPU steps
+    /// between them on the GPU (`state::StatePass`). `out`: as `run_packed`, None writes the image (`output`).
+    /// Afterwards `state`, `face_medians`, `face_fade` and `timings` are what `run` gives.
+    pub fn submit(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
+        if let Some(o) = out {
+            self.sharpen.check_out(o)?;
+        }
+        let (plan, masks, measured) = self.start(gpu, input, p)?;
+        // The reference path fails on an empty face core after its first wait; here, before the submission.
+        for face in measured.iter().flatten() {
+            let [x0, y0, x1, y1] = tone::face_core(face.rect, WIDTH, HEIGHT);
+            ensure!(x1 > x0 && y1 > y0, "the face core of {:?} is empty", face.rect);
+        }
+        // A face fading out is not measured: its gain this frame is the EMA's, known now, times its ramp.
+        let lift = std::array::from_fn(|i| {
+            let fading = p.faces[i].filter(|_| measured[i].is_none())?;
+            self.state.log_gain[i].map(|lg| (lg as f64 * fading.ramp) as f32)
+        });
+        self.state.store(self.gpu_state.mapped_mut(), lift);
+        let target = srgb_to_linear(self.look.face_target);
+        let ln_max_gain = self.look.face_max_gain_at(self.face_fade).ln() as f32;
+        let state = &self.gpu_state;
+
+        let mut cmd = gpu.begin()?;
+        cmd.timestamp("start");
+        for build in masks.iter().flatten() {
+            self.facetone.record_mask(&mut cmd, build);
+        }
+        cmd.timestamp("face_mask");
+        for (i, face) in measured.iter().enumerate() {
+            if let Some(face) = face {
+                self.stats.record_face(&mut cmd, input, &self.tables, i, face.rect);
+            }
+        }
+        cmd.timestamp("face_stat");
+        self.stats.record_anchor(&mut cmd, input, &self.tables);
+        cmd.timestamp("anchor_pct");
+        self.state_pass.record_exposure(&mut cmd, self.stats.anchor(), state, &self.look);
+        for i in (0..FACE_SLOTS).filter(|&i| measured[i].is_some()) {
+            self.state_pass.record_face(&mut cmd, self.stats.face(i), state, i, target, ln_max_gain);
+        }
+        cmd.timestamp("state");
+        self.facetone.record_state(&mut cmd, input, &self.tables, state);
+        cmd.timestamp("facetone");
+        self.state_pass.record_toe(&mut cmd, self.facetone.toe_hist(), state);
+        cmd.timestamp("toe_state");
+        let toned = self.facetone.output();
+        let composite = match (&p.background, plan) {
+            (Some(bg), Some(plan)) => Some(self.compositor.record(&mut cmd, toned, state, &self.look.edge, bg, plan)),
+            _ => None,
+        };
+        self.sharpen.record(&mut cmd, toned, state, p.sigma, out, composite.as_ref());
+        cmd.timestamp("sharpen");
+        let t = cmd.submit_wait()?;
+
+        let any_mask = masks.iter().any(Option::is_some);
+        for build in masks.into_iter().flatten() {
+            self.facetone.mask_built(build);
+        }
+        let span = |a: usize, b: usize| t[b].1 - t[a].1;
+        self.timings = PostTimings {
+            face_mask: if any_mask { span(0, 1) } else { 0.0 },
+            face_stat: span(1, 2),
+            anchor_pct: span(2, 3),
+            state: span(3, 4) + span(5, 6),
+            facetone: span(4, 5),
+            sharpen: span(t.len() - 2, t.len() - 1),
+            background: CompositorTimings::read(&t),
+        };
+        (self.state, self.face_median) = PostState::load(self.gpu_state.mapped());
+        Ok(())
+    }
+
+    /// The image `run` returns, or `submit` wrote without `out`: valid until the next frame.
+    pub fn output(&self) -> &Image {
+        self.sharpen.output()
     }
 
     pub fn state(&self) -> PostState {
@@ -496,6 +609,39 @@ mod tests {
         assert_eq!(face_fade(0.92), 1.0);
         // smoothstep(0.2) = 0.104, smoothstep(0.8) = 0.896
         assert!((face_fade(0.20) - 0.104).abs() < 1e-6 && (face_fade(0.35) - 0.896).abs() < 1e-6);
+    }
+
+    /// Pins today's `PostState` EMAs (the oracle for a GPU port): 40 steps of exposure, two face slots (one born
+    /// `First`, one starting at 0 as `Later`, with gaps without a measurement) and the toe, on seeded random inputs.
+    #[test]
+    fn post_state_emas_are_pinned() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // the pin was taken at upstream's largest face gain, 2.0
+        let look = LookParams { face_max_gain: 2.0, ..LookParams::default() };
+        let mut s = PostState { log_gain: [None, Some(0.0), None, None], ..PostState::default() };
+        let mut sum = [0.0f64; 4];
+        for i in 0..40 {
+            sum[0] += s.exposure_step_with(&look, (0.3 + 1.2 * rnd()) as f32) as f64;
+            let fade = face_fade((0.1 + 0.4 * rnd()) as f32);
+            for slot in 0..2 {
+                let med = (i % 7 != 3).then(|| (0.02 + 0.3 * rnd()) as f32);
+                sum[1 + slot] += s.face_step_with(slot, &look, med, fade).unwrap_or(0.0) as f64;
+            }
+            sum[3] += s.toe_step((0.05 * rnd()) as f32) as f64;
+        }
+        println!("{sum:?} {s:?}");
+        // printed by this code at 1c728b9
+        let pinned = [28.989959478378296, 7.221129046753049, 3.934208096936345, 0.744183111935854];
+        for (got, want) in sum.into_iter().zip(pinned) {
+            assert!((got / want - 1.0).abs() < 1e-12, "{got} vs pinned {want}");
+        }
+        assert_eq!(s.exposure, Some(0.82389444));
     }
 
     /// A face 4x too dark would be lifted by the largest gain; a faded-out lift gives it less, none in the dark.

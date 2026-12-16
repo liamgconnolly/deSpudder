@@ -293,8 +293,8 @@ impl Recorder {
             write!(
                 w,
                 ",\"post\":{{\"face_mask\":{:.3},\"face_stat\":{:.3},\"anchor_pct\":{:.3},\"facetone\":{:.3},\
-                 \"sharpen\":{:.3}",
-                p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.sharpen
+                 \"state\":{:.3},\"sharpen\":{:.3}",
+                p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.state, p.sharpen
             )?;
             // The background passes, when any ran (the final pass's composite is in `sharpen`).
             let b = p.background;

@@ -1,6 +1,6 @@
-//! SVDLUT PPR10K-a on the CPU: heads, rank-8 LUT reconstruction, EMA and table folding.
+//! SVDLUT PPR10K on the CPU: heads, rank-8 LUT reconstruction, EMA and table folding.
 //!
-//! # `svdlut_heads.bin` (written by `npu/export_heads.py`)
+//! # `svdlut_heads.bin` (written by `bench/export_heads.py` into [`crate::models_dir`])
 //!
 //! All little-endian:
 //!
@@ -37,7 +37,7 @@ use anyhow::{Context, Result, ensure};
 
 /// Backbone feature count.
 pub const FEATURES: usize = 512;
-/// The heads file in an NPU version directory; [`crate::Npu::heads`] holds the bytes the shim verified.
+/// The heads file, beside the prepared models ([`crate::models_dir`]).
 pub const HEADS_FILE: &str = "svdlut_heads.bin";
 
 const LUT_V: usize = 33;
@@ -137,8 +137,7 @@ pub struct Svdlut {
 }
 
 impl Svdlut {
-    /// Parses the bytes of `svdlut_heads.bin` (format above): on the engine, [`crate::Npu::heads`], the bytes the
-    /// shim's integrity check covered.
+    /// Parses the bytes of `svdlut_heads.bin` (format above).
     pub fn from_bytes(heads: &[u8]) -> Result<Svdlut> {
         let heads = parse(heads).context("not a valid SVDLUT heads file")?;
         Ok(Svdlut {

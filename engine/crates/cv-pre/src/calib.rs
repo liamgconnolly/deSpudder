@@ -1,6 +1,9 @@
 //! CPU side of the calibration (`AdaptiveDenoise._calibrate`): per-band robust statistics from the `BandStats`
 //! histograms, and the NLF / rejection-scale update.
 
+use crate::shaders;
+use anyhow::Result;
+use cv_gpu::{Bind, Buffer, Cmd, Gpu, Mem, Pipeline, Res, push_u32, spirv_words};
 use std::sync::LazyLock;
 
 /// Histogram layout shared with `shaders/bs_hist.comp`: per band, `DY_BINS` bins of `dy_in = y - warped_y` uniform in
@@ -208,6 +211,59 @@ impl Calib {
     }
 }
 
+/// Bytes of the GPU calibration state (`shaders/calib.comp`): nlf[8], rej[8] (f32), seen[8] (i32).
+pub(crate) const STATE_BYTES: usize = 24 * 4;
+
+impl Calib {
+    /// Into the GPU state layout.
+    pub(crate) fn store(&self, m: &mut [u8]) {
+        let words = self.nlf.iter().chain(&self.rej).map(|v| v.to_bits()).chain(self.seen.map(|s| s as u32));
+        for (w, v) in m.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *w = v.to_le_bytes();
+        }
+    }
+
+    /// From the GPU state layout.
+    pub(crate) fn load(m: &[u8]) -> Calib {
+        let w = |i: usize| u32::from_le_bytes(m[4 * i..4 * i + 4].try_into().unwrap());
+        Calib {
+            nlf: std::array::from_fn(|b| f32::from_bits(w(b))),
+            rej: std::array::from_fn(|b| f32::from_bits(w(8 + b))),
+            seen: std::array::from_fn(|b| w(16 + b) as i32),
+        }
+    }
+}
+
+/// `band_results` + `Calib::update` as one single-workgroup pass (`shaders/calib.comp`, f32): reads the `BandStats`
+/// histograms, updates a `STATE_BYTES` state buffer in place, which later passes of the same submission read.
+pub(crate) struct CalibPass {
+    pipe: Pipeline,
+    /// The f64 bin edges (`EDGES`) rounded to f32: dy, then d.
+    edges: Buffer,
+    prefix: Buffer,
+}
+
+impl CalibPass {
+    pub(crate) fn new(gpu: &Gpu) -> Result<CalibPass> {
+        let sb = Bind::StorageBuffer;
+        let (dy, d) = &*EDGES;
+        let mut edges = gpu.buffer((dy.len() + d.len()) * 4, Mem::Upload)?;
+        for (w, e) in edges.mapped_mut().as_chunks_mut::<4>().0.iter_mut().zip(dy.iter().chain(d.iter())) {
+            *w = (*e as f32).to_le_bytes();
+        }
+        Ok(CalibPass {
+            pipe: gpu.pipeline(&spirv_words(shaders::CALIB), &[sb, sb, sb, sb], 8)?,
+            edges,
+            prefix: gpu.buffer(8 * (DY_BINS + 1 + D_BINS + 1) * 4, Mem::Device)?,
+        })
+    }
+
+    pub(crate) fn record<'a>(&'a self, cmd: &mut Cmd<'a>, hist: &'a Buffer, state: &'a Buffer) {
+        let res = [Res::Buffer(hist), Res::Buffer(&self.edges), Res::Buffer(&self.prefix), Res::Buffer(state)];
+        cmd.dispatch(&self.pipe, &res, push_u32(&[(HIST_E as f32).to_bits(), (u_max() as f32).to_bits()]), [1, 1, 1]);
+    }
+}
+
 /// np.interp(x, BINS[ok], v[ok]).
 fn interp_seen(x: f64, ok: &[bool; 8], v: &[f32; 8]) -> f64 {
     let mut prev: Option<usize> = None;
@@ -344,6 +400,82 @@ mod tests {
         .into_iter()
         .fold(0.0, f64::max);
         println!("worst relative error across gaps: {:.4} %", worst * 100.0);
+    }
+
+    /// Random band histograms (gaussian dy, skewed d, per band its own noise level and count, some bands below
+    /// `MIN_FLAT`) in the `BandStats` layout.
+    fn random_hist(rnd: &mut impl FnMut() -> f64) -> Vec<u8> {
+        let mut hist = vec![0u8; HIST_BYTES];
+        let words = hist.as_chunks_mut::<4>().0;
+        for b in 0..8 {
+            let n = (rnd() * 12000.0) as usize;
+            let sigma = 0.0012 + 0.03 * rnd() * rnd();
+            let mean = (rnd() - 0.5) * sigma;
+            let dy = gauss(rnd, mean, sigma, n);
+            let d: Vec<f64> = (0..n).map(|_| sigma * (0.5 + 2.0 * rnd() * rnd())).collect();
+            for w in dy
+                .iter()
+                .map(|&v| b * DY_BINS + bin_dy(v))
+                .chain(d.iter().map(|&v| 8 * DY_BINS + b * D_BINS + bin_d(v)))
+            {
+                words[w] = (u32::from_le_bytes(words[w]) + 1).to_le_bytes();
+            }
+        }
+        hist
+    }
+
+    /// Pins today's CPU results (the oracle of `shaders/calib.comp`): `band_results` and 12 `Calib::update`s on
+    /// seeded random histograms, against the sums this code printed at 1c728b9 (the functions are unchanged since).
+    #[test]
+    fn band_results_and_update_are_pinned() {
+        let mut rnd = xorshift(0x51ed2701c0ffee11);
+        let mut c = Calib::default();
+        let mut sum = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for _ in 0..12 {
+            let bands = band_results(&random_hist(&mut rnd));
+            for r in bands.iter().filter(|r| r.count >= MIN_FLAT) {
+                sum.0 += r.s;
+                sum.1 += r.dmed;
+            }
+            c.update(&bands);
+            sum.2 += c.nlf.iter().map(|&v| v as f64).sum::<f64>();
+            sum.3 += c.rej.iter().map(|&v| v as f64).sum::<f64>();
+        }
+        println!("{sum:?} {c:?}");
+        let pinned = [0.47001692179051935, 0.5640386875000236, 0.5881553620565683, 0.7413252512924373];
+        assert_eq!(c.seen, [9, 12, 9, 11, 8, 10, 8, 8]);
+        for (got, want) in [sum.0, sum.1, sum.2, sum.3].into_iter().zip(pinned) {
+            assert!((got / want - 1.0).abs() < 1e-12, "{got} vs pinned {want}");
+        }
+    }
+
+    /// `CalibPass` (f32, on the GPU) against `band_results` + `Calib::update` (f64, CPU) over 30 frames of random
+    /// histograms: every nlf and rej within relative 1e-5, seen equal.
+    #[test]
+    fn calib_pass_matches_cpu() {
+        let gpu = Gpu::new().unwrap();
+        let pass = CalibPass::new(&gpu).unwrap();
+        let mut hist = gpu.buffer(HIST_BYTES, Mem::Readback).unwrap();
+        let mut state = gpu.buffer(STATE_BYTES, Mem::Readback).unwrap();
+        let mut rnd = xorshift(0x0ddba11cafe12345);
+        let mut cpu = Calib::default();
+        let mut worst = 0.0f64;
+        for frame in 0..30 {
+            hist.mapped_mut().copy_from_slice(&random_hist(&mut rnd));
+            cpu.store(state.mapped_mut());
+            let mut cmd = gpu.begin().unwrap();
+            pass.record(&mut cmd, &hist, &state);
+            cmd.submit_wait().unwrap();
+            let got = Calib::load(state.mapped());
+            cpu.update(&band_results(hist.mapped()));
+            assert_eq!(got.seen, cpu.seen, "frame {frame}");
+            for (g, w) in got.nlf.iter().chain(&got.rej).zip(cpu.nlf.iter().chain(&cpu.rej)) {
+                worst = worst.max((*g as f64 / *w as f64 - 1.0).abs());
+            }
+            // the next frame starts from the CPU's state, so each frame's error is its own
+        }
+        println!("worst relative difference of nlf/rej, GPU f32 vs CPU f64: {worst:.3e}");
+        assert!(worst <= 1e-5, "{worst}");
     }
 
     #[test]

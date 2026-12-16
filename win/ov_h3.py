@@ -1,6 +1,6 @@
 """H3 agreement (plans/R1-PLAN.md): OpenVINO FP16 on --device (default NPU) against fp32 onnxruntime on the CPU, on
 raw NV12 takes from `mftool record` (the decoded 1080p frame stands in for the pre-chain output; both sides get
-identical float32 inputs). Bench and npu code is imported, never copied.
+identical float32 inputs). Bench code is imported, never copied.
 
     python win\\ov_h3.py --faces b.nv12 0:600:3 --empty empty.nv12 0:20 --flicker a.nv12 10:40 [--device NPU]
 
@@ -24,7 +24,7 @@ from scipy.optimize import linear_sum_assignment  # noqa: E402
 import camera_probe as cp  # noqa: E402
 import enhance_lut  # noqa: E402
 import gestures as G  # noqa: E402
-import oracle as O  # noqa: E402
+import net_ref as O  # noqa: E402
 import seg_eval as S  # noqa: E402
 from ovsession import OVSession  # noqa: E402
 
@@ -116,7 +116,7 @@ def main():
                 else:
                     Mc, Mn = (S.guided_up(x, f32) for x in lo)
                     Pc, Pn = Mc > .5, Mn > .5
-                    if kind == "faces":  # as npu/longpipe.py quality: IoU and BF@3 of the device mask against fp32's
+                    if kind == "faces":  # IoU and BF@3 of the device mask against fp32's
                         bc, bn = S.contour(Pc), S.contour(Pn)
                         R["lp_iou"].append(float((Pc & Pn).sum() / max((Pc | Pn).sum(), 1)))
                         R["lp_bf3"].append(S.boundary_f(bn, bc, S.dist_to(bn), S.dist_to(bc), (3,))[3])

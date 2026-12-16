@@ -39,7 +39,7 @@ post_remove() {
       systemctl --user stop clearvideo
       rm -f ~/.config/systemd/user/default.target.wants/clearvideo.service
       systemctl --user daemon-reload
-    ~/.config/clearvideo and an NPU build of your own (~/.local/lib/clearvideo) are left in place,
+    ~/.config/clearvideo is left in place,
     and so is the virtual camera: to remove it, delete /etc/modprobe.d/clearvideo.conf,
     /etc/modules-load.d/clearvideo.conf and /etc/udev/rules.d/70-clearvideo.rules, then reboot.
     A running tray stays until you quit it from its menu.

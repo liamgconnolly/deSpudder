@@ -8,6 +8,12 @@
 //! pattern B, and D3D11 reads that back (must equal B). Synchronisation is coarse (D3D11 event query, Vulkan fence and
 //! queue-family release/acquire with VK_QUEUE_FAMILY_EXTERNAL): this checks that the memory is shared, not the cost.
 //! Synthetic patterns only: no camera is opened. Exit 0 if NV12 works both ways, 2 if only BGRA does, 1 otherwise.
+//!
+//! v2 (win/vkprobe/src/win/v2.rs) then runs cases A-E on a texture created exactly like win/vcam's ring and prints
+//! each as PASS, FAIL or NOT OFFERED. Only case A changes the exit code: 4 instead of 0 when A does not pass.
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod shaders;
 
 #[cfg(not(windows))]
 fn main() {
@@ -29,13 +35,16 @@ fn main() {
 }
 
 /// Byte patterns: A for the D3D11 -> Vulkan direction, B for Vulkan -> D3D11. Plane 1 (NV12 UV) uses other strides.
+/// 2 and 3: v2's compute writes (cases B and C). shaders/*.comp compute the same function.
 fn pattern(which: u8, plane: u32, x: usize, y: usize) -> u8 {
-    let (a, b) = if which == 0 { (1, 3) } else { (7, 5) };
+    let (a, b) = COEF[which as usize];
     ((x * a + y * b + plane as usize * 61 + which as usize * 17) & 0xff) as u8
 }
+const COEF: [(usize, usize); 4] = [(1, 3), (7, 5), (3, 11), (5, 9)];
 
 #[cfg(windows)]
 mod win {
+    mod v2;
     use super::pattern;
     use ash::vk;
     use windows::Win32::Foundation::HANDLE;
@@ -111,7 +120,8 @@ mod win {
                     _ => "FAIL (neither NV12 nor BGRA)",
                 }
             );
-            Ok(if ok[0] { 0 } else if ok[1] { 2 } else { 1 })
+            let a = v2::run(&dev, &ctx, &vkx);
+            Ok(if ok[0] { if a { 0 } else { 4 } } else if ok[1] { 2 } else { 1 })
         }
     }
 
@@ -148,7 +158,8 @@ mod win {
 
             let handle = shared.cast::<IDXGIResource1>()?.CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0, None)?;
             let t = std::time::Instant::now();
-            let img = v.import(c, handle)?;
+            let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+            let img = v.import(c, handle, vk::ImageCreateFlags::empty(), usage)?;
             println!("{}: imported by NT handle in {:.2} ms ({})", c.name, t.elapsed().as_secs_f64() * 1e3, img.how);
 
             // Vulkan reads A.
@@ -246,6 +257,8 @@ mod win {
         queue: vk::Queue,
         qf: u32,
         pool: vk::CommandPool,
+        /// VK_KHR_win32_keyed_mutex offered and enabled
+        km: bool,
     }
 
     impl Vk {
@@ -294,43 +307,60 @@ mod win {
                 let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ycbcr);
                 instance.get_physical_device_features2(pd, &mut f2);
+                let ext_formats = f2.features.shader_storage_image_extended_formats == vk::TRUE; // r8/rg8 storage images (v2)
+                println!("  shaderStorageImageExtendedFormats: {ext_formats}");
                 println!("  samplerYcbcrConversion: {}", ycbcr.sampler_ycbcr_conversion == vk::TRUE);
                 let mut ycbcr_on = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(ycbcr.sampler_ycbcr_conversion == vk::TRUE);
                 let prio = [1.0f32];
                 let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
-                let ext_names = [ash::khr::external_memory_win32::NAME.as_ptr()];
-                let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&ext_names).push_next(&mut ycbcr_on);
+                let km = exts.iter().any(|x| x == "VK_KHR_win32_keyed_mutex");
+                let mut ext_names = vec![ash::khr::external_memory_win32::NAME.as_ptr()];
+                if km {
+                    ext_names.push(ash::khr::win32_keyed_mutex::NAME.as_ptr());
+                }
+                let feats = vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(ext_formats);
+                let dci = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&qci)
+                    .enabled_extension_names(&ext_names)
+                    .enabled_features(&feats)
+                    .push_next(&mut ycbcr_on);
                 let dev = instance.create_device(pd, &dci, None)?;
                 let queue = dev.get_device_queue(qf, 0);
                 let pool = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qf).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?;
                 let ext = ash::khr::external_memory_win32::Device::new(&instance, &dev);
-                Ok(Vk { _entry: entry, instance, pd, dev, ext, queue, qf, pool })
+                Ok(Vk { _entry: entry, instance, pd, dev, ext, queue, qf, pool, km })
             }
         }
 
-        unsafe fn import(&self, c: &Case, handle: HANDLE) -> Res<Img> {
+        /// vkGetPhysicalDeviceImageFormatProperties2 for an image imported from a D3D11 texture: its external memory features.
+        unsafe fn query(&self, f: vk::Format, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> ash::prelude::VkResult<vk::ExternalMemoryFeatureFlags> {
             unsafe {
-                let ht = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
-                let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
-                // Can this format be imported from a D3D11 texture at all?
-                let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(ht);
+                let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE);
                 let fi = vk::PhysicalDeviceImageFormatInfo2::default()
-                    .format(c.vk)
+                    .format(f)
                     .ty(vk::ImageType::TYPE_2D)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
+                    .flags(flags)
                     .push_next(&mut ext_info);
                 let mut ext_props = vk::ExternalImageFormatProperties::default();
                 let mut fp = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-                self.instance
-                    .get_physical_device_image_format_properties2(self.pd, &fi, &mut fp)
-                    .map_err(|e| format!("{:?} with D3D11_TEXTURE handles not supported ({e})", c.vk))?;
-                let feats = ext_props.external_memory_properties.external_memory_features;
+                self.instance.get_physical_device_image_format_properties2(self.pd, &fi, &mut fp)?;
+                Ok(ext_props.external_memory_properties.external_memory_features)
+            }
+        }
+
+        unsafe fn import(&self, c: &Case, handle: HANDLE, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> Res<Img> {
+            unsafe {
+                let ht = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+                // Can this format be imported from a D3D11 texture at all?
+                let feats = self.query(c.vk, flags, usage).map_err(|e| format!("{:?} with D3D11_TEXTURE handles not supported ({e})", c.vk))?;
                 if !feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) {
                     return Err(format!("{:?}: D3D11_TEXTURE import not offered (features {feats:?})", c.vk).into());
                 }
                 let mut emi = vk::ExternalMemoryImageCreateInfo::default().handle_types(ht);
                 let ici = vk::ImageCreateInfo::default()
+                    .flags(flags)
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(c.vk)
                     .extent(vk::Extent3D { width: W, height: H, depth: 1 })
@@ -423,11 +453,12 @@ mod win {
 
         /// A host-visible, coherent buffer of `size` bytes, and its mapping.
         unsafe fn host_buffer(&self, size: u64) -> Res<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+            unsafe { self.host_buffer_for(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST) }
+        }
+
+        unsafe fn host_buffer_for(&self, size: u64, usage: vk::BufferUsageFlags) -> Res<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
             unsafe {
-                let buf = self.dev.create_buffer(
-                    &vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
-                    None,
-                )?;
+                let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
                 let req = self.dev.get_buffer_memory_requirements(buf);
                 let mp = self.instance.get_physical_device_memory_properties(self.pd);
                 let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -517,8 +548,22 @@ mod win {
 mod tests {
     #[test]
     fn patterns_differ() {
-        // A and B must differ almost everywhere, or a no-op write would pass.
-        let same = (0..1000).filter(|&x| super::pattern(0, 0, x, 3) == super::pattern(1, 0, x, 3)).count();
-        assert!(same < 20, "{same}");
+        // Every pair must differ almost everywhere, or a no-op write (or a previous case's leftovers) would pass.
+        for a in 0..4u8 {
+            for b in 0..a {
+                for (plane, y) in [(0, 3), (1, 3), (0, 1079), (1, 539)] {
+                    let same = (0..1920).filter(|&x| super::pattern(a, plane, x, y) == super::pattern(b, plane, x, y)).count();
+                    assert!(same < 40, "patterns {a} and {b}, plane {plane}, row {y}: {same} of 1920 bytes equal");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shaders_are_spirv() {
+        for s in [super::shaders::WRITE, super::shaders::CHECK] {
+            assert_eq!(s[0], 0x0723_0203);
+            assert!(s.len() > 100);
+        }
     }
 }

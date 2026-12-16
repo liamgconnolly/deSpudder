@@ -22,10 +22,10 @@
 
 use crate::background::{Background, Fill, MASK_H, MASK_W};
 use crate::sharpen::Sharpen;
-use crate::toe::toe_push;
+use crate::toe::{toe_push, write_toe};
 use crate::{BLUR_STEPS, Edge, HEIGHT, WIDTH, check_size, groups, shaders};
 use anyhow::{Result, ensure};
-use cv_gpu::{Bind, Cmd, Fmt, Gpu, Image, Pipeline, Res, Timestamps, push_u32, spirv_words};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, Pipeline, Res, Timestamps, push_u32, spirv_words};
 
 /// The guided filter's and the blur's resolution: 1/4 of the frame's.
 pub const LO_W: u32 = WIDTH / 4;
@@ -242,6 +242,8 @@ pub struct Compositor {
     track: Track,
     /// The last frame had a mask state.
     matte: bool,
+    /// `run`'s toe state.
+    toe: Buffer,
 }
 
 impl Compositor {
@@ -250,17 +252,20 @@ impl Compositor {
         let pipe = |spirv: &[u8], images: usize, words: usize| {
             gpu.pipeline(&spirv_words(spirv), &[Bind::StorageImage; 4][..images], 4 * words as u32)
         };
+        // GuideLo and BlurDown read the toe's state (toe.glsl `ToeState`) after their images.
+        let (si, sb) = (Bind::StorageImage, Bind::StorageBuffer);
         Ok(Compositor {
             mask_state: pipe(shaders::MASK_STATE, 4, 8)?,
-            guide_lo: pipe(shaders::GUIDE_LO, 2, 2)?,
+            guide_lo: gpu.pipeline(&spirv_words(shaders::GUIDE_LO), &[si, si, sb], 0)?,
             guide_ab: pipe(shaders::GUIDE_AB, 3, 5)?,
-            blur_down: pipe(shaders::BLUR_DOWN, 3, 3)?,
+            blur_down: gpu.pipeline(&spirv_words(shaders::BLUR_DOWN), &[si, si, si, sb], 4)?,
             blur_h: pipe(shaders::BLUR_H, 2, BLUR_MAX_RADIUS + 2)?,
             blur_v: pipe(shaders::BLUR_V, 2, BLUR_MAX_RADIUS + 2)?,
             taps: BLUR_SIGMA.map(Taps::new),
             images: None,
             track: Track::default(),
             matte: false,
+            toe: gpu.buffer(8, Mem::Upload)?,
         })
     }
 
@@ -317,12 +322,12 @@ impl Compositor {
     }
 
     /// Records the background passes of `plan` (this frame's, [`Compositor::plan`]) on `input` (the final pass's
-    /// input, toe `b`) and returns what the final pass composites.
+    /// input, the toe's b and b_eff in `toe`) and returns what the final pass composites.
     pub(crate) fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
         input: &'a Image,
-        b: f32,
+        toe: &'a Buffer,
         edge: &Edge,
         bg: &Background<'a>,
         plan: Plan,
@@ -352,9 +357,9 @@ impl Compositor {
             cmd.timestamp("mask_state");
         }
         let pixel_groups = [WIDTH / PIXEL_GROUP.0, HEIGHT / PIXEL_GROUP.1, 1];
-        let toe = toe_push(b);
         if plan.matte {
-            cmd.dispatch(&self.guide_lo, &[Res::Image(input), Res::Image(&im.guide)], push_u32(&toe), pixel_groups);
+            let res = [Res::Image(input), Res::Image(&im.guide), Res::Buffer(toe)];
+            cmd.dispatch(&self.guide_lo, &res, &[], pixel_groups);
             cmd.timestamp("guide_lo");
             let n = 2 * edge.radius + 1;
             let push = [
@@ -375,11 +380,10 @@ impl Compositor {
         let backdrop = match bg.fill {
             Fill::Image(picture) => Backdrop::Picture(picture),
             Fill::Blur => {
-                let push = [toe[0], toe[1], plan.matte as u32];
                 cmd.dispatch(
                     &self.blur_down,
-                    &[Res::Image(input), Res::Image(&im.coef), Res::Image(&im.blur[0])],
-                    push_u32(&push),
+                    &[Res::Image(input), Res::Image(&im.coef), Res::Image(&im.blur[0]), Res::Buffer(toe)],
+                    push_u32(&[plan.matte as u32]),
                     pixel_groups,
                 );
                 cmd.timestamp("blur_down");
@@ -420,10 +424,11 @@ impl Compositor {
     ) -> Result<CompositorTimings> {
         check_size(input, WIDTH, HEIGHT)?;
         let plan = self.plan(gpu, bg)?;
+        write_toe(self.toe.mapped_mut(), b);
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        let composite = self.record(&mut cmd, input, b, edge, bg, plan);
-        sharpen.record(&mut cmd, input, b, sigma, None, Some(&composite));
+        let composite = self.record(&mut cmd, input, &self.toe, edge, bg, plan);
+        sharpen.record(&mut cmd, input, &self.toe, sigma, None, Some(&composite));
         cmd.timestamp("sharpen");
         Ok(CompositorTimings::read(&cmd.submit_wait()?))
     }

@@ -1,0 +1,8 @@
+#version 450
+// mctf.comp with the rejection scale read from the calibration state calib.comp wrote earlier in the submission
+// (binding 6: float nlf[8], then rej[8]).
+
+layout(binding = 6) readonly buffer State { float nlf[8]; float rej[8]; } st;
+#define REJ st.rej
+
+#include "mctf_body.glsl"

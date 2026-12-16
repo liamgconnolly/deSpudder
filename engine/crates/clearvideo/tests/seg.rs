@@ -1,5 +1,4 @@
-//! The background runtime through the offline path, on hardware with an NPU build that segments (the install, or
-//! `CLEARVIDEO_NPU_DIR` naming a staged build's symlink; skipped with a message otherwise):
+//! The background runtime through the offline path, on hardware with the prepared nets (`cv_npu::models_dir`):
 //! - the schedule: a frame segments always at the full rate and on the frames with face detection at the light rate;
 //!   with `segmentation_timing = "previous"` each frame gets the latest mask from before it (the previous frame's at
 //!   the full rate), with "current" a frame that segments gets its own (age 0), and a switch between the two applies

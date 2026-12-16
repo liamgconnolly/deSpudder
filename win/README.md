@@ -210,6 +210,30 @@ fewer nets than asked is never measured. An unreadable NPU_TILES only warns (jud
 measured window for lining up the power log; the power figure's 30 s drop counts from LOOP START, and the JSON's
 `over_20ms_after_30s` drops the same 30 s. Undo: delete the cache folders.
 
+### 8-bit inputs and YuNet size (efficiency spec fixes 3 and 4)
+
+`prep_models.py` writes prepared copies of the five nets into `$D\models\prepared` (uint8 NHWC input; the cast, the
+/255 where the net takes 0-1, and the NHWC -> NCHW transpose are in the graph; YuNet takes one luma channel, in three
+sizes rows x cols 640x640, 384x640 and 192x320) with `manifest.json` (source and output sha256, input shape, layout,
+range). `test_prep_models.py` checks them against the sources on the CPU at f32 (exit 0 = every gate passes). Then
+ovbench times them: `--variant u8` loads the prepared files, `--yunet-rows 640|384|192` picks YuNet's size (u8 only),
+`--tensor request` writes the input into the request's own tensor instead of setting one of ours (`own`, the default).
+All three are recorded in the JSON; each setting compiles into its own cache folder.
+
+       uv run --project win python win\prep_models.py          # after fetch_models.py and export_svdlut.py
+       uv run --project win python win\test_prep_models.py
+       $env:PATH = "$(Split-Path $ov);$env:PATH"   # as above, if this is a new shell
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU                                   # f32, own tensor (R1's run)
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --tensor request                  # f32, request's tensor
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request     # u8, request's tensor
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request --nets yunet --yunet-rows 384
+       & $D\bin\ovbench.exe --lib $ov h1 --device NPU --variant u8 --tensor request --nets yunet --yunet-rows 192
+
+h2 takes the same flags; with `--variant u8` it reads `<inputs>\<net>.u8.bin` (raw bytes in the prepared input's shape)
+if present, else random bytes (ov_h1h2.py dumps only the f32 `<net>.bin`). The 384 and 192 YuNet sizes change the
+model: adopt one only after the face-agreement check on the recordings. Undo: delete `$D\models\prepared` (and the
+cache folders, as above).
+
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
@@ -324,6 +348,44 @@ GPU copy was known done (the wait is bounded at 10 ms).
 
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
+
+## vkprobe v2: can the engine write the vcam ring texture from Vulkan? (efficiency spec WP0)
+
+`vkprobe.exe` changes nothing on the machine (no install, no camera, no virtual camera, no driver setting): it makes
+one D3D11 texture and one Vulkan device in its own process, with synthetic byte patterns only. Nothing to undo.
+Built by the same workflow as the other tools (artifact `vkprobe`); use the branch the WP0 change lands on:
+
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b <branch> -s success -L 1 --json databaseId -q '.[0].databaseId'
+       gh run download $run -R liamgconnolly/deSpudder -n vkprobe --dir $D\bin
+       & $D\bin\vkprobe.exe *> $D\results\vkprobe-v2.txt; "exit $LASTEXITCODE" | Add-Content $D\results\vkprobe-v2.txt
+
+Output, in order: the first lines name the build, the D3D11 adapter and LUID, every Vulkan device (the one used is
+marked "same adapter as D3D11"), the extensions and features that matter. Then the original Stage 0 cases (NV12, BGRA,
+unchanged). Then v2, on one texture made exactly like a vcam ring slot (NV12 1920x1080, bind SHADER_RESOURCE, misc
+SHARED_NTHANDLE | SHARED_KEYEDMUTEX, key 0): the optimal-tiling format features of NV12, R8 and RG8, then one line per
+case, `PASS`, `FAIL (why, with the Vulkan result code)` or `NOT OFFERED (the query and its result)`:
+
+| Case | What it proves | Decides |
+|---|---|---|
+| A | import the ring-identical texture, transfer copy into it, D3D11 reads it under the keyed mutex | the fallback output path of record |
+| B | STORAGE plane views (R8, RG8; MUTABLE_FORMAT + EXTENDED_USAGE) on the imported NV12, compute writes both planes | direct compute write, no vcam change |
+| C | compute writes Vulkan-owned R8 + RG8, then a copy into the NV12 planes | the middle option (one 3 MB GPU copy) |
+| E | SAMPLED plane views on the imported NV12, compute reads both planes and counts wrong bytes | the shared texture as a shader input |
+| D | VkWin32KeyedMutexAcquireReleaseInfoKHR on the submit (acquire 0, release 1), CPU does not wait on the fence; D3D11 AcquireSync(1) and reads | keyed mutex in the submission, no CPU fence wait |
+
+A, B, C and E wait on a Vulkan fence and do not take the keyed mutex on the Vulkan side; D runs last. Each line also
+gives the import time and the time of one frame (submit to fence; for D, submit to D3D11's AcquireSync returning and
+whether the Vulkan fence was already signalled then). These are single-shot wall times of a probe, not benchmarks:
+quote none of them as per-frame cost. If B is NOT OFFERED or FAILs, the next question is whether the ring needs
+`D3D11_BIND_UNORDERED_ACCESS` (a vcam change, Software's to make); this probe does not test that.
+
+Exit code: 0 = original NV12 case and case A pass; 4 = original NV12 passes but A does not; 2 = only BGRA passes;
+1 = neither (unchanged from before v2). B to E never change the exit code: read their lines.
+
+Shaders: `win/vkprobe/shaders/*.comp` (GLSL) are checked in as SPIR-V words in `src/shaders.rs`, because the CI
+runner has no glslc. After editing a shader, regenerate from `win/vkprobe` (bash, glslc from shaderc):
+
+       { echo '// @generated from shaders/*.comp by the command under "vkprobe v2" in win/README.md (CI'"'"'s windows-latest has no glslc).'; for s in write check; do echo "pub static ${s^^}: &[u32] = &["; glslc -fshader-stage=compute --target-env=vulkan1.3 -O -mfmt=num shaders/$s.comp -o -; echo "];"; done; } > src/shaders.rs
 
 ## Round 2 Stage A: the real webcam through the virtual camera (vcamctl run --webcam)
 

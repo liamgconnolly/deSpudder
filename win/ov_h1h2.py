@@ -32,7 +32,7 @@ import openvino as ov
 
 import camera_probe as cp
 import gestures as G
-import oracle
+import net_ref
 from ovsession import CORE, compile_model, execution_devices, port_name
 
 FILES = {
@@ -176,7 +176,7 @@ def prepare(clip: Path, nets) -> list:
         if "yunet" in nets:  # stored as 640x360 luma (5x smaller); padded at submit time, outside the window
             x["yunet"] = yunet_gray(rgb)
         if "svdlut" in nets:
-            x["svdlut"] = oracle.analysis224(f).transpose(2, 0, 1)[None].copy()
+            x["svdlut"] = net_ref.analysis224(f).transpose(2, 0, 1)[None].copy()
         if "longpipe" in nets:
             lp = cv2.resize(f, (512, 320), interpolation=cv2.INTER_LINEAR)  # shortcut: timing only, not seg_eval's exact resize
             x["longpipe"] = lp.transpose(2, 0, 1)[None].copy()

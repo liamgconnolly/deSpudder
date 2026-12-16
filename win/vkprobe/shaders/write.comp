@@ -1,0 +1,17 @@
+#version 450
+// Writes pattern() from main.rs into an NV12 frame held as two storage images: Y (r8) and UV (rg8).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r8) uniform writeonly image2D y_plane;
+layout(binding = 1, rg8) uniform writeonly image2D uv_plane;
+layout(push_constant) uniform P { uint a, b, c; } p;
+
+// Byte x of row y of plane k, as pattern() in main.rs (x counts bytes, so UV texel i holds bytes 2i and 2i+1).
+uint pat(uint k, uint x, uint y) { return (x * p.a + y * p.b + k * 61u + p.c) & 255u; }
+
+void main() {
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(g, uvec2(imageSize(y_plane))))) return;
+    imageStore(y_plane, ivec2(g), vec4(float(pat(0u, g.x, g.y)) / 255.0));
+    if (all(lessThan(g, uvec2(imageSize(uv_plane)))))
+        imageStore(uv_plane, ivec2(g), vec4(float(pat(1u, 2u * g.x, g.y)) / 255.0, float(pat(1u, 2u * g.x + 1u, g.y)) / 255.0, 0.0, 0.0));
+}

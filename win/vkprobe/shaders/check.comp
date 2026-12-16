@@ -1,0 +1,38 @@
+#version 450
+// Reads an NV12 frame through two sampled plane views (Y r8, UV rg8), one invocation per row, and counts per plane the
+// bytes that differ from pattern() in main.rs and the sum of all bytes (the sum proves the shader ran and read data).
+layout(local_size_x = 64) in;
+layout(binding = 0) uniform sampler2D y_plane;
+layout(binding = 1) uniform sampler2D uv_plane;
+layout(binding = 2) buffer R { uint bad[2]; uint sum[2]; } r;
+layout(push_constant) uniform P { uint a, b, c; } p;
+
+uint pat(uint k, uint x, uint y) { return (x * p.a + y * p.b + k * 61u + p.c) & 255u; }
+uint byte_of(float v) { return uint(round(v * 255.0)); }
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    ivec2 ys = textureSize(y_plane, 0);
+    ivec2 uvs = textureSize(uv_plane, 0);
+    if (row < uint(ys.y)) {
+        uint bad = 0u, sum = 0u;
+        for (uint x = 0u; x < uint(ys.x); x++) {
+            uint v = byte_of(texelFetch(y_plane, ivec2(x, row), 0).r);
+            bad += uint(v != pat(0u, x, row));
+            sum += v;
+        }
+        atomicAdd(r.bad[0], bad);
+        atomicAdd(r.sum[0], sum);
+    }
+    if (row < uint(uvs.y)) {
+        uint bad = 0u, sum = 0u;
+        for (uint x = 0u; x < uint(uvs.x); x++) {
+            vec2 t = texelFetch(uv_plane, ivec2(x, row), 0).rg;
+            uint u = byte_of(t.r), v = byte_of(t.g);
+            bad += uint(u != pat(1u, 2u * x, row)) + uint(v != pat(1u, 2u * x + 1u, row));
+            sum += u + v;
+        }
+        atomicAdd(r.bad[1], bad);
+        atomicAdd(r.sum[1], sum);
+    }
+}

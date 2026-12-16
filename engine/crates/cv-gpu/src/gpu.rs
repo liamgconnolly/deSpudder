@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use ash::{Device, Entry, Instance, vk};
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Timestamp queries per command buffer.
@@ -44,6 +44,8 @@ pub(crate) struct Dev {
     pub pending: Mutex<Vec<Slot>>,
     /// Set by a timed-out submission; every later `begin` and host mapping fails.
     pub poisoned: AtomicBool,
+    /// Command buffers submitted so far (`Gpu::submissions`).
+    pub submits: AtomicU64,
     pub name: String,
     /// The queue was created with VK_KHR_global_priority HIGH (the process holds CAP_SYS_NICE).
     pub high_priority: bool,
@@ -158,7 +160,7 @@ impl Drop for Dev {
     }
 }
 
-/// Vulkan device on RADV with one compute queue.
+/// A Vulkan 1.3 device with one compute queue.
 #[derive(Clone)]
 pub struct Gpu {
     pub(crate) dev: Arc<Dev>,
@@ -178,7 +180,9 @@ impl Gpu {
             unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
                 .context("vkCreateInstance")?;
 
-        match Self::with_instance(entry, instance.clone()) {
+        // A clone of `entry`: the loader must stay loaded until `destroy_instance` below (dropping the only `Entry`
+        // unloads libvulkan, and the call then jumps into unmapped code: the SIGSEGV of every failed `Gpu::new`).
+        match Self::with_instance(entry.clone(), instance.clone()) {
             Ok(g) => Ok(g),
             Err(e) => {
                 // SAFETY: no device was kept; only the instance remains.
@@ -191,15 +195,18 @@ impl Gpu {
     fn with_instance(entry: Entry, instance: Instance) -> Result<Gpu> {
         // SAFETY: valid instance.
         let phys_devices = unsafe { instance.enumerate_physical_devices() }?;
-        let radv = |pd: vk::PhysicalDevice| {
-            let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+        // Any Vulkan 1.3 device, hardware first; a CPU (software) device only when nothing else exists (tests on
+        // lavapipe). shortcut: first match wins; pick by the camera's adapter LUID once the Windows path exists.
+        let kind = |pd: vk::PhysicalDevice| {
             // SAFETY: valid physical device.
-            unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
-            p12.driver_id == vk::DriverId::MESA_RADV
+            let p = unsafe { instance.get_physical_device_properties(pd) };
+            (p.api_version >= vk::API_VERSION_1_3).then_some(p.device_type == vk::PhysicalDeviceType::CPU)
         };
-        let phys =
-            *phys_devices.iter().find(|&&pd| radv(pd)).context("no RADV Vulkan device (AMD Radeon on Mesa) found")?;
+        let phys = [false, true]
+            .iter()
+            .find_map(|&cpu| phys_devices.iter().find(|&&pd| kind(pd) == Some(cpu)))
+            .copied()
+            .context("no Vulkan 1.3 device found")?;
 
         // SAFETY: valid physical device.
         let (props, exts, qprops, mem_props) = unsafe {
@@ -341,6 +348,7 @@ impl Gpu {
                 slots: Mutex::new(Vec::new()),
                 pending: Mutex::new(Vec::new()),
                 poisoned: AtomicBool::new(false),
+                submits: AtomicU64::new(0),
                 name,
                 high_priority,
                 dmabuf: render_minor.map(|render_minor| DmabufImport { render_minor }),
@@ -363,6 +371,11 @@ impl Gpu {
     /// Whether dma-buf image import (VK_EXT_external_memory_dma_buf + VK_EXT_image_drm_format_modifier) exists.
     pub fn has_dmabuf_import(&self) -> bool {
         self.dev.dmabuf.is_some()
+    }
+
+    /// Command buffers submitted to the queue since the device was created (each is one fence wait or more).
+    pub fn submissions(&self) -> u64 {
+        self.dev.submits.load(Ordering::Relaxed)
     }
 
     /// True once a submission timed out (see `Cmd::submit_wait`): the GPU refuses all further work for good.

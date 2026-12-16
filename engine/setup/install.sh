@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs ClearVideo for the current user from this checkout: checks the prerequisites, builds the pacman package from
-# the working tree (with the release's prebuilt NPU build), installs it (sudo, once), writes a default config if there
-# is none, enables the systemd user service and starts the tray (its XDG autostart entry comes with the package).
+# the working tree, installs it (sudo, once), writes a default config if there is none, enables the systemd user
+# service and starts the tray (its XDG autostart entry comes with the package).
 # Usage: engine/setup/install.sh        (as your user; idempotent, run it again after pulling changes)
 # Prerequisite it checks, naming the fix: the loopback device "ClearVideo" (sudo engine/setup/loopback/install.sh).
 set -euo pipefail
@@ -38,9 +38,6 @@ echo "  loopback: $loopback \"ClearVideo\""
 if [[ ! -f /etc/udev/rules.d/70-clearvideo.rules ]]; then
     echo "  note: the loopback setup predates its clearvideo group rule, so at login the engine can lose the race" \
         "with WirePlumber and \"ClearVideo\" is missing from PipeWire's cameras. Fix: $fix_loopback"
-fi
-if [[ -L $HOME/.local/lib/clearvideo/npu ]]; then
-    echo "  note: your own NPU build (~/.local/lib/clearvideo/npu, ./build-npu.sh) overrides the package's"
 fi
 
 step "Building the package (makepkg, in $CACHE)"
@@ -89,8 +86,7 @@ else
 # Card label of the v4l2loopback device the result is published on.
 #loopback_label = "ClearVideo"
 
-# Run the enhancement chain (needs the NPU build: the package's, or your own from ./build-npu.sh). false is a bypass:
-# decode, convert to YUYV, publish.
+# Run the enhancement chain (needs the NPU). false is a bypass: decode, convert to YUYV, publish.
 #enhance = true
 
 # Steer the camera's auto exposure to the detected face (UVC ROI). Needs enhance; ignored in bypass.

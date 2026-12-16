@@ -1,8 +1,9 @@
 //! Round 1 H1 and H2 through the openvino crate, the runtime path the engine will use (plans/R1-PLAN.md).
 //!
-//!   ovbench --lib <openvino_c.dll> --models <dir> h1 [--device NPU] [--nets a,b]
+//!   ovbench --lib <openvino_c.dll> --models <dir> h1 [--device NPU] [--nets a,b] [--variant f32|u8] [--yunet-rows R] [--tensor own|request]
 //!   ovbench --lib <openvino_c.dll> --models <dir> h2 --schedule <h2-CPU-*.json> --inputs <dir> [--device NPU]
 //!       [--seconds S] [--hands] [--nets a,b] [--rate HZ] [--workload DEFAULT|EFFICIENT] [--tiles N] [--no-infer]
+//!       [--variant f32|u8] [--yunet-rows R] [--tensor own|request]
 //!
 //! H1, per net: cold compile (cache dir deleted first) and its first inference, warm-cache compile and its first
 //! inference, 100 warm-up + 1000 timed runs back to back, 300 paced at the net's cadence: median, p99, max ms,
@@ -16,8 +17,13 @@
 //! i/HZ s); --workload sets WORKLOAD_TYPE on each compiled model and reads it back; --tiles sets NPU_TILES before compile
 //! (own cache folder per setting) and the compiled blob's hash is recorded for every net; --no-infer is the harness-only
 //! control: same loop and sleeps, nothing compiled and no inference (OpenVINO is only loaded, at start-up).
+//! Input knobs (efficiency spec fixes 3 and 4, h1 and h2): --variant u8 loads the prepared models from <models>/prepared
+//! (win/prep_models.py: u8 NHWC input, conversion, scale and layout in the graph; YuNet 1-channel) and feeds bytes;
+//! --yunet-rows 640|384|192 picks YuNet's prepared size (640x640, 384x640, 192x320; u8 only); --tensor request writes
+//! the input into the request's own tensor (get_input_tensor) instead of setting a tensor of ours (own, the default).
+//! Each setting compiles into its own cache folder.
 
-use openvino::{Core, DeviceType, ElementType, InferRequest, PropertyKey, RwPropertyKey, Shape, Tensor};
+use openvino::{Core, DeviceType, ElementType, InferRequest, PropertyKey, RwPropertyKey, Tensor};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -53,6 +59,9 @@ struct Args {
     workload: Option<String>,
     tiles: Option<u32>,
     no_infer: bool,
+    variant: String,
+    yunet_rows: Option<u32>,
+    tensor: String,
 }
 
 fn parse_args() -> Res<Args> {
@@ -77,6 +86,9 @@ fn parse_args() -> Res<Args> {
         workload: None,
         tiles: None,
         no_infer: false,
+        variant: "f32".into(),
+        yunet_rows: None,
+        tensor: "own".into(),
     };
     while let Some(s) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{s} needs a value"));
@@ -95,6 +107,9 @@ fn parse_args() -> Res<Args> {
             "--workload" => a.workload = Some(val()?),
             "--tiles" => a.tiles = Some(val()?.parse()?),
             "--no-infer" => a.no_infer = true,
+            "--variant" => a.variant = val()?,
+            "--yunet-rows" => a.yunet_rows = Some(val()?.parse()?),
+            "--tensor" => a.tensor = val()?,
             _ => return Err(format!("unknown argument {s}").into()),
         }
     }
@@ -115,6 +130,18 @@ fn parse_args() -> Res<Args> {
     }
     if a.tiles.is_some() && a.device != "NPU" {
         return Err("--tiles is an NPU property".into());
+    }
+    if a.variant != "f32" && a.variant != "u8" {
+        return Err("--variant is f32 or u8".into());
+    }
+    if a.tensor != "own" && a.tensor != "request" {
+        return Err("--tensor is own or request".into());
+    }
+    if a.yunet_rows.is_some() && a.variant != "u8" {
+        return Err("--yunet-rows needs --variant u8 (the prepared models)".into());
+    }
+    if a.yunet_rows.is_some_and(|r| ![640, 384, 192].contains(&r)) {
+        return Err("--yunet-rows is 640, 384 or 192".into());
     }
     if a.mode == "h2" && a.schedule.is_none() {
         return Err("h2 needs --schedule".into());
@@ -199,8 +226,30 @@ struct Net {
 fn nets(a: &Args) -> Vec<Net> {
     NETS.iter()
         .filter(|n| a.nets.iter().any(|m| m == n.0))
-        .map(|n| Net { name: n.0, file: a.models.join(n.1), period: n.2 })
+        .map(|n| Net { name: n.0, file: model_file(a, n.0, n.1), period: n.2 })
         .collect()
+}
+
+/// The source ONNX (f32), or prep_models.py's prepared file (u8: `<stem>.u8.onnx`, YuNet `yunet.u8.<rows>x<cols>.onnx`).
+fn model_file(a: &Args, net: &str, file: &str) -> PathBuf {
+    if a.variant == "f32" {
+        return a.models.join(file);
+    }
+    let stem = file.trim_end_matches(".onnx");
+    let name = match (net, a.yunet_rows.unwrap_or(640)) {
+        ("yunet", 192) => format!("{stem}.u8.192x320.onnx"),
+        ("yunet", r) => format!("{stem}.u8.{r}x640.onnx"),
+        _ => format!("{stem}.u8.onnx"),
+    };
+    a.models.join("prepared").join(name)
+}
+
+/// Cache-folder suffix for the input knobs (empty at the defaults, so existing folders keep their names).
+fn knob_suffix(a: &Args, net: &str) -> String {
+    let rows = a.yunet_rows.filter(|r| net == "yunet" && *r != 640).map_or(String::new(), |r| format!("-rows{r}"));
+    let variant = if a.variant == "u8" { "-u8" } else { "" };
+    let tensor = if a.tensor == "request" { "-request" } else { "" };
+    format!("{variant}{rows}{tensor}")
 }
 
 fn configure(core: &mut Core, device: &str, cache: Option<&Path>) -> Res<()> {
@@ -213,10 +262,38 @@ fn configure(core: &mut Core, device: &str, cache: Option<&Path>) -> Res<()> {
     Ok(())
 }
 
-/// The input tensor for a request: `<inputs>/<net>.bin` if it has the right size, else deterministic noise in range.
-fn input_tensor(req: &InferRequest, net: &str, inputs: Option<&Path>) -> Res<Tensor> {
-    let shape: Shape = req.get_input_tensor()?.get_shape()?;
-    let mut t = Tensor::new(ElementType::F32, &shape)?;
+/// Give a request its input: a tensor of ours set on it (`own`), or written into the request's own tensor (`request`).
+fn set_input(req: &mut InferRequest, net: &str, a: &Args) -> Res<()> {
+    let mut t = req.get_input_tensor()?;
+    if a.tensor == "own" {
+        t = Tensor::new(t.get_element_type()?, &t.get_shape()?)?;
+    }
+    fill_input(&mut t, net, a.inputs.as_deref())?;
+    if a.tensor == "own" {
+        req.set_input_tensor(&t)?;
+    }
+    Ok(())
+}
+
+/// `<inputs>/<net>.bin` (f32) or `<inputs>/<net>.u8.bin` (u8 tensors) if it has the right size, else deterministic
+/// noise in range (random bytes for u8).
+fn fill_input(t: &mut Tensor, net: &str, inputs: Option<&Path>) -> Res<()> {
+    let mut s = 0x9e3779b97f4a7c15u64;
+    let mut noise = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s >> 40
+    };
+    if t.get_element_type()? == ElementType::U8 {
+        let data = t.get_data_mut::<u8>()?;
+        let file = inputs.map(|d| d.join(format!("{net}.u8.bin")));
+        match file.and_then(|f| std::fs::read(f).ok()).filter(|b| b.len() == data.len()) {
+            Some(bytes) => data.copy_from_slice(&bytes),
+            None => data.iter_mut().for_each(|d| *d = noise() as u8),
+        }
+        return Ok(());
+    }
     let data = t.get_data_mut::<f32>()?;
     let file = inputs.map(|d| d.join(format!("{net}.bin")));
     if let Some(bytes) = file.and_then(|f| std::fs::read(f).ok()).filter(|b| b.len() == data.len() * 4) {
@@ -225,15 +302,11 @@ fn input_tensor(req: &InferRequest, net: &str, inputs: Option<&Path>) -> Res<Ten
         }
     } else {
         let scale = if net == "yunet" { 255.0 } else { 1.0 }; // YuNet takes 0-255, the rest 0-1
-        let mut s = 0x9e3779b97f4a7c15u64;
         for d in data.iter_mut() {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            *d = (s >> 40) as f32 / (1u64 << 24) as f32 * scale;
+            *d = noise() as f32 / (1u64 << 24) as f32 * scale;
         }
     }
-    Ok(t)
+    Ok(())
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -252,7 +325,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
             FAILED.lock().unwrap().push(n.name);
             continue;
         }
-        let cache = cache_root.join(format!("{}-{}", n.name, a.device));
+        let cache = cache_root.join(format!("{}-{}{}", n.name, a.device, knob_suffix(a, n.name)));
         let _ = std::fs::remove_dir_all(&cache);
         let mut core = Core::new()?;
         configure(&mut core, &a.device, Some(&cache))?;
@@ -270,8 +343,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
         };
         let cold = ms_since(t);
         let mut req = compiled.create_infer_request()?;
-        let x = input_tensor(&req, n.name, a.inputs.as_deref())?;
-        req.set_input_tensor(&x)?;
+        set_input(&mut req, n.name, a)?;
         let t = Instant::now();
         req.infer()?;
         let first_cold = ms_since(t);
@@ -287,7 +359,7 @@ fn h1(a: &Args, json: &mut String) -> Res<()> {
             .map(|s| s.to_string())
             .unwrap_or_else(|e| format!("? ({e})"));
         let mut req = compiled.create_infer_request()?;
-        req.set_input_tensor(&x)?;
+        set_input(&mut req, n.name, a)?;
         let t = Instant::now();
         req.infer()?;
         let first_warm = ms_since(t);
@@ -403,7 +475,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
             FAILED.lock().unwrap().push(n.name);
             continue;
         }
-        let cache = cache_root.join(format!("{}-{}{}", n.name, a.device, a.tiles.map_or(String::new(), |t| format!("-tiles{t}"))));
+        let cache = cache_root.join(format!("{}-{}{}{}", n.name, a.device, a.tiles.map_or(String::new(), |t| format!("-tiles{t}")), knob_suffix(a, n.name)));
         if a.tiles.is_some() {
             let _ = std::fs::remove_dir_all(&cache); // only this setting's blob in the folder (a cold compile, before the loop)
         }
@@ -455,8 +527,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
         let mut v = vec![];
         for _ in 0..copies {
             let mut r = c.create_infer_request()?;
-            let x = input_tensor(&r, n.name, a.inputs.as_deref())?;
-            r.set_input_tensor(&x)?;
+            set_input(&mut r, n.name, a)?;
             r.infer()?; // warm, outside the run
             v.push(r);
         }
@@ -574,12 +645,15 @@ fn main() -> Res<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let json = format!(
         "{{\"tool\": \"ovbench\", \"built_from\": \"{}\", \"mode\": \"{}\", \"device\": \"{}\", \"available_devices\": {}, \"timer\": \"{timer}\", \
-         \"schedule\": {}, \"unix_time\": {started}, \"failed\": {}, \"results\": {res}}}\n",
+         \"schedule\": {}, \"variant\": \"{}\", \"yunet_rows\": {}, \"tensor\": \"{}\", \"unix_time\": {started}, \"failed\": {}, \"results\": {res}}}\n",
         option_env!("GITHUB_SHA").unwrap_or("local"),
         a.mode,
         a.device,
         serde_json::json!(devs),
         serde_json::json!(a.schedule.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
+        a.variant,
+        serde_json::json!(if a.variant == "u8" { Some(a.yunet_rows.unwrap_or(640)) } else { None }),
+        a.tensor,
         serde_json::json!(*FAILED.lock().unwrap()),
     );
     // Results are shared: the profile path (and so the Windows user name) in error text becomes %USERPROFILE%.

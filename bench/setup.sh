@@ -25,6 +25,10 @@ fetch $C/models/yunet.onnx \
 fetch $C/models/rvm_mobilenetv3_fp32.onnx \
   https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx \
   88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828
+# Longpipe medium: background.Oracle's reference mask (revision and sha256 as win/fetch_models.py).
+fetch $C/models/seg/longpipe/medium_matting_landscape.onnx \
+  https://huggingface.co/Longpipe/longpipe/resolve/521aefefe13e238aeb8bab0916e6dfe2456bbdd1/onnx/medium/matting_landscape.onnx \
+  a0b385d6690b2d08c1e393ff2258b6f3b3065d8bee0f1ff0f0ce2d68a0ce0cf7
 # Phase I's frozen MediaPipe models (NHWC fp32 graphs; transport is RGB u8).
 HANDS=https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models
 fetch $C/models/hands/palm_detection_mediapipe_2023feb.onnx \

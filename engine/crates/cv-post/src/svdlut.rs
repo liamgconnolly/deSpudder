@@ -156,6 +156,16 @@ impl SvdlutStats {
         self.record(cmd, input, tables, &self.face[slot], face_core(face, self.w, self.h), 1);
     }
 
+    /// The anchor's histogram, for the GPU state pass (`StatePass::record_exposure`).
+    pub(crate) fn anchor(&self) -> &Hist {
+        &self.anchor
+    }
+
+    /// Face slot `slot`'s histogram, for the GPU state pass (`StatePass::record_face`).
+    pub(crate) fn face(&self, slot: usize) -> &Hist {
+        &self.face[slot]
+    }
+
     /// The p95 of the anchor's histogram (after the submission completed); resets it.
     pub(crate) fn anchor_p95(&mut self) -> Result<f32> {
         self.anchor.take_quantile(0.95).context("empty luma histogram")

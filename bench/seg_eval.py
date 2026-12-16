@@ -1267,7 +1267,7 @@ def motion_frames(take):
 def stage_motion(args):
     """usage: motion [take ...]. Per take: the pre-chain again (AdaptiveDenoise from the frame cache's start; its frames
     must equal the cache's; takes without a cache, multi-synth-*, are added to it), its gated flow at the mask's texels
-    (background.flow_at_mask), the network input and the integer oracle's mask of every kept frame ->
+    (background.flow_at_mask), the network input and the reference mask (background.Oracle) of every kept frame ->
     cache/motion/<take>/: index.json {start, keep, stop, has_flow}, seg_in.npy (N,320,512,3) u8, flow.npy
     (N,320,512,2) f32 (mask pixels, current -> previous; zero where has_flow is false), mask.npy (N,320,512) u8."""
     from numpy.lib.format import open_memmap
@@ -1508,7 +1508,7 @@ def matte_colour(z, guide):
 
 
 def teacher_set():
-    """(take, frame) of every teacher sample of the person takes and the dark take, and the oracle masks (u8 320x512)
+    """(take, frame) of every teacher sample of the person takes and the dark take, and the reference masks (u8 320x512)
     of those frames: from cache/motion where it has them, else run now."""
     out, oracle = [], None
     for take in PERSON_TAKES + [DARK]:
@@ -1554,7 +1554,7 @@ def stage_upsample(args):
         if n % 10 == 0:
             print(f"upsample {n + 1} frames {time.time() - t0:.0f}s", flush=True)
     cols = ("iou", "bf3", "bf8", "hair_f3", "shoulder_recall")
-    lines = ["The 1080p matte of the integer oracle's mask vs the teacher (BiRefNet-portrait) on its samples "
+    lines = ["The 1080p matte of the reference mask vs the teacher (BiRefNet-portrait) on its samples "
              "(lit: 4 takes x 15, dark: 30). LO = 1/4 resolution (480x270), box r 2 there, eps 1e-3.",
              f"{'upsample':22s} {'group':5s} " + " ".join(f"{c:>9s}" for c in cols)]
     for k, groups in res.items():
