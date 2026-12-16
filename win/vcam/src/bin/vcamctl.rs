@@ -18,7 +18,7 @@
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
 //!       DXGI (GPU) samples arrive. `run --cpu` makes the source use its CPU copy. `run --d3d-aware` makes the source report
-//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator` makes the
+//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator [plain|keyed|nt]` makes the
 //!       source allocate its own GPU samples on its device instead of Frame Server's system-memory ones (experiment). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
@@ -79,11 +79,22 @@ mod win {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
                 }
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
-                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), has("--own-allocator")), webcam)?, 0)
+                // --own-allocator [plain|keyed|nt]: which shared textures the source's own samples use (plain if bare)
+                let own = match args.iter().position(|a| a == "--own-allocator") {
+                    None => 0,
+                    Some(i) => match args.get(i + 1).map(String::as_str) {
+                        Some("keyed") => 2,
+                        Some("nt") => 3,
+                        Some("plain") | None => 1,
+                        Some(v) if v.starts_with("--") => 1,
+                        Some(v) => return Err(format!("--own-allocator {v}: expected plain, keyed or nt")),
+                    },
+                };
+                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -198,7 +209,7 @@ mod win {
         tex: Vec<ID3D11Texture2D>,
         ctx: ID3D11DeviceContext,
         /// The source's counters when this engine opened the ring (they run on across a pause/resume or stale close).
-        base: [u64; 3],
+        base: [u64; 5],
     }
     impl Opened {
         fn hdr(&self) -> &Header {
@@ -209,7 +220,7 @@ mod win {
                 let n = wide(&name(suffix, "section"));
                 let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
                 let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
-                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone(), base: [0; 3] };
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone(), base: [0; 5] };
                 if view.Value.is_null() {
                     return Err("map section failed".into());
                 }
@@ -218,7 +229,13 @@ mod win {
                     return Err("section magic/version mismatch".into());
                 }
                 h.engine_pid.store(std::process::id(), Ordering::Relaxed);
-                let base = [h.read_count.load(Ordering::Acquire), h.gpu_samples.load(Ordering::Relaxed), h.cpu_samples.load(Ordering::Relaxed)];
+                let base = [
+                    h.read_count.load(Ordering::Acquire),
+                    h.gpu_samples.load(Ordering::Relaxed),
+                    h.cpu_samples.load(Ordering::Relaxed),
+                    h.newer_skips.load(Ordering::Relaxed),
+                    h.deliver_fails.load(Ordering::Relaxed),
+                ];
                 o.base = base;
                 let n = wide(&name(suffix, "frame"));
                 o.frame_evt = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open frame event: {e}"))?;
@@ -254,11 +271,11 @@ mod win {
 
     /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
     /// `exp`: the GPU-path experiments (--d3d-aware, --own-allocator).
-    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, bool), webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
+    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
         unsafe { run_inner(seconds, cpu, exp, webcam).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, bool), webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -321,8 +338,8 @@ mod win {
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_D3D_AWARE), d3d_aware as u32).map_err(|e| e.to_string())?;
-            if own_alloc {
-                cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), 1).map_err(|e| e.to_string())?;
+            if own_alloc != 0 {
+                cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), own_alloc).map_err(|e| e.to_string())?;
             }
             // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
@@ -343,13 +360,19 @@ mod win {
             // Stage A: the webcam capture for the current streaming session, what it delivered, and the delay from a
             // frame's arrival to its write into the ring.
             let mut cap: Option<Capture> = None;
-            let (mut cams, mut cam_used) = (CamStats::default(), 0u64);
+            let (mut cams, mut cam_used, mut superseded) = (CamStats::default(), 0u64, 0u64);
             let mut to_ring: Vec<i64> = vec![];
             let mut last_tick = Instant::now();
 
+            let unsent = core::cell::Cell::new([0u64; 2]); // source: newer-frame skips, failed deliveries
             let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
                 if let Some(o) = o {
                     let h = o.hdr();
+                    let [a, b] = unsent.get();
+                    unsent.set([
+                        a + h.newer_skips.load(Ordering::Relaxed) - o.base[3],
+                        b + h.deliver_fails.load(Ordering::Relaxed) - o.base[4],
+                    ]);
                     let r = h.read_count.load(Ordering::Acquire);
                     *reads += r - o.base[0];
                     *gpu += h.gpu_samples.load(Ordering::Relaxed) - o.base[1];
@@ -455,6 +478,7 @@ mod win {
                                     if l.n == cam_used {
                                         continue;
                                     }
+                                    superseded += l.n.saturating_sub(cam_used + 1); // arrived, replaced before a write
                                     cam_used = l.n;
                                     (l.time, l.sample.take(), l.pitch)
                                 };
@@ -520,12 +544,20 @@ mod win {
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
-                ("own_allocator", own_alloc.to_string()),
+                ("own_allocator", q(["off", "plain", "keyed", "nt"][own_alloc as usize])),
                 ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
                 ("webcam", q(&cams.name)),
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
                 ("webcam_buffer_layout", q(&cams.layout)),
                 ("webcam_frames_captured", cams.frames.to_string()),
+                // captured = written + superseded (a newer one came before the write) + slot busy + this rest: arrived
+                // before the ring opened or after the last write
+                ("webcam_frames_superseded", superseded.to_string()),
+                ("webcam_frames_not_written_other", if webcam.is_some() {
+                    cams.frames.saturating_sub(frames + superseded + skipped).to_string()
+                } else {
+                    "null".into()
+                }),
                 ("webcam_samples_with_capture_time", cams.with_capture_time.to_string()),
                 ("webcam_capture_to_arrival_median_ms", {
                     cams.delays.sort_unstable();
@@ -540,6 +572,11 @@ mod win {
                 ("frames_skipped_slot_busy", skipped.to_string()),
                 ("write_interval_median_ms", format!("{med:.3}")),
                 ("write_interval_p95_ms", format!("{p95:.3}")),
+                ("frames_never_sent_newer_was_ready", unsent.get()[0].to_string()),
+                ("frames_never_sent_delivery_failed", unsent.get()[1].to_string()),
+                // written = read + skipped + failed + this rest: written after the app's last request (still in the
+                // ring at Stop), or while no session had the ring open
+                ("frames_written_unread_at_stop", (frames.saturating_sub(reads_total + unsent.get()[0] + unsent.get()[1])).to_string()),
                 ("write_intervals", n.to_string()),
                 ("source_reads", reads_total.to_string()),
                 ("source_gpu_samples", gpu_total.to_string()),
@@ -1062,6 +1099,7 @@ mod win {
             lat.sort_by(f64::total_cmp);
             let lat_med = lat.get(lat.len() / 2).copied().unwrap_or(0.0);
             let lat_p95 = lat.get((lat.len() * 95 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let lat_p99 = lat.get((lat.len() * 99 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
             // --gpu must really get GPU samples; without it the stamp must be read on every frame it could lock.
             let pass = got == frames && stamp_ok == stamp_checked && if gpu { dxgi > 0 } else { stamp_checked > 0 };
             Ok((
@@ -1083,6 +1121,7 @@ mod win {
                     ("first_dxgi_texture", q(&first_tex)),
                     ("engine_to_app_median_ms", format!("{lat_med:.3}")),
                     ("engine_to_app_p95_ms", format!("{lat_p95:.3}")),
+                    ("engine_to_app_p99_ms", format!("{lat_p99:.3}")), // R2-PLAN H3's criterion is p99
                     ("pass", pass.to_string()),
                 ],
                 if pass { 0 } else { 2 },
