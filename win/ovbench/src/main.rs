@@ -343,23 +343,29 @@ fn load_schedule(path: &Path, seconds: Option<f64>, rate: Option<f64>) -> Res<Ve
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let frames = v["results"]["per_frame"].as_array().ok_or("schedule has no results.per_frame (an ov_h1h2.py h2 JSON)")?;
     let end = seconds.map(|s| (s * 1e9) as i64).unwrap_or(i64::MAX);
-    // With --rate the schedule repeats until --seconds is filled (the per-frame plan is what matters, not its length).
-    let n = match (rate, seconds) {
-        (Some(hz), Some(s)) if frames.len() > 0 => ((s * hz).ceil() as usize).max(frames.len()),
-        _ => frames.len(),
-    };
-    Ok(frames
-        .iter()
-        .cycle()
-        .take(n)
-        .enumerate()
-        .map(|(i, f)| Frame {
-            t_ns: rate.map_or(f["t_ns"].as_i64().unwrap_or(0), |hz| (i as f64 * 1e9 / hz) as i64),
+    let t: Vec<i64> = frames.iter().map(|f| f["t_ns"].as_i64().unwrap_or(0)).collect();
+    // One pass lasts last - first + one frame interval; with --seconds the schedule repeats (each pass shifted by that)
+    // until the time is filled, so a run is never shorter than asked. The per-frame plan is what matters.
+    let step = if t.len() > 1 { (t[t.len() - 1] - t[0]) / (t.len() as i64 - 1) } else { 33_333_333 };
+    let pass = t.last().copied().unwrap_or(0) - t.first().copied().unwrap_or(0) + step;
+    let mut out = vec![];
+    for i in 0.. {
+        let (k, j) = (i / frames.len().max(1), i % frames.len().max(1));
+        let Some(f) = frames.get(j) else { break };
+        let t_ns = match rate {
+            Some(hz) => (i as f64 * 1e9 / hz) as i64,
+            None => t[j] - t[0] + k as i64 * pass,
+        };
+        if t_ns >= end || (seconds.is_none() && k > 0) {
+            break;
+        }
+        out.push(Frame {
+            t_ns,
             nets: f["nets"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
             tracks: f["tracks"].as_i64().unwrap_or(0),
-        })
-        .filter(|f| f.t_ns < end)
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 /// FNV-1a 64 of each compiled blob in a cache folder ("<file> <hash>", sorted; stable across builds). The folder is
@@ -380,12 +386,6 @@ fn blob_hash(dir: &Path) -> String {
 
 fn h2(a: &Args, json: &mut String) -> Res<()> {
     let schedule = load_schedule(a.schedule.as_deref().unwrap(), a.seconds, a.rate)?;
-    if let Some(hz) = a.rate {
-        let need = a.seconds.map_or(0, |s| (s * hz) as usize);
-        if schedule.len() < need {
-            println!("schedule has {} frames, fewer than {need} for {} s at {hz} Hz: the run is shorter", schedule.len(), a.seconds.unwrap_or(0.0));
-        }
-    }
     let list = nets(a);
     let cache_root = a.out.parent().unwrap_or(&a.out).join("ov-cache-rs");
     let mut core = Core::new()?;
@@ -418,10 +418,16 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
         let hash = blob_hash(&cache);
         // A knob that was asked for but did not take is a failed run, never a ranked one.
         let wl_bad = a.workload.as_ref().is_some_and(|w| set_err.is_some() || wl.as_deref().ok() != Some(w.as_str()));
-        let tl_bad = a.tiles.is_some_and(|t| tl.as_deref().ok().and_then(|v| v.trim().parse::<u32>().ok()) != Some(t));
+        // An unreadable NPU_TILES is only a warning (the blob hash decides if the knob is live); a different number fails.
+        let tl_num = tl.as_deref().ok().and_then(|v| v.trim().parse::<u32>().ok());
+        let tl_bad = a.tiles.is_some_and(|t| tl_num.is_some_and(|v| v != t));
+        if a.tiles.is_some() && tl_num.is_none() {
+            println!("{}: NPU_TILES not readable on the compiled model: judge the knob by the blob hash", n.name);
+        }
         if wl_bad || tl_bad {
-            println!("{}: KNOB NOT APPLIED ({}{})", n.name, if wl_bad { "WORKLOAD_TYPE " } else { "" }, if tl_bad { "NPU_TILES" } else { "" });
+            println!("{}: KNOB NOT APPLIED ({}{}): not run", n.name, if wl_bad { "WORKLOAD_TYPE " } else { "" }, if tl_bad { "NPU_TILES" } else { "" });
             FAILED.lock().unwrap().push(n.name);
+            continue;
         }
         println!(
             "{}: WORKLOAD_TYPE {} (asked {}){}, NPU_TILES {} (asked {}), blob {hash}",
