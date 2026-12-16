@@ -116,6 +116,7 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
        uv sync --project win --locked
        uv run --project win python win\fetch_models.py
        uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_b_backbone.onnx; prints its sha256
+       $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared   # its heads -> svdlut_ppr10k_b_heads.bin (the engine reads both; the file names carry the retoucher)
 
 `export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and

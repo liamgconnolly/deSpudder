@@ -60,6 +60,6 @@ vec3 svdlut(ivec2 p, vec3 x, uint w, uint h) {
     vec3 o = g0 + (gx + gy) + lut + t.bias.xyz;
     // Gains of exactly 1 and a strength of exactly 1 leave the plain net's value bit for bit.
     vec3 y = clamp(clamp(o, 0.0, 1.0) * t.mixp.rgb, 0.0, 1.0);
-    if (t.mixp.w != 1.0) y = x + t.mixp.w * (y - x);
+    if (t.mixp.w != 1.0) y = clamp(x + t.mixp.w * (y - x), 0.0, 1.0);
     return px16(y).rgb;
 }

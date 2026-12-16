@@ -21,7 +21,7 @@ pub use nets::{
 };
 pub use svdlut::{FEATURES, GTAB_LEN, HEADS_FILE, LTAB_LEN, Params, Svdlut};
 
-/// The prepared models (`manifest.json`) and `svdlut_heads.bin`: `<data>/models/prepared`, `<data>` being
+/// The prepared models (`manifest.json`) and `svdlut_ppr10k_b_heads.bin`: `<data>/models/prepared`, `<data>` being
 /// `$DESPUDDER_DATA`, else `~/Projects/deSpudder` (`%USERPROFILE%` on Windows), as `win/fetch_models.py` has it.
 pub fn models_dir() -> PathBuf {
     let data = std::env::var_os("DESPUDDER_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {

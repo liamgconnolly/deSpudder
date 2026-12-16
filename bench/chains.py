@@ -848,7 +848,8 @@ class Model:
                 y = e._transform(t, p).clamp_(0, 1)[0].numpy().transpose(1, 2, 0)
                 grey = e._transform(self.ramp, p).clamp_(0, 1)[0, :, 0, :19].sum(1).numpy()  # per channel
                 y = np.clip(y * np.clip(grey.mean() / np.maximum(grey, 1e-6), 0.5, 2), 0, 1)
-        return y if self.strength == 1 else x + np.float32(self.strength) * (y - x)
+        # Clamped: above strength 1 the blend leaves [0, 1] where the net darkens or lifts (the engine clamps too).
+        return y if self.strength == 1 else np.clip(x + np.float32(self.strength) * (y - x), 0, 1)
 
 
 def SVDLUT_SHIPPED(look=None):
