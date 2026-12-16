@@ -20,8 +20,9 @@ def test_off_is_identity():
 
 def test_compresses_highlights_lifts_shadows_keeps_detail_and_colour():
     x = frame()
-    ctx = {}
-    y = chains.LocalTone(0.4)(x, ctx)
+    ctx, tone = {}, chains.LocalTone(0.4)
+    assert tone(x, ctx) is x  # a first frame only measures m
+    y = tone(x, ctx)
     assert ctx["net_in"] is x
     assert y[:, 1400:].mean() < x[:, 1400:].mean() - 0.1  # window down
     assert y[:, :500].mean() > x[:, :500].mean() + 0.02  # room up

@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// LocalTone (bench/chains.py) step 1: lo = the 8x8 block mean (cv2 INTER_AREA at 1/8) of L = log2(max(to_lin(x) @ LUMA,
+// 2^-12)). One invocation per low-res texel.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, r32f) uniform writeonly image2D lo;
+
+layout(push_constant) uniform P { int w; int h; } pc;   // lo's size
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.w || q.y >= pc.h) return;
+    float s = 0.0;
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            vec3 c = imageLoad(src, q * 8 + ivec2(i, j)).rgb;
+            s += log2(max(dot(to_lin(c), LUMA), 1.0 / 4096.0));
+        }
+    }
+    imageStore(lo, q, vec4(s * (1.0 / 64.0)));
+}

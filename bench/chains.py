@@ -562,7 +562,8 @@ class LocalTone:
     The base is a fast guided filter (He & Sun 2015), self-guided, at 1/8 resolution (240x135: 8x8 box means of log2
     luma): box radius `radius` (low-res pixels), `eps` (log2 units squared); its a, b are box-averaged and upsampled
     bilinearly (cv2 INTER_LINEAR: half-pixel centres, clamped) and applied to the full-resolution log luma. `m` is the
-    mean low-res log luma, smoothed over frames (EMA `ema`; the engine uses the previous frame's, a one-frame lag).
+    mean low-res log luma, smoothed over frames (EMA `ema`), from the previous frame (a one-frame lag, as the engine):
+    a stream's first frame is not toned.
     Pixels the camera clipped stay at their (lowered) level: a soft bright window, no recovered detail."""
 
     SCALE = 8
@@ -591,8 +592,10 @@ class LocalTone:
         b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
         base = a * L + b
         cur = float(lo.mean())
-        m = cur if self.m is None else self.m  # the previous frame's EMA (the first frame uses its own mean)
-        self.m = cur if self.m is None else self.ema * self.m + (1 - self.ema) * cur
+        m = self.m  # the previous frame's EMA, as the engine reads it back
+        self.m = cur if m is None else self.ema * m + (1 - self.ema) * cur
+        if m is None:  # a first frame only measures
+            return x
         if ctx.get("taps") is not None:
             ctx["taps"].update(tone_m=m, tone_base_p5_p95=np.percentile(lo, (5, 95)).tolist())
         gain = np.exp2(np.float32(-self.s) * (base - np.float32(m))).astype(np.float32)

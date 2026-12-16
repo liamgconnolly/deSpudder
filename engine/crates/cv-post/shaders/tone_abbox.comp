@@ -1,0 +1,21 @@
+#version 450
+// LocalTone step 3: (A, B) = box(a, b), the same box as tone_ab.comp.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rg32f) uniform readonly image2D ab;
+layout(binding = 1, rg32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P { int w; int h; int r; } pc;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.w || q.y >= pc.h) return;
+    vec2 s = vec2(0.0);
+    for (int j = -pc.r; j <= pc.r; j++) {
+        for (int i = -pc.r; i <= pc.r; i++) {
+            s += imageLoad(ab, clamp(q + ivec2(i, j), ivec2(0), ivec2(pc.w - 1, pc.h - 1))).rg;
+        }
+    }
+    imageStore(dst, q, vec4(s / float((2 * pc.r + 1) * (2 * pc.r + 1)), 0.0, 0.0));
+}

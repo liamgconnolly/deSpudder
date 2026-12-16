@@ -482,7 +482,10 @@ or above 250, input and output, every 4th pixel of every 4th row) and `enhance_f
 exposure controls the webcam offers (exposure, backlight compensation, gain, exposure priority, and the extended EV
 compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
 webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
-when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
+when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
+(with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
+`chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
+frame only measures. JSON key `enhance_tonemap`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)

@@ -22,7 +22,8 @@ use anyhow::{Context, Result, anyhow};
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Faces, Inputs, Nets, Outputs, SEG_ALPHA_BYTES, SEG_IN_ROW, Svdlut};
 use cv_post::{
-    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
+    Background, FACE_SLOTS, Fill, LocalTone, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState,
+    PostTimings,
 };
 use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
@@ -178,12 +179,24 @@ impl Pipeline {
         if let Some(e) = &mut self.enhance {
             e.pre.reset();
             e.post.reset();
+            e.tone.reset();
             e.svdlut.reset();
             e.face.reset();
             e.hand_faces = Faces::default();
             e.drop_masks();
             e.hand_tracker = crate::hands::Tracker::new(e.reactions_rate).expect("validated rate");
             e.effects = hands::Effects::default();
+        }
+    }
+
+    /// Local tone mapping strength in [0, 1] (chains.LocalTone; 0, the default, skips the stage). From the next frame;
+    /// switching it on starts from a measuring frame. The bypass ignores it.
+    pub fn set_tonemap(&mut self, strength: f32) {
+        if let Some(e) = &mut self.enhance {
+            if e.tonemap == 0.0 {
+                e.tone.reset();
+            }
+            e.tonemap = strength.clamp(0.0, 1.0);
         }
     }
 
@@ -334,6 +347,9 @@ struct Enhance {
     gpu: Gpu,
     pre: PreChain,
     post: PostChain,
+    /// Local tone mapping between the pre- and post-chain (L1), at strength `tonemap` (0: skipped).
+    tone: LocalTone,
+    tonemap: f32,
     svdlut: Svdlut,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
@@ -386,6 +402,8 @@ impl Enhance {
             gpu: gpu.clone(),
             pre: PreChain::new(gpu)?,
             post,
+            tone: LocalTone::new(gpu, WIDTH, HEIGHT)?,
+            tonemap: 0.0,
             svdlut,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
@@ -557,7 +575,8 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
-        self.post.submit(gpu, pre.image, &params, out)
+        let image = if self.tonemap > 0.0 { self.tone.run(gpu, pre.image, self.tonemap)? } else { pre.image };
+        self.post.submit(gpu, image, &params, out)
     }
 }
 

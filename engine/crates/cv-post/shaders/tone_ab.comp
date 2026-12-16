@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// LocalTone step 2 (self-guided filter at 1/8): with box(.) the mean over the (2r + 1)^2 window, edge texels replicated
+// (cv2.blur BORDER_REPLICATE), a = var / (var + eps) and b = mean - a mean, var = box(lo^2) - box(lo)^2.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32f) uniform readonly image2D lo;
+layout(binding = 1, rg32f) uniform writeonly image2D ab;
+
+layout(push_constant) uniform P { int w; int h; int r; float eps; } pc;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.w || q.y >= pc.h) return;
+    float m = 0.0, sq = 0.0;
+    for (int j = -pc.r; j <= pc.r; j++) {
+        for (int i = -pc.r; i <= pc.r; i++) {
+            float v = imageLoad(lo, clamp(q + ivec2(i, j), ivec2(0), ivec2(pc.w - 1, pc.h - 1))).r;
+            m += v;
+            sq += v * v;
+        }
+    }
+    float n = float((2 * pc.r + 1) * (2 * pc.r + 1));
+    m /= n;
+    sq /= n;
+    float var = sq - m * m;
+    float a = var / (var + pc.eps);
+    imageStore(ab, q, vec4(a, m - a * m, 0.0, 0.0));
+}
