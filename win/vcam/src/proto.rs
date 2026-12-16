@@ -18,6 +18,45 @@ pub const ATTR_D3D_AWARE: u128 = ATTR_BASE + 4; // u32: 1 = the source reports M
 pub const ATTR_OWN_ALLOC: u128 = ATTR_BASE + 5; // u32: the source allocates its own GPU samples on its device (experiment): 1 legacy shared, 2 legacy shared + keyed mutex, 3 NT handle + keyed mutex
 pub const FRIENDLY_NAME: &str = "deSpudder probe";
 
+/// The engine's config for the installed (System-lifetime) camera, which no attributes reach: written by `vcamctl run`
+/// to %ProgramData%\deSpudder\vcam\engine.cfg (the install script lets only the installing user write that folder, and
+/// LocalService read it), read by the source each time an app opens the camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineCfg {
+    pub suffix: String,
+    pub sid: String,
+    pub session: u32,
+    pub force_cpu: bool,
+    pub d3d_aware: bool,
+    pub own_mode: u32,
+}
+
+pub fn cfg_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into())).join("deSpudder\\vcam\\engine.cfg")
+}
+
+impl EngineCfg {
+    pub fn to_text(&self) -> String {
+        format!(
+            "suffix={}\nsid={}\nsession={}\nforce_cpu={}\nd3d_aware={}\nown_mode={}\n",
+            self.suffix, self.sid, self.session, self.force_cpu as u32, self.d3d_aware as u32, self.own_mode
+        )
+    }
+    /// None unless every key is there and parses (validation of the values is the reader's).
+    pub fn parse(text: &str) -> Option<EngineCfg> {
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim);
+        let num = |k: &str| get(k)?.parse::<u32>().ok();
+        Some(EngineCfg {
+            suffix: get("suffix")?.to_string(),
+            sid: get("sid")?.to_string(),
+            session: num("session")?,
+            force_cpu: num("force_cpu")? != 0,
+            d3d_aware: num("d3d_aware")? != 0,
+            own_mode: num("own_mode")?,
+        })
+    }
+}
+
 pub const MAGIC: u32 = u32::from_le_bytes(*b"DSPD");
 pub const VERSION: u32 = 2;
 pub const W: u32 = 1920;
@@ -83,6 +122,14 @@ pub fn read_stamp(y: &[u8], pitch: usize) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cfg_round_trip() {
+        let c = super::EngineCfg { suffix: "0123456789abcdef".into(), sid: "S-1-5-21-1-2-3-1001".into(), session: 2, force_cpu: false, d3d_aware: true, own_mode: 3 };
+        assert_eq!(super::EngineCfg::parse(&c.to_text()), Some(c.clone()));
+        assert_eq!(super::EngineCfg::parse(&c.to_text().replace("own_mode=3\n", "")), None);
+        assert_eq!(super::EngineCfg::parse(&c.to_text().replace("session=2", "session=x")), None);
+    }
+
     #[test]
     fn stamp_round_trip() {
         let pitch = 2048;

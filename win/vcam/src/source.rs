@@ -82,6 +82,7 @@ struct Cfg {
     /// Which shared textures (ATTR_OWN_ALLOC): 1 legacy shared without a mutex, 2 legacy shared with a keyed mutex,
     /// 3 NT handle with a keyed mutex (our own sample pool).
     own_mode: u32,
+    d3d_aware: bool,
     via: &'static str,
 }
 
@@ -96,9 +97,12 @@ unsafe fn get_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
-unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
+/// The engine's config from the activator's attributes (a Session camera), else from the config file (the installed
+/// System camera; `a` None reads the file only).
+unsafe fn read_cfg(a: Option<&IMFAttributes>) -> Option<Cfg> {
     unsafe {
         let from_attrs = || -> Option<Cfg> {
+            let a = a?;
             Some(Cfg {
                 suffix: get_string(a, &GUID::from_u128(ATTR_SUFFIX))?,
                 sid: get_string(a, &GUID::from_u128(ATTR_SID))?,
@@ -106,10 +110,30 @@ unsafe fn read_cfg(a: &IMFAttributes) -> Option<Cfg> {
                 force_cpu: a.GetUINT32(&GUID::from_u128(ATTR_FORCE_CPU)).unwrap_or(0) != 0,
                 own_alloc: a.GetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC)).unwrap_or(0) != 0,
                 own_mode: a.GetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC)).unwrap_or(0),
+                d3d_aware: a.GetUINT32(&GUID::from_u128(ATTR_D3D_AWARE)).unwrap_or(0) == 1,
                 via: "virtual camera attributes",
             })
         };
-        let c = from_attrs()?;
+        // The installed (System-lifetime) camera carries no attributes from the engine: its config file instead.
+        let from_file = || -> Option<Cfg> {
+            let p = cfg_path();
+            let text = std::fs::read_to_string(&p).map_err(|e| log(&format!("config file {}: {e} (is vcamctl run up?)", p.display()))).ok()?;
+            let Some(e) = EngineCfg::parse(&text) else {
+                log(&format!("config file {}: incomplete or malformed", p.display()));
+                return None;
+            };
+            Some(Cfg {
+                suffix: e.suffix,
+                sid: e.sid,
+                session: e.session,
+                force_cpu: e.force_cpu,
+                own_alloc: e.own_mode != 0,
+                own_mode: e.own_mode,
+                d3d_aware: e.d3d_aware,
+                via: "config file",
+            })
+        };
+        let c = from_attrs().or_else(from_file)?;
         if !is_suffix(&c.suffix) || !is_sid(&c.sid) {
             log(&format!("config via {} rejected: suffix {:?}, sid {:?}", c.via, c.suffix, c.sid));
             return None;
@@ -354,8 +378,9 @@ impl MediaSource {
             for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU, ATTR_D3D_AWARE, ATTR_OWN_ALLOC] {
                 let _ = attrs.DeleteItem(&GUID::from_u128(k)); // apps can read source attributes; keep the engine's to us
             }
+            let cfg = read_cfg(Some(act));
             // Frame Server gives its D3D manager to Device MFTs that report this; it may gate SetD3DManager the same way.
-            if act.GetUINT32(&GUID::from_u128(ATTR_D3D_AWARE)).unwrap_or(0) == 1 {
+            if cfg.as_ref().is_some_and(|c| c.d3d_aware) {
                 attrs.SetUINT32(&MF_SA_D3D11_AWARE, 1)?;
                 log("source reports MF_SA_D3D11_AWARE (on the source's attributes, not the stream's)");
             }
@@ -365,10 +390,9 @@ impl MediaSource {
             coll.AddProfile(&p)?;
             attrs.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &coll)?;
 
-            let cfg = read_cfg(act);
             match &cfg {
                 Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}, own_alloc {} (mode {})", c.via, c.suffix, c.session, c.sid, c.force_cpu, c.own_alloc, c.own_mode)),
-                None => log("no usable config from the engine (virtual camera attributes): stream start will fail"),
+                None => log("no usable config from the engine (virtual camera attributes or config file): stream start will fail"),
             }
             let own_alloc = cfg.as_ref().is_some_and(|c| c.own_alloc);
             if own_alloc {
@@ -874,6 +898,22 @@ impl MediaStream {
                 None => return e(MF_E_NOT_INITIALIZED, "stream start: Frame Server gave no sample allocator"),
             };
             if !st.running {
+                // The installed camera's source can outlive one vcamctl run: take this session's names from the file again.
+                if st.cfg.as_ref().is_some_and(|c| c.via == "config file") {
+                    let old = st.cfg.clone().unwrap();
+                    match read_cfg(None) {
+                        Some(c) if (c.own_mode, c.d3d_aware) != (old.own_mode, old.d3d_aware) => {
+                            return e(MF_E_NOT_INITIALIZED, "the engine's experiment flags changed since this source was made: close and reopen the app");
+                        }
+                        Some(c) => {
+                            if c.suffix != old.suffix {
+                                log(&format!("config file re-read at Start: suffix {} (was {})", c.suffix, old.suffix));
+                            }
+                            st.cfg = Some(c);
+                        }
+                        None => return e(MF_E_NOT_INITIALIZED, "no engine config: is vcamctl running?"),
+                    }
+                }
                 let cfg = match st.cfg.clone() {
                     Some(c) => c,
                     None => return e(MF_E_NOT_INITIALIZED, "no engine config: is vcamctl running?"),

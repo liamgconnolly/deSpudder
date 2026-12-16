@@ -1,10 +1,13 @@
 //! vcamctl: the engine side of the Round 2 Stage 0 virtual-camera probe (plans/R2-PLAN.md).
 //!
 //!   vcamctl run [--seconds N] [--out run.json]
-//!       Registers the "deSpudder probe" virtual camera for this session, waits for the camera service to start it,
+//!       Hands the installed "deSpudder probe" virtual camera its config (a file), waits for the camera service to start it,
 //!       then writes dummy NV12 frames (a moving grey bar plus the frame's own sample time stamped in the Y plane) at
 //!       30 fps into the shared ring until the source signals Stop, the reads stop for 2 s, Ctrl+C or --seconds.
-//!       Removes the camera on exit. Prints and saves counts and times only.
+//!       Deletes the config on exit; the camera stays installed. Prints and saves counts and times only.
+//!   vcamctl register | unregister   (elevated; vcam.ps1 install and undo run them)
+//!       Registers the camera once with System lifetime, so it exists before any app (or a browser kept running in the
+//!       background) starts, or removes it.
 //!   vcamctl run --webcam [--device N] [--clean] ...  (Round 2 Stage A)
 //!       The same, but the frames are the real webcam's (native NV12 1920x1080 30 fps, device N among the cameras that
 //!       are not this probe), passed through unchanged. The webcam runs only while an app streams the probe camera. The
@@ -94,8 +97,10 @@ mod win {
                 (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
+            Some("register") => (camera(true)?, 0),
+            Some("unregister") => (camera(false)?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json] | register | unregister (both elevated, by vcam.ps1)".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -108,6 +113,27 @@ mod win {
     /// What an app enumerating cameras sees, the way Chromium does (MFEnumDeviceSources with the video-capture source
     /// type, then the same with the sensor-camera category), plus the device interfaces registered under each camera
     /// category. Names and interface paths only: nothing is opened.
+    /// Register (System lifetime: it stays after this exits and across reboots) or remove the "deSpudder probe" camera.
+    /// The camera is keyed by these parameters, so `unregister` reopens the same one with them.
+    fn camera(add: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe {
+            let cam = MFCreateVirtualCamera(
+                MFVirtualCameraType_SoftwareCameraSource,
+                MFVirtualCameraLifetime_System,
+                MFVirtualCameraAccess_CurrentUser,
+                &HSTRING::from(FRIENDLY_NAME),
+                &HSTRING::from(format!("{{{:?}}}", GUID::from_u128(CLSID_VCAM))),
+                None,
+            )
+            .map_err(|e| format!("MFCreateVirtualCamera: {e}"))?;
+            let r = if add { cam.Start(None) } else { cam.Remove() };
+            // No Shutdown: the handle is released on drop; a System camera stays registered until Remove.
+            r.map_err(|e| format!("IMFVirtualCamera::{}: {e}", if add { "Start" } else { "Remove" }))?;
+            eprintln!("camera \"{FRIENDLY_NAME}\" {}", if add { "registered (System lifetime, this user)" } else { "removed" });
+            Ok(vec![("mode", q(if add { "register" } else { "unregister" })), ("ok", "true".into())])
+        }
+    }
+
     fn enumerate() -> Res<Vec<(&'static str, String)>> {
         use windows::Win32::Devices::DeviceAndDriverInstallation::*;
         use windows::Win32::Media::KernelStreaming::*;
@@ -330,27 +356,15 @@ mod win {
             dev.CreateTexture2D(&td, None, Some(&mut staging)).map_err(|e| e.to_string())?;
             let staging = staging.unwrap();
 
-            let cam = MFCreateVirtualCamera(
-                MFVirtualCameraType_SoftwareCameraSource,
-                MFVirtualCameraLifetime_Session,
-                MFVirtualCameraAccess_CurrentUser,
-                &HSTRING::from(FRIENDLY_NAME),
-                &HSTRING::from(format!("{{{:?}}}", GUID::from_u128(CLSID_VCAM))),
-                None,
-            )
-            .map_err(|e| format!("MFCreateVirtualCamera: {e}"))?;
-            // Two ways to pass the config; the source logs which one reached it (a Stage 0 question).
-            cam.SetString(&GUID::from_u128(ATTR_SUFFIX), &HSTRING::from(&suffix)).map_err(|e| e.to_string())?;
-            cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
-            cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
-            cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
-            cam.SetUINT32(&GUID::from_u128(ATTR_D3D_AWARE), d3d_aware as u32).map_err(|e| e.to_string())?;
-            if own_alloc != 0 {
-                cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), own_alloc).map_err(|e| e.to_string())?;
-            }
-            // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
-            cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
-            eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
+            // The camera is installed once (vcam.ps1 install runs `vcamctl register`, System lifetime) so it exists before
+            // any app starts; this run only hands the source its config, through a file only this user may write.
+            let cfg = EngineCfg { suffix: suffix.clone(), sid: sid.clone(), session, force_cpu: cpu, d3d_aware, own_mode: own_alloc };
+            let path = cfg_path();
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, cfg.to_text())
+                .and_then(|_| std::fs::rename(&tmp, &path))
+                .map_err(|e| format!("write {}: {e} (is the camera installed? vcam.ps1 install)", path.display()))?;
+            eprintln!("config written for the installed camera \"{FRIENDLY_NAME}\" (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
 
             let t0 = Instant::now();
             let deadline = seconds.map(Duration::from_secs_f64);
@@ -531,11 +545,11 @@ mod win {
             }
             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
             end_capture(&mut cap, &mut cams);
-            let removed = cam.Remove().map(|_| true).unwrap_or_else(|e| {
-                eprintln!("IMFVirtualCamera::Remove: {e}");
+            // An app that opens the camera after this exit gets no config, and its Start fails ("is vcamctl run up?").
+            let cfg_removed = std::fs::remove_file(&path).map(|_| true).unwrap_or_else(|e| {
+                eprintln!("remove {}: {e}", path.display());
                 false
             });
-            let _ = cam.Shutdown();
             for h in [start_evt, stop_evt, timer, QUIT] {
                 let _ = CloseHandle(h);
             }
@@ -589,7 +603,7 @@ mod win {
                 ("source_gpu_samples", gpu_total.to_string()),
                 ("source_cpu_samples", cpu_total.to_string()),
                 ("sessions_last_read_time_matched", matched_reads.to_string()),
-                ("camera_removed", removed.to_string()),
+                ("config_removed", cfg_removed.to_string()),
             ])
         }
     }

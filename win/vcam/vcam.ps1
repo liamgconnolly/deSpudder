@@ -4,9 +4,11 @@
 #   powershell -ExecutionPolicy Bypass -File .\vcam.ps1 install
 #   powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo
 #
-# install: copies vcamsrc.dll to C:\Program Files\deSpudder\, registers its COM class (HKLM), and creates
-#          C:\ProgramData\deSpudder\logs where the camera service (LocalService) may write vcamsrc.log.
-# undo:    removes any leftover "deSpudder probe" camera device, unregisters the class, deletes the DLL (restarting the
+# install: copies vcamsrc.dll to C:\Program Files\deSpudder\, registers its COM class (HKLM), creates
+#          C:\ProgramData\deSpudder\logs where the camera service (LocalService) may write vcamsrc.log and
+#          C:\ProgramData\deSpudder\vcam where only this user may write vcamctl's config (LocalService reads it), and
+#          registers the "deSpudder probe" camera once with System lifetime (vcamctl register, next to this script).
+# undo:    removes the camera (vcamctl unregister) and any leftover camera device, unregisters the class, deletes the DLL (restarting the
 #          camera services if they hold it), copies vcamsrc.log to $D\results and deletes C:\ProgramData\deSpudder.
 # Both write a before and an after snapshot (registry key, files, folder ACL, camera devices, Smart App Control state)
 # to $D\snapshots and print what changed. Nothing here turns Smart App Control or any other protection off.
@@ -58,8 +60,10 @@ function Snapshot([string]$when) {
     if (Test-Path $bin) {
         $lines += Get-ChildItem $bin -File | ForEach-Object { "$($_.Name) $($_.Length) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" }
     } else { $lines += "absent" }
-    $lines += "== $logs ACL"
-    if (Test-Path $logs) { $lines += (Get-Acl $logs).Access | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights) $($_.AccessControlType)" } } else { $lines += "absent" }
+    foreach ($dir in $logs, (Join-Path $data "vcam")) {
+        $lines += "== $dir ACL"
+        if (Test-Path $dir) { $lines += (Get-Acl $dir).Access | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights) $($_.AccessControlType)" } } else { $lines += "absent" }
+    }
     $lines += "== camera devices"
     $lines += Get-PnpDevice -Class Camera, Image -ErrorAction SilentlyContinue | Sort-Object InstanceId | ForEach-Object { "$($_.Status) $($_.FriendlyName) $($_.InstanceId)" }
     $lines | Set-Content -Encoding utf8 $out
@@ -83,11 +87,20 @@ if ($Action -eq "install") {
     if ($LASTEXITCODE -ne 0) { throw "icacls $data failed ($LASTEXITCODE)" }
     & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $logs failed ($LASTEXITCODE)" }
+    $cfg = Join-Path $data "vcam"
+    New-Item -ItemType Directory -Force $cfg | Out-Null
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value   # elevation keeps the same user
+    & icacls $cfg /grant "*$($me):(OI)(CI)M" "*S-1-5-19:(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $cfg failed ($LASTEXITCODE)" }
     $p = Start-Process regsvr32 -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "regsvr32 failed ($($p.ExitCode))" }
+    & (Join-Path $PSScriptRoot "vcamctl.exe") register
+    if ($LASTEXITCODE -ne 0) { throw "vcamctl register failed ($LASTEXITCODE)" }
     Write-Host "installed. Undo: powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo"
 } else {
-    # A Session-lifetime camera goes away when vcamctl exits; a crash can leave its device behind.
+    $ctl = Join-Path $PSScriptRoot "vcamctl.exe"
+    if (Test-Path $ctl) { & $ctl unregister; if ($LASTEXITCODE -ne 0) { Write-Host "vcamctl unregister failed: removing the device below" } }
+    # The device itself, if unregister could not remove it (or an older Session-lifetime build left one behind).
     Get-PnpDevice -FriendlyName "deSpudder probe" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "removing leftover device $($_.InstanceId)"
         & pnputil /remove-device $_.InstanceId | Out-Null
