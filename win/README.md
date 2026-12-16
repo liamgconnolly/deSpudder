@@ -422,8 +422,9 @@ most 2x either way) so greys stay grey. They join the flags above in the one ext
 `-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
 summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
 chroma ratio of coloured pixels (beside it, in brackets: the block-mean chroma ratio, from 16x16-pixel means of a* and
-b*, which noise does not inflate, and the C/L ratio, chroma over lightness on the same pixels, which darkening alone
-does not shrink), and the hue shift of the face (+ is towards yellow), each for the whole chain and for
+b* over the whole frame, which noise does not inflate, and the C/L ratio, chroma over lightness on the same pixels, which darkening alone
+does not shrink; real desaturation lowers both, block-mean alone falling is darkening, C/L alone falling is
+denoising), and the hue shift of the face (+ is towards yellow), each for the whole chain and for
 up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
 mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
 0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`

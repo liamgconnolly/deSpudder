@@ -103,7 +103,9 @@ def lab_stats(raw, out, face):
     of coloured pixels (raw C* > 15) out and raw sums, face hue shift (inner face box, raw C* > 8) sum and count, face
     L* change (inner face box) sum and count; then block-mean chroma (16x16 px means of a* and b*, then the magnitude) out
     and raw sums, and L* out and raw sums over the coloured pixels (for C/L: chroma over lightness). Per-pixel chroma
-    counts noise in raw and falls with darkening; the last two do neither."""
+    counts noise in raw (block means average it out; C/L does not) and falls with darkening (C/L divides that out;
+    block means do not). Real desaturation lowers both; block-mean low with C/L near 1 is darkening, the reverse is
+    denoising."""
     r = cv2.cvtColor(raw[::4, ::4].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
     o = cv2.cvtColor(np.clip(out[::4, ::4], 0, 1).astype(np.float32), cv2.COLOR_RGB2Lab)
     cr, co = np.hypot(r[..., 1], r[..., 2]), np.hypot(o[..., 1], o[..., 2])
