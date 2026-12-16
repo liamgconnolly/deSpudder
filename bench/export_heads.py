@@ -3,7 +3,7 @@
 tensor of the checkpoint, the ones `bench/enhance_lut.SVDLUT.heads` holds) to `<out>/svdlut_heads.bin` for the Rust
 `cv_npu::Svdlut`.
 
-    ~/.cache/clearvideo/venv/bin/python npu/export_heads.py --out <dir> [--ckpt <checkpoint.pth>]
+    python bench/export_heads.py --out <dir> [--ckpt <checkpoint.pth>]
 
 Format of `svdlut_heads.bin` (all little-endian):
     offset 0   8 bytes   magic  b"CVSVDLUT"
@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enhance_lut import SVDLUT_SHIPPED_CKPT  # noqa: E402
 
 MAGIC = b"CVSVDLUT"
@@ -94,11 +94,12 @@ def main() -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
-    dfd = os.open(a.out, os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    if os.name != "nt":  # a directory cannot be opened for fsync on Windows
+        dfd = os.open(a.out, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     print(f"{path}: {data.size} f32, {path.stat().st_size} bytes")
 
 

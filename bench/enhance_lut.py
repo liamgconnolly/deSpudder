@@ -233,8 +233,8 @@ ENHANCERS: dict[str, Callable[[], Enhancer]] = {
     **{f"svdlut_ppr10k_{e}": _svdlut_ppr10k(e) for e in "abc"},
 }
 
-# The PPR10K retoucher the engine ships: the shipped chain (chains.SHIPPED_CHAIN), the NPU oracle and calibration,
-# and the heads export (npu/export_heads.py) all read it from here.
+# The PPR10K retoucher the engine ships: the shipped chain (chains.SHIPPED_CHAIN), net_ref.Svdlut, the backbone ONNX
+# export (win/export_svdlut.py) and the heads export (bench/export_heads.py) all read it from here.
 SHIPPED_RETOUCHER = "c"
 SVDLUT_SHIPPED = f"svdlut_ppr10k_{SHIPPED_RETOUCHER}"
 SVDLUT_SHIPPED_CKPT = _ppr10k_ckpt(SHIPPED_RETOUCHER)

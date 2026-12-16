@@ -876,7 +876,7 @@ class Background:
     as `background.TIMING[segmentation_timing]` says, warped by the pre-chain's gated flow (ctx["flow"]).
     AdaptiveSharpen's input (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives):
     the whole frame is background. A missing or invalid image falls back to the blur at the `blur` step (logged once).
-    `oracle`: the network (default: the integer oracle, `background.Oracle`). The startup delay and an outage:
+    `oracle`: the network (default: the fp32 Longpipe reference, `background.Oracle`). The startup delay and an outage:
     background.simulate."""
 
     def __init__(self, look=None, oracle=None):

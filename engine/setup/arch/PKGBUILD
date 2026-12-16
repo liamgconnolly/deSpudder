@@ -1,22 +1,16 @@
 # Maintainer: Lucas Lee Jing Yi <https://github.com/LLJY>
 #
-# Builds the release tag v$pkgver, with the prebuilt NPU build that release publishes: compiling it takes the IRON
-# toolchain, which is not packaged (./build-npu.sh in a checkout does it, and a user's build overrides this one).
+# Builds the release tag v$pkgver.
 #   makepkg -si
 # engine/setup/install.sh builds a checkout's working tree instead, by setting CLEARVIDEO_CHECKOUT to its root.
 pkgname=clearvideo
 pkgver=1.1.0
 pkgrel=1
-# The NPU build this package ships, named by build-npu.sh's content id (tested with ClearVoice sharing the NPU), and
-# the release that published it.
-_npu=87bd4f96d5d7c7fc
-_npu_tag=v1.1.0
-pkgdesc='Webcam enhancer for AMD Ryzen AI laptops: face lighting, denoising, background blur; a virtual camera'
+pkgdesc='Webcam enhancer: face lighting, denoising, background blur; a virtual camera'
 arch=('x86_64')
 url='https://github.com/LLJY/clearvideo'
-# GPL-3.0-or-later: ClearVideo. Apache-2.0: the NPU build's copy of XRT, and its SVDLUT-derived weights. MIT: its
-# YuNet- and Longpipe-derived weights. Apache-2.0: MediaPipe-derived hand weights. OFL-1.1: Noto Color Emoji glyphs.
-license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT' 'OFL-1.1')
+# GPL-3.0-or-later: ClearVideo. OFL-1.1: Noto Color Emoji glyphs.
+license=('GPL-3.0-or-later' 'OFL-1.1')
 depends=(
   'glibc'
   'gcc-libs'
@@ -26,7 +20,6 @@ depends=(
   'mesa'                # radeonsi_drv_video.so, the VA driver for VCN
   'vulkan-icd-loader'   # libvulkan, loaded at runtime
   'vulkan-radeon'       # RADV
-  'util-linux-libs'     # libuuid, for the NPU build's XRT
   'kmod'                # modinfo and modprobe, for clearvideo-setup-camera
   'python>=3.11'        # the tray (tomllib)
   'python-gobject'      # the tray
@@ -42,11 +35,10 @@ depends=(
 optdepends=('v4l2loopback-dkms: the virtual camera, for kernels without v4l2loopback built in (CachyOS has it)')
 makedepends=('cargo' 'git' 'shaderc' 'noto-fonts-emoji' 'python-pillow')   # shaderc: glslc; font/Pillow: reaction atlas
 install=clearvideo.install
-# The release profile already does thin LTO; one package, no -debug split. makepkg strips nothing, so the NPU build is
-# installed byte for byte as tested; package() strips the engine itself.
+# The release profile already does thin LTO; one package, no -debug split. package() strips the engine itself.
 options=('!lto' '!debug' '!strip')
-source=("$url/releases/download/$_npu_tag/clearvideo-npu-$_npu.tar.zst")
-sha256sums=('4b2c9052a0cc1ce9995db74678136c1921e932def658f665ff42d892d7323d47')
+source=()
+sha256sums=()
 if [[ -z ${CLEARVIDEO_CHECKOUT:-} ]]; then
   source+=("$pkgname::git+$url.git#tag=v$pkgver")
   sha256sums+=('SKIP')
@@ -95,9 +87,6 @@ package() {
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/usr/share/applications/clearvideo-tray.desktop"
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/etc/xdg/autostart/clearvideo-tray.desktop"
 
-  # The NPU build, as published: the engine opens it unless the user built their own (~/.local/lib/clearvideo/npu).
-  cp -a --no-preserve=ownership "$srcdir/clearvideo-npu-$_npu/npu" "$pkgdir/usr/lib/clearvideo/npu"
-
-  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE "$srcdir/clearvideo-npu-$_npu"/licenses/*
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

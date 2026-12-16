@@ -2,7 +2,8 @@
 
 A fork of [ClearVideo](https://github.com/LLJY/clearvideo) (GPL-3.0) that targets one machine: the Framework Laptop 13
 Pro with an Intel Core Ultra X7/X9 (Panther Lake). Neural nets run on the Intel NPU, image processing on the Arc iGPU.
-**Windows first, Linux second.** Upstream is Linux + AMD Ryzen AI only, so most hardware-facing code must be replaced.
+**Windows first, Linux second.** Upstream is Linux + AMD Ryzen AI only; its AMD NPU backend is removed, and the only
+net backend is the Intel NPU via OpenVINO. Most other hardware-facing code must be replaced too.
 
 ## Where things are (inherited from upstream)
 
@@ -12,11 +13,13 @@ engine/crates/cv-camera    webcam capture (V4L2, Linux)            -> needs a Wi
 engine/crates/cv-gpu       Vulkan + VA-API decode/convert (RADV)    -> Vulkan should carry to Arc; VA-API is Linux only
 engine/crates/cv-pre       GPU pre-processing: deblock, denoise, optical flow
 engine/crates/cv-post      GPU finishing: colour LUTs, face lighting, sharpen, background, reactions
-engine/crates/cv-npu       loads the AMD NPU shim (libloading)      -> replace with an Intel NPU backend
+engine/crates/cv-npu       the nets: being rewritten on OpenVINO (Intel NPU); still calls the removed AMD shim
 engine/crates/cv-output    v4l2loopback output (Linux)              -> needs a Windows camera output
 engine/setup/              Arch packaging, systemd unit, loopback installer (Linux)
-npu/                       AMD IRON/MLIR-AIE kernels and designs (AMD only), plus the integer reference (oracle.py)
 bench/                     Python prototype of the whole pipeline: the reference the engine must match stage by stage
+                           (float; nets run fp32 on the CPU), net_ref.py (net inputs, SVDLUT heads), export_heads.py
+win/                       Windows tools: OpenVINO bench (ovbench, ov_h1h2/ov_h3), camera (mftool), Vulkan probe
+                           (vkprobe), virtual camera (vcam)
 tray/                      GTK tray app (Linux)
 ```
 

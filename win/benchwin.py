@@ -1,7 +1,7 @@
-"""Run bench/ and npu/ reference code on Windows, unchanged. Import this before any bench module:
+"""Run bench/ reference code on Windows, unchanged. Import this before any bench module:
 
     import benchwin            # sets up stubs and paths
-    import gestures, camera_probe, chains, seg_eval, oracle
+    import gestures, camera_probe, chains, seg_eval, net_ref
 
 - `fcntl` and `resource` (Linux only, imported at the top of camera_probe and seg_eval) get stubs; the bench functions
   the harness calls never use them (v4l2 ioctls, maxrss in logs).
@@ -48,7 +48,7 @@ def redact(text):
 
 private(DATA)
 
-for d in (REPO / "bench", REPO / "npu", REPO / "win"):
+for d in (REPO / "bench", REPO / "win"):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 

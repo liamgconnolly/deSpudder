@@ -24,7 +24,7 @@ from scipy.optimize import linear_sum_assignment  # noqa: E402
 import camera_probe as cp  # noqa: E402
 import enhance_lut  # noqa: E402
 import gestures as G  # noqa: E402
-import oracle as O  # noqa: E402
+import net_ref as O  # noqa: E402
 import seg_eval as S  # noqa: E402
 from ovsession import OVSession  # noqa: E402
 

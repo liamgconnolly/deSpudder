@@ -1,15 +1,19 @@
-# ClearVideo
+# deSpudder
 
-**Better webcam video on AMD Ryzen AI laptops running Linux.** ClearVideo lights your face, removes noise and JPEG
-blockiness, corrects colour, and can blur or replace your background. It shows up as a camera called **ClearVideo**
-in Zoom, Google Meet, Teams, Discord, OBS, Firefox and Chrome.
+A fork of [ClearVideo](https://github.com/LLJY/clearvideo) for one machine: the **Framework Laptop 13 Pro with an Intel
+Core Ultra X7/X9 (Panther Lake)**, Windows first, Linux second. It is work in progress: upstream ran on AMD laptops under
+Linux only, its AMD NPU backend has been removed, and the neural networks are being moved to the Intel NPU through
+OpenVINO, with the image processing on the Arc iGPU (Vulkan).
+
+ClearVideo lights your face, removes noise and JPEG blockiness, corrects colour, and can blur or replace your
+background. It shows up as a camera called **ClearVideo** in Zoom, Google Meet, Teams, Discord, OBS, Firefox and
+Chrome. The rest of this page describes upstream's features, which deSpudder keeps.
 
 | Webcam only | ClearVideo on |
 |:---:|:---:|
 | [![Face in shadow against a bright wall](screenshots/chain_off.jpg)](screenshots/chain_off.jpg) | [![ClearVideo brightens the face and tones down the wall](screenshots/chain_on.jpg)](screenshots/chain_on.jpg) |
 
-The neural networks run on the Ryzen AI NPU and the image processing runs on the Radeon iGPU, so a 1080p30 call uses
-about 6 % of one CPU core. Everything stays on your machine.
+The neural networks run on the NPU and the image processing on the iGPU. Everything stays on your machine.
 
 - **Face lighting:** brightens each face (up to four) and keeps bright walls and windows in check.
 - **Noise reduction:** removes dark-room grain without leaving ghost trails when you move.
@@ -19,36 +23,14 @@ about 6 % of one CPU core. Everything stays on your machine.
 - **Tray app:** change all of it live.
 - **Off when unused:** the webcam (and its LED) is on only while an app is using ClearVideo.
 
-## Requirements
+## Requirements and install
 
-- An **AMD Ryzen AI 300 series** laptop: XDNA2 NPU (`amdxdna` driver, Linux 6.14 or newer) and Radeon 800M iGPU
-  (Mesa RADV and VA-API).
-- A webcam that streams **1080p30 MJPEG**. ClearVideo is tuned for the Framework Laptop Webcam Module (2nd Gen).
-- **Arch Linux** or an Arch-based distribution.
-- `v4l2loopback`: built into CachyOS kernels; elsewhere `sudo pacman -S v4l2loopback-dkms linux-headers` (the headers
-  of your kernel).
+- A Framework Laptop 13 Pro with an Intel Core Ultra X7/X9 (Panther Lake): Intel NPU (OpenVINO) and Arc iGPU (Vulkan).
+- A webcam that streams 1080p30. ClearVideo is tuned for the Framework Laptop Webcam Module (2nd Gen).
 
-## Install
-
-```sh
-sudo pacman -U https://github.com/LLJY/clearvideo/releases/download/v1.1.0/clearvideo-1.1.0-1-x86_64.pkg.tar.zst
-sudo clearvideo-setup-camera               # the virtual camera, once
-systemctl --user enable --now clearvideo
-```
-
-Log out and back in, then pick the **ClearVideo** camera in your video app. The tray icon starts at login.
-
-The package comes with the NPU programs prebuilt. To update, install the newer release's package the same way.
-
-The engine runs as your user, never as root. The package gives it the `cap_sys_nice` capability, which lets it use a
-high-priority GPU queue so that games don't make it stutter.
-
-**Build the package yourself** (needs `base-devel`):
-
-```sh
-git clone https://github.com/LLJY/clearvideo && cd clearvideo/engine/setup/arch
-makepkg -si      # builds the release tag; the NPU programs are the release's prebuilt ones
-```
+There is no release yet. The Windows tools are in `win/` (see [win/README.md](win/README.md)). On Linux,
+`engine/setup/install.sh` builds and installs the Arch package from a checkout; the engine runs once its nets are on
+OpenVINO.
 
 ## Using it
 
@@ -165,8 +147,8 @@ flowchart LR
    says they match. Moving areas get less of this, so movement doesn't leave ghosts. All thresholds follow the noise
    measured from the camera, so the same settings work in a bright room and a dark one.
 4. **Analyse (NPU):** [SVDLUT](https://github.com/WontaeaeKim/SVDLUT) predicts colour lookup tables from a thumbnail,
-   YuNet finds the faces, and [Longpipe](https://github.com/sb2702/longpipe) finds you for the background. The NPU
-   models are integer versions, written for the NPU with AMD's IRON toolchain.
+   YuNet finds the faces, and [Longpipe](https://github.com/sb2702/longpipe) finds you for the background. They run
+   with OpenVINO on the Intel NPU.
 5. **Finish (GPU):** applies the colour tables, holds back highlights, brightens the faces, deepens the blacks,
    sharpens, and blurs or replaces the background.
 6. **Output:** writes the frame to the virtual camera, `/dev/video42`.
@@ -175,22 +157,9 @@ When no app is using the ClearVideo camera, the webcam is closed, the NPU sleeps
 
 ## Performance
 
-Framework Laptop 13, Ryzen AI 9 HX 370, live call, background off:
-
-| | |
-|---|---|
-| Frame rate | 30 fps |
-| Processing time per frame (median) | 17.9 ms |
-| Webcam-to-app latency (median) | 42 ms |
-| Background blur | +5–6 ms per frame at Full quality, +2–3 ms at Light |
-| Reactions | no measurable cost with no hand in view; about +0.6 ms per frame (median) while a hand is up, at 10 Hz |
-| CPU while streaming | about 6 % of one core |
-| Idle | 0 % CPU, about 150 MB RAM |
-| Face brightness in a lights-off room (0–255) | 99, vs 31 from the bare webcam |
-| Frame-to-frame noise (lower is better) | 0.34–0.45, vs 1.43 from the bare webcam |
-
-ClearVideo shares the NPU with [ClearVoice](https://github.com/LLJY/clearvoice)'s microphone noise cancellation. With
-both running, background included, ClearVoice's slowest audio frames (p99.9) stay under 5 ms of its 8 ms budget.
+Upstream's measurements were made on AMD hardware and do not apply here. deSpudder's numbers come only from runs on the
+target laptop with its webcam, reported in this order: frame rate, added package power over the bare webcam,
+webcam-to-app latency, processing time per frame, CPU, then image quality against the reference.
 
 ## Troubleshooting
 
@@ -201,12 +170,9 @@ Logs: `journalctl --user -u clearvideo`.
 - **"ClearVideo" missing in OBS's PipeWire source or in browser camera lists, but listed by `v4l2-ctl --list-devices`:**
   run `sudo clearvideo-setup-camera` again and log out and back in. To fix it for the current session only, run
   `systemctl --user restart wireplumber`.
-- **"the NPU is not usable":** check that `/dev/accel/accel0` exists (the `amdxdna` driver, Linux 6.14 or newer), and
-  reinstall the package.
 - **Background greyed out:**
   - "engine not running": turn on *ClearVideo Enabled* in the tray.
   - "needs a newer ClearVideo engine": update the package.
-  - A message about the NPU build: reinstall the package, then `systemctl --user restart clearvideo`.
 - **"GPU queue priority default" in the log:** reinstall the package, or run
   `sudo setcap cap_sys_nice+ep /usr/bin/clearvideo`. ClearVideo still works; frame times just vary more while other
   apps use the GPU.
@@ -215,26 +181,21 @@ Logs: `journalctl --user -u clearvideo`.
 ## Development
 
 ```text
-engine/   Rust engine: camera, Vulkan shaders, NPU host code, virtual camera output
-npu/      NPU kernels and designs (IRON), the integer reference they must match, NPU tests
-bench/    Python prototype of the whole pipeline, model ports, test fixture tools
+engine/   Rust engine: camera, Vulkan shaders, net host code, virtual camera output
+bench/    Python prototype of the whole pipeline (the reference), model ports, test fixture tools
+win/      Windows tools: OpenVINO benchmarks, camera tools, Vulkan probe, virtual camera
 tray/     GTK tray app and its picture converter
 ```
 
-`bench/chains.py` and `bench/background.py` are the reference: the engine must match them stage by stage, and the NPU
-must match `npu/oracle.py` bit for bit. The test recordings are not published because they show a face. Record your
-own with `bench/capture.py` and render the test fixtures with `bench/golden.py`.
-
-To work on the NPU programs, build them yourself. Your build goes to `~/.local/lib/clearvideo/npu` and the engine uses
-it instead of the package's:
+`bench/chains.py` and `bench/background.py` are the reference: the engine must match them stage by stage. The networks'
+reference is their published float model run in fp32 on the CPU (onnxruntime or OpenVINO). The test recordings are not
+published because they show a face. Record your own with `bench/capture.py` and render the test fixtures with
+`bench/golden.py`.
 
 ```sh
-git clone https://github.com/LLJY/clearvoice && clearvoice/build-npu.sh   # the NPU toolchain (XRT, IRON), no root
-git clone https://github.com/LLJY/clearvideo && cd clearvideo
-bench/setup.sh                          # Python environment and model weights
-./build-npu.sh                          # NPU programs and weights
-sudo engine/setup/loopback/install.sh   # the virtual camera, once
-engine/setup/install.sh                 # builds and installs the package from your working tree
+bench/setup.sh                          # Python environment and model weights (Linux)
+sudo engine/setup/loopback/install.sh   # the virtual camera, once (Linux)
+engine/setup/install.sh                 # builds and installs the package from your working tree (Linux)
 ```
 
 ```sh
@@ -244,5 +205,5 @@ cd engine && cargo test --release -p cv-post     # needs the GPU and the test fi
 
 ## License
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe, MediaPipe,
-Noto Color Emoji and the bundled XRT runtime are under their own licenses, listed in [NOTICE](NOTICE).
+GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe, MediaPipe and
+Noto Color Emoji are under their own licenses, listed in [NOTICE](NOTICE).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Golden fixtures for the ClearVideo engine: every stage's inputs, outputs and scalar
 state of the shipped chain (bench/chains.py) on the recorded takes. The engine's ports
-(cv-pre, cv-post, cv-npu, the NPU oracle) are tested against these.
+(cv-pre, cv-post, cv-npu) are tested against these.
 
     P=~/.cache/clearvideo/venv/bin/python
     $P bench/golden.py [--take X] [--force]   render the fixtures (2 passes, ~8 min per take)
@@ -172,7 +172,7 @@ calibration after frame 10 is compared too.
 `~/.cache/clearvideo/golden-bg/<take>/` for BG_TAKES: 20261206-143831 source frames 5-16 (lit, still),
 dark-20261208-015240 565-576 (the busiest run of its motion section) and multi-synth-a 40-67 (person B enters fast;
 it also holds the fail-closed case). The shipped chain at the default look from fresh state, face detection on
-frames 0, 2, ... (as above), the network = the integer oracle (bit-identical to the NPU) on every frame. Layout as
+frames 0, 2, ... (as above), the network = the fp32 Longpipe reference (background.Oracle) on every frame. Layout as
 above (index.json, raw .bin, the .mjpeg packets); index.json adds `background`: the constants, the blur sigmas, the
 timing (background.TIMING), the picture file, the states and the cases.
 
