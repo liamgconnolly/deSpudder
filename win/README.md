@@ -299,3 +299,20 @@ sample count, not the buffer kind. Without a D3D manager the GPU copy needs Fram
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
+
+## Round 2 Stage A: the real webcam through the virtual camera (vcamctl run --webcam)
+
+Same install, undo and artifact as Stage 0 (above). `run --webcam` passes the real webcam's frames through the virtual
+camera unchanged: native NV12 1920x1080 30 fps, read with Media Foundation only while an app streams the probe camera
+(the webcam is off otherwise). No frame is saved anywhere; the JSON holds counts and times only.
+
+       .\vcamctl.exe run --webcam --seconds 120 --out $D\results\vcamA-run.json            # terminal 1, normal user
+       .\vcamctl.exe consume --frames 300 --out $D\results\vcamA-cpu.json                  # terminal 2
+       .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcamA-gpu.json
+
+`--device N` picks the Nth camera that is not the probe (default 0; a miss lists the names seen). The engine still
+draws the sample-time stamp (a strip of grey/white 16x16 blocks along the top-left edge) so `consume` can check every
+frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
+check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_frames_captured`, and
+`arrival_to_ring_median_ms` (a frame's arrival in vcamctl to its write into the ring). A frame's sample time is its
+arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's own delay is not included.

@@ -5,6 +5,11 @@
 //!       then writes dummy NV12 frames (a moving grey bar plus the frame's own sample time stamped in the Y plane) at
 //!       30 fps into the shared ring until the source signals Stop, the reads stop for 2 s, Ctrl+C or --seconds.
 //!       Removes the camera on exit. Prints and saves counts and times only.
+//!   vcamctl run --webcam [--device N] [--clean] ...  (Round 2 Stage A)
+//!       The same, but the frames are the real webcam's (native NV12 1920x1080 30 fps, device N among the cameras that
+//!       are not this probe), passed through unchanged. The webcam runs only while an app streams the probe camera. The
+//!       sample time stamp is still drawn along the top edge so `consume` can check it; --clean leaves it out (then
+//!       `consume` fails its stamp check by design). Frames go only to the camera's shared ring: nothing is saved.
 //!   vcamctl consume [--gpu] [--frames N] [--out consume.json]
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
@@ -27,7 +32,8 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use vcamsrc::keyed_acquire;
     use vcamsrc::proto::*;
@@ -62,9 +68,13 @@ mod win {
         }
         let out: Option<String> = arg(&args, "--out")?;
         let (json, code) = match args.first().map(String::as_str) {
-            Some("run") => (run(arg(&args, "--seconds")?, args.iter().any(|a| a == "--cpu"), args.iter().any(|a| a == "--d3d-aware"))?, 0),
+            Some("run") => {
+                let has = |f: &str| args.iter().any(|a| a == f);
+                let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
+                (run(arg(&args, "--seconds")?, has("--cpu"), has("--d3d-aware"), webcam)?, 0)
+            }
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -166,11 +176,12 @@ mod win {
         }
     }
 
-    fn run(seconds: Option<f64>, cpu: bool, d3d_aware: bool) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu, d3d_aware).map_err(|e| e.to_string()) }
+    /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
+    fn run(seconds: Option<f64>, cpu: bool, d3d_aware: bool, webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, d3d_aware, webcam).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, d3d_aware: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, d3d_aware: bool, webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -249,6 +260,11 @@ mod win {
             let mut seq = 0u64;
             let mut end_reason = "ctrl+c";
             let mut skipped = 0u64;
+            // Stage A: the webcam capture for the current streaming session, what it delivered, and the delay from a
+            // frame's arrival to its write into the ring.
+            let mut cap: Option<Capture> = None;
+            let (mut cam_frames, mut cam_name, mut cam_used) = (0u64, String::new(), 0u64);
+            let mut to_ring: Vec<i64> = vec![];
 
             let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
                 if let Some(o) = o {
@@ -272,19 +288,36 @@ mod win {
                     break;
                 }
                 // Not streaming: no frame timer, only a 1 s wake for the deadline.
-                let due = if opened.is_some() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
+                let due = if opened.is_some() && webcam.is_none() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
                 SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
+                // With the webcam, a frame's arrival paces the writes instead of the timer.
+                let tick = cap.as_ref().map_or(timer, |c| c.evt);
                 // Stop before Start: when an app closes and reopens fast, both are set, and the old Stop must not close
                 // the new session.
-                let w = WaitForMultipleObjects(&[QUIT, stop_evt, start_evt, timer], false, 1000);
+                let w = WaitForMultipleObjects(&[QUIT, stop_evt, start_evt, tick], false, 1000);
                 match w.0 {
                     0 => break,
                     2 => {
                         starts += 1;
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                        cam_frames += cap.take().map_or(0, Capture::finish);
                         match Opened::open(&suffix, &dev1, &ctx) {
                             Ok(o) => {
                                 eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
+                                if let Some((d, _)) = webcam {
+                                    match Capture::start(d) {
+                                        Ok(c) => {
+                                            eprintln!("webcam: {}", c.name);
+                                            cam_name = c.name.clone();
+                                            cap = Some(c);
+                                        }
+                                        Err(er) => {
+                                            end_reason = "webcam failed";
+                                            eprintln!("webcam: {er}");
+                                            break;
+                                        }
+                                    }
+                                }
                                 last_reads = (0, Instant::now());
                                 seq = 0;
                                 next = MFGetSystemTime();
@@ -300,6 +333,7 @@ mod win {
                         stops += 1;
                         eprintln!("source stopped");
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                        cam_frames += cap.take().map_or(0, Capture::finish);
                     }
                     3 => {
                         next += FRAME_100NS;
@@ -312,10 +346,36 @@ mod win {
                             stale_closes += 1;
                             eprintln!("no reads for 2 s: closing the shared objects");
                             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                            cam_frames += cap.take().map_or(0, Capture::finish);
                             continue;
                         }
-                        let time = MFGetSystemTime();
-                        match write_frame(&ctx, &staging, o, seq, time) {
+                        let (time, wrote) = match (&cap, webcam) {
+                            // Stage A: the newest webcam frame, once; its time is its arrival here (MF system time).
+                            (Some(c), Some((_, clean))) => {
+                                let l = c.latest.lock().unwrap();
+                                if l.n == cam_used {
+                                    continue;
+                                }
+                                cam_used = l.n;
+                                let r = write_frame(&ctx, &staging, o, l.time, |y, pitch| {
+                                    for row in 0..H as usize * 3 / 2 {
+                                        y[row * pitch..row * pitch + W as usize].copy_from_slice(&l.data[row * W as usize..(row + 1) * W as usize]);
+                                    }
+                                    if !clean {
+                                        stamp(y, pitch, l.time);
+                                    }
+                                });
+                                (l.time, r)
+                            }
+                            _ => {
+                                let time = MFGetSystemTime();
+                                (time, write_frame(&ctx, &staging, o, time, |y, pitch| dummy(y, pitch, seq, time)))
+                            }
+                        };
+                        if webcam.is_some() && to_ring.len() < 1_000_000 {
+                            to_ring.push(MFGetSystemTime() - time);
+                        }
+                        match wrote {
                             Ok(true) => {}
                             Ok(false) => {
                                 skipped += 1; // the source held the slot: drop this frame, keep going
@@ -334,6 +394,7 @@ mod win {
                 }
             }
             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+            cam_frames += cap.take().map_or(0, Capture::finish);
             let removed = cam.Remove().map(|_| true).unwrap_or_else(|e| {
                 eprintln!("IMFVirtualCamera::Remove: {e}");
                 false
@@ -354,6 +415,14 @@ mod win {
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
+                ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
+                ("webcam", q(&cam_name)),
+                ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
+                ("webcam_frames_captured", cam_frames.to_string()),
+                ("arrival_to_ring_median_ms", format!("{:.3}", {
+                    to_ring.sort_unstable();
+                    to_ring.get(to_ring.len() / 2).map_or(0.0, |&v| v as f64 / 1e4)
+                })),
                 ("frames_written", frames.to_string()),
                 ("frames_skipped_slot_busy", skipped.to_string()),
                 ("write_interval_median_ms", format!("{med:.3}")),
@@ -369,23 +438,28 @@ mod win {
     }
 
     /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
-    /// chroma. Written through the staging texture into ring slot seq % RING under its keyed mutex.
+    /// chroma.
+    fn dummy(y: &mut [u8], pitch: usize, seq: u64, time: i64) {
+        let (w, h) = (W as usize, H as usize);
+        let bar = (seq as usize * 8) % w;
+        for row in 0..h {
+            let r = &mut y[row * pitch..row * pitch + w];
+            r.fill(96);
+            r[bar..(bar + 32).min(w)].fill(220);
+        }
+        y[pitch * h..].fill(128);
+        stamp(y, pitch, time);
+    }
+
+    /// Fills the staging texture (NV12, `fill` gets the mapped bytes and the row pitch), then copies it into the ring
+    /// slot for the next write_seq under its keyed mutex and publishes it with sample time `time`.
     /// Ok(false): the slot's keyed mutex was busy for 100 ms and the frame was dropped.
-    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, seq: u64, time: i64) -> Res<bool> {
+    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, time: i64, fill: impl FnOnce(&mut [u8], usize)) -> Res<bool> {
         unsafe {
-            let (w, h) = (W as usize, H as usize);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m)).map_err(|e| e.to_string())?;
             let pitch = m.RowPitch as usize;
-            let y = core::slice::from_raw_parts_mut(m.pData as *mut u8, pitch * h * 3 / 2);
-            let bar = (seq as usize * 8) % w;
-            for row in 0..h {
-                let r = &mut y[row * pitch..row * pitch + w];
-                r.fill(96);
-                r[bar..(bar + 32).min(w)].fill(220);
-            }
-            y[pitch * h..].fill(128);
-            stamp(y, pitch, time);
+            fill(core::slice::from_raw_parts_mut(m.pData as *mut u8, pitch * H as usize * 3 / 2), pitch);
             ctx.Unmap(staging, 0);
 
             let hd = o.hdr();
@@ -403,6 +477,179 @@ mod win {
             hd.write_seq.store(wseq, Ordering::Release);
             SetEvent(o.frame_evt).map_err(|e| e.to_string())?;
             Ok(true)
+        }
+    }
+
+    // ------------------------------------------------------------ webcam capture (Stage A)
+
+    /// The newest webcam frame: NV12 W x H packed with no row padding, its arrival time (MF system time, 100 ns), and
+    /// how many frames have arrived.
+    #[derive(Default)]
+    struct Latest {
+        data: Vec<u8>,
+        time: i64,
+        n: u64,
+    }
+
+    /// The real webcam, read on its own thread for one streaming session (opened on the source's Start, closed on its
+    /// Stop, so the camera is off while no app streams). `evt` is set at every new frame.
+    struct Capture {
+        name: String,
+        latest: Arc<Mutex<Latest>>,
+        evt: HANDLE,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<Res<u64>>>,
+    }
+
+    impl Capture {
+        /// Opens capture device `dev_n` (counting only cameras that are not this probe) at its native NV12 1920x1080
+        /// 30 fps type and starts reading; returns once the first type is set, or the reason it could not be.
+        unsafe fn start(dev_n: usize) -> Res<Capture> {
+            unsafe {
+                let evt = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
+                let latest = Arc::new(Mutex::new(Latest { data: vec![0; W as usize * H as usize * 3 / 2], ..Default::default() }));
+                let stop = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = mpsc::channel();
+                let (l, s, e) = (latest.clone(), stop.clone(), evt.0 as usize); // HANDLE is not Send
+                let thread = std::thread::spawn(move || capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx));
+                match rx.recv() {
+                    Ok(Ok(name)) => Ok(Capture { name, latest, evt, stop, thread: Some(thread) }),
+                    Ok(Err(er)) => {
+                        let _ = thread.join();
+                        let _ = CloseHandle(evt);
+                        Err(er)
+                    }
+                    Err(_) => {
+                        let r = thread.join();
+                        let _ = CloseHandle(evt);
+                        Err(format!("capture thread ended: {:?}", r.map(|r| r.err())))
+                    }
+                }
+            }
+        }
+
+        /// Stops the reader and returns how many frames it delivered.
+        fn finish(mut self) -> u64 {
+            self.stop.store(true, Ordering::Relaxed);
+            let n = match self.thread.take().map(|t| t.join()) {
+                Some(Ok(Ok(n))) => n,
+                Some(Ok(Err(er))) => {
+                    eprintln!("webcam: {er}");
+                    self.latest.lock().unwrap().n
+                }
+                _ => self.latest.lock().unwrap().n,
+            };
+            unsafe {
+                let _ = CloseHandle(self.evt);
+            }
+            n
+        }
+    }
+
+    fn capture_thread(dev_n: usize, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<String>>) -> Res<u64> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut a = None;
+            MFCreateAttributes(&mut a, 1).map_err(|e| e.to_string())?;
+            let a = a.unwrap();
+            a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID).map_err(|e| e.to_string())?;
+            let (mut p, mut n) = (core::ptr::null_mut(), 0u32);
+            MFEnumDeviceSources(&a, &mut p, &mut n).map_err(|e| e.to_string())?;
+            let all: Vec<IMFActivate> = (0..n as usize).filter_map(|i| (*p.add(i)).take()).collect();
+            CoTaskMemFree(Some(p as *const _));
+            let mut names = vec![];
+            let mut devs = vec![];
+            for d in all {
+                let mut w = windows::core::PWSTR::null();
+                let mut len = 0;
+                let nm = d.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut w, &mut len).ok().map(|_| {
+                    let s = w.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(w.0 as *const _));
+                    s
+                });
+                let nm = nm.unwrap_or_default();
+                if !nm.starts_with(FRIENDLY_NAME) {
+                    names.push(nm);
+                    devs.push(d);
+                }
+            }
+            let Some(dev) = devs.get(dev_n) else {
+                let er = format!("no webcam {dev_n}; cameras seen: {names:?}");
+                let _ = ready.send(Err(er.clone()));
+                return Err(er);
+            };
+            let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32)> {
+                let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
+                let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(|e| format!("source reader: {e}"))?;
+                let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+                let want = |t: &IMFMediaType| -> bool {
+                    let size = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                    let rate = t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                    let fps = (rate >> 32) as f64 / (rate as u32).max(1) as f64;
+                    t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) && size == ((W as u64) << 32 | H as u64) && (fps - 30.0).abs() < 0.5
+                };
+                let mut k = 0;
+                let native = loop {
+                    match reader.GetNativeMediaType(stream, k) {
+                        Ok(t) if want(&t) => break t,
+                        Ok(_) => k += 1,
+                        Err(_) => {
+                            let _ = src.Shutdown();
+                            return Err("no native NV12 1920x1080 30 fps type".into());
+                        }
+                    }
+                };
+                reader.SetCurrentMediaType(stream, None, &native).map_err(|e| format!("set type: {e}"))?;
+                // The delivered type must be the native one: no converter in between.
+                if !reader.GetCurrentMediaType(stream).is_ok_and(|t| want(&t)) {
+                    let _ = src.Shutdown();
+                    return Err("delivered type is not the native NV12 1920x1080 30 fps".into());
+                }
+                Ok((src, reader, stream))
+            })();
+            let (src, reader, stream) = match opened {
+                Ok(x) => x,
+                Err(er) => {
+                    let _ = dev.ShutdownObject();
+                    let _ = ready.send(Err(er.clone()));
+                    return Err(er);
+                }
+            };
+            let _ = ready.send(Ok(names[dev_n].clone()));
+            let bytes = W as usize * H as usize * 3 / 2;
+            let r = (|| -> Res<u64> {
+                let mut got = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let (mut f, mut t) = (0u32, 0i64);
+                    let mut sample = None;
+                    reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
+                    let arrived = MFGetSystemTime();
+                    if f & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        return Err("webcam ended its stream".into());
+                    }
+                    let Some(sample) = sample else { continue };
+                    let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
+                    let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
+                    buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
+                    if len as usize != bytes {
+                        let _ = buf.Unlock();
+                        return Err(format!("webcam frame has {len} bytes, expected {bytes}"));
+                    }
+                    {
+                        let mut l = latest.lock().unwrap();
+                        l.data.copy_from_slice(core::slice::from_raw_parts(ptr, bytes));
+                        l.time = arrived;
+                        l.n += 1;
+                    }
+                    let _ = buf.Unlock();
+                    got += 1;
+                    let _ = SetEvent(evt);
+                }
+                Ok(got)
+            })();
+            let _ = src.Shutdown();
+            let _ = dev.ShutdownObject();
+            r
         }
     }
 
