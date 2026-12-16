@@ -20,15 +20,9 @@ pub(crate) struct Slot {
     pub keep: Vec<crate::cmd::Keep>,
 }
 
-/// Extension entry points and capabilities for importing VA-API surfaces as dma-buf images.
-pub(crate) struct DmabufImport {
-    pub render_minor: u32,
-}
-
 pub(crate) struct Dev {
     pub _entry: Entry,
     pub instance: Instance,
-    pub phys: vk::PhysicalDevice,
     pub device: Device,
     pub queue: Mutex<vk::Queue>,
     pub qfam: u32,
@@ -49,7 +43,6 @@ pub(crate) struct Dev {
     pub name: String,
     /// The queue was created with VK_KHR_global_priority HIGH (the process holds CAP_SYS_NICE).
     pub high_priority: bool,
-    pub dmabuf: Option<DmabufImport>,
 }
 
 impl Dev {
@@ -219,7 +212,7 @@ impl Gpu {
         };
         let name = props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
 
-        // A compute queue; prefer a family without graphics (RADV's async compute queue).
+        // A compute queue; prefer a family without graphics (an async compute queue).
         let usable = |q: &vk::QueueFamilyProperties| {
             q.queue_flags.contains(vk::QueueFlags::COMPUTE) && q.timestamp_valid_bits > 0
         };
@@ -233,33 +226,11 @@ impl Gpu {
         if !has_ext(&exts, ash::khr::push_descriptor::NAME) {
             bail!("the device lacks VK_KHR_push_descriptor");
         }
-        let mut enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
-        let dmabuf_exts = [
-            ash::khr::external_memory_fd::NAME,
-            ash::ext::external_memory_dma_buf::NAME,
-            ash::ext::image_drm_format_modifier::NAME,
-            ash::ext::queue_family_foreign::NAME,
-            ash::ext::physical_device_drm::NAME,
-        ];
-        let dmabuf_ok = dmabuf_exts.iter().all(|n| has_ext(&exts, n));
-        if dmabuf_ok {
-            enabled.extend(dmabuf_exts.iter().map(|n| n.as_ptr()));
-        }
+        let enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
 
-        let mut render_minor = None;
-        if dmabuf_ok {
-            let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-            // SAFETY: valid physical device; the extension is supported.
-            unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
-            if drm.has_render != 0 {
-                render_minor = Some(drm.render_minor as u32);
-            }
-        }
-
-        // A HIGH global-priority queue when this process may have one: amdgpu maps it to its high-priority compute
-        // ring, whose waves win launch arbitration over desktop apps' work. The kernel grants it only with
-        // CAP_SYS_NICE, and RADV lists HIGH for the family only then; otherwise the default (MEDIUM) queue.
+        // A HIGH global-priority queue when this process may have one, so its work wins over desktop apps' work.
+        // The driver lists HIGH for the family only when the process may use it (on Linux, CAP_SYS_NICE); otherwise
+        // the default (MEDIUM) queue.
         let want_high = has_ext(&exts, ash::khr::global_priority::NAME) && {
             // SAFETY: valid physical device; the extension is supported, so the chained struct is understood.
             let n = unsafe { instance.get_physical_device_queue_family_properties2_len(phys) };
@@ -337,7 +308,6 @@ impl Gpu {
                 push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
                 _entry: entry,
                 instance,
-                phys,
                 device,
                 queue: Mutex::new(queue),
                 qfam,
@@ -351,13 +321,12 @@ impl Gpu {
                 submits: AtomicU64::new(0),
                 name,
                 high_priority,
-                dmabuf: render_minor.map(|render_minor| DmabufImport { render_minor }),
             }
         };
         Ok(Gpu { dev: Arc::new(dev) })
     }
 
-    /// Device name, e.g. "AMD Radeon 890M Graphics (RADV STRIX1)".
+    /// Device name, as the driver reports it.
     pub fn name(&self) -> &str {
         &self.dev.name
     }
@@ -366,11 +335,6 @@ impl Gpu {
     /// (`sudo setcap cap_sys_nice+ep <exe>`); without it the queue has the default priority.
     pub fn high_priority(&self) -> bool {
         self.dev.high_priority
-    }
-
-    /// Whether dma-buf image import (VK_EXT_external_memory_dma_buf + VK_EXT_image_drm_format_modifier) exists.
-    pub fn has_dmabuf_import(&self) -> bool {
-        self.dev.dmabuf.is_some()
     }
 
     /// Command buffers submitted to the queue since the device was created (each is one fence wait or more).

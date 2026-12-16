@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-import benchwin  # first: stubs and data paths
+import benchwin  # first: data paths
 
 import numpy as np  # noqa: E402
 from scipy.optimize import linear_sum_assignment  # noqa: E402

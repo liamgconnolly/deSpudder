@@ -1,4 +1,4 @@
-//! `~/.config/clearvideo/look.toml`: the user's live tunables, written by clearvideo-tray, and their mapping to the
+//! The look file (look.toml): the user's tunables, and their mapping to the
 //! post-chain's and the pre-chain's parameters, plus the background settings and the `.cvbg` picture loader.
 //!
 //! ```toml
@@ -20,10 +20,9 @@
 //!
 //! A missing file or key means its default (0, "off", "", "full", "previous"). An unknown key, a non-integer step, a
 //! step outside -2..2, a `background`, `segmentation` or `segmentation_timing` that is not one of its strings, or a
-//! `background_image` that is neither empty nor an absolute path makes the file invalid: [`LookFile::reload`] then
-//! logs one line and keeps the look it had. The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
+//! `background_image` that is neither empty nor an absolute path makes the file invalid ([`Look::read`] returns
+//! an error). The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
 
-use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_post::{Edge, LookParams, srgb_to_linear};
@@ -66,7 +65,7 @@ const EDGE: [(f32, u32, f64, f64); 5] =
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// The `.cvbg` picture: "CVBG", u16 LE version 1, u16 LE flags 0, u32 LE width, u32 LE height, then width x height
-/// RGBA8 (8-bit sRGB-encoded, A = 255), rows top to bottom, no padding. The tray writes it at 1920x1080.
+/// RGBA8 (8-bit sRGB-encoded, A = 255), rows top to bottom, no padding, at 1920x1080.
 pub const CVBG_W: u32 = 1920;
 pub const CVBG_H: u32 = 1080;
 const CVBG_HEADER: usize = 16;
@@ -230,14 +229,14 @@ fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
     }
 }
 
-/// `background`, `segmentation` and `segmentation_timing`: exactly one of the enum's names, as a string (the tray's
-/// rule). The derived enum form alone also takes a table naming the variant, such as `background = { blur = {} }`.
+/// `background`, `segmentation` and `segmentation_timing`: exactly one of the enum's names, as a string.
+/// The derived enum form alone also takes a table naming the variant, such as `background = { blur = {} }`.
 fn one_of<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let name = String::deserialize(d)?;
     T::deserialize(name.into_deserializer()).map_err(|e: value::Error| D::Error::custom(e))
 }
 
-/// `background_image` as the tray writes it: "" or an absolute path.
+/// `background_image`: "" or an absolute path.
 fn picture<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
     let path = PathBuf::from(String::deserialize(d)?);
     if path.as_os_str().is_empty() || path.is_absolute() {
@@ -270,11 +269,6 @@ fn edge(step: i8) -> Edge {
 }
 
 impl Look {
-    /// `$XDG_CONFIG_HOME/clearvideo/look.toml`, else `~/.config/clearvideo/look.toml`.
-    pub fn default_path() -> Option<PathBuf> {
-        xdg_dir("XDG_CONFIG_HOME", ".config").map(|base| base.join("clearvideo/look.toml"))
-    }
-
     /// Parses the file's text.
     pub fn parse(text: &str) -> Result<Look> {
         toml::from_str(text).map_err(Into::into)
@@ -391,36 +385,6 @@ pub fn load_cvbg(gpu: &Gpu, path: &Path) -> Result<Image> {
     Ok(img)
 }
 
-/// The engine's look source: the file it re-reads on SIGHUP and the look in force.
-pub struct LookFile {
-    path: Option<PathBuf>,
-    current: Look,
-}
-
-impl LookFile {
-    /// Nothing is read until the first [`LookFile::reload`]; without a path (no HOME) the look stays the default.
-    pub fn new(path: Option<PathBuf>) -> LookFile {
-        LookFile { path, current: Look::default() }
-    }
-
-    /// Re-reads the file and returns the look to apply, logging one line: the applied look, or why the file was
-    /// not used (invalid or unreadable: the previous look stays; missing: the default).
-    pub fn reload(&mut self) -> Look {
-        let read = match &self.path {
-            Some(p) => Look::read(p).map(Option::unwrap_or_default),
-            None => Ok(Look::default()),
-        };
-        match read {
-            Ok(look) => {
-                eprintln!("clearvideo: look {look}");
-                self.current = look;
-            }
-            Err(e) => eprintln!("clearvideo: {e:#}; keeping look {}", self.current),
-        }
-        self.current.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,7 +492,8 @@ mod tests {
     #[test]
     fn background_enum_keys_take_only_their_strings_as_the_tray_does() {
         // The toml crate hands an enum a one-key table naming the variant (empty table or array as its unit), so the
-        // derived deserialisation alone takes these; the tray rejects them, and so must the engine.
+        // derived deserialisation alone takes these; they are not the documented string form, so the engine rejects
+        // them.
         for text in [
             "background = { blur = {} }\n",
             "background = { off = [] }\n",
@@ -592,8 +557,6 @@ mod tests {
         let dir = temp_dir("missing");
         let path = dir.join("look.toml");
         assert_eq!(Look::read(&path).unwrap(), None);
-        let mut f = LookFile::new(Some(path));
-        assert_eq!(f.reload(), Look::default());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -625,24 +588,6 @@ mod tests {
         for text in bad {
             assert!(parse(text).is_err(), "{text} parsed");
         }
-    }
-
-    #[test]
-    fn an_invalid_file_keeps_the_previous_look() {
-        let dir = temp_dir("keep");
-        let path = dir.join("look.toml");
-        let mut f = LookFile::new(Some(path.clone()));
-        std::fs::write(&path, "room = -1\ncolor = 2\n").unwrap();
-        let first = f.reload();
-        assert_eq!(first, Look { room: -1, color: 2, ..Look::default() });
-        for bad in ["room = 7\n", "roam = 1\n", "room = \"x\"\n", "room = \n", "background = \"x\"\n", "blur = 9\n"] {
-            std::fs::write(&path, bad).unwrap();
-            assert_eq!(f.reload(), first, "{bad}");
-        }
-        // A deleted file is the default again (a missing file means 0).
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(f.reload(), Look::default());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

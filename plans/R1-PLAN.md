@@ -1,5 +1,7 @@
 # Round 1: can the X9 run ClearVideo's networks, and what does the bare webcam give? (rev 11, APPROVED by Liam 2026-12-15 22:09 UTC; NV12 addendum per his 22:37 choice)
 
+> Closed: an approved round plan, kept for the record. It is not updated; paths and facts in it may be out of date.
+
 Planning lead, 2026-12-15. Status: DRAFT, in review (LEADS.md rule 7), then to Liam for approval at round level.
 No engine code changes. This round measures, so rounds 2+ are planned on numbers, not guesses.
 Rev 2 folded in review 1 (14 fixes); rev 3 folded in review 2 (15 fixes); rev 4 folded in review 3 (11 fixes); rev 5 folded in review 4 (3 fixes); rev 6 folded in review 5 (2 fixes); rev 7 folded in review 6 (3 fixes); rev 8 folded in review 7 (1 fix); rev 9 folded in review 8 (1 fix); review 9 found none; rev 10 folds in the strongest-model review 10

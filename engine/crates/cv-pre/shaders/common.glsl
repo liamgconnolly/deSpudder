@@ -26,8 +26,8 @@ vec3 snap8(vec3 c) {
     return round(c * 255.0) / 255.0;
 }
 
-// RADV converts on imageStore to a 16-bit float image by truncation (a -0.5 ulp bias); round to the nearest fp16
-// value first so stores into Rgba16f/R16f images round to nearest even.
+// A driver may convert on imageStore to a 16-bit float image by truncation (a -0.5 ulp bias); round to the nearest
+// fp16 value first so stores into Rgba16f/R16f images round to nearest even.
 vec4 rn16(vec4 x) {
     ivec4 e;
     frexp(x, e);

@@ -1,6 +1,18 @@
-# Windows tools for round 1 (Framework 13 Pro, Core Ultra X9)
+# Windows tools: run recipes (Framework 13 Pro, Core Ultra X9)
 
-Plan: `plans/R1-PLAN.md` in this repo (active round). Everything here stays out of `bench/` and the engine.
+| Section | Serves |
+|---|---|
+| State changes and undo | every tool: what each changes on the laptop, and how to undo it |
+| Step 0 kit; Steps 1-3 | the uv project environment (OpenVINO), `fetch_models.py`, `benchmark_app`, `mftool` download; the uv project, `export_svdlut.py` |
+| Recordings; H4 interval log | `mftool record`, `take_stats.py`; `mftool intervals`, `mftool camprops` |
+| H1 and H2 (ovbench, ov_h1h2.py); H3 agreement | `ovbench`, `prep_models.py`, `test_prep_models.py`, `ov_h1h2.py`; `ov_h3.py` |
+| Round 2 Stage 0: virtual camera probe | `vcam` (`vcamsrc.dll`, `vcamctl.exe`, `vcam.ps1`) |
+| vkprobe v2 | `vkprobe` |
+| Round 2 Stage A | `vcamctl run --webcam`: the real webcam through the virtual camera |
+| Q1 before/after look | `beforeafter.py` |
+
+These recipes were written for round 1 (`plans/R1-PLAN.md`, now closed) and later rounds. Everything here stays out of
+`bench/` and the engine.
 Every install and state change is listed under "State changes and undo" below, with its undo.
 
 ## State changes and undo
@@ -8,11 +20,10 @@ Every install and state change is listed under "State changes and undo" below, w
 | Change | Made by | Undo |
 |---|---|---|
 | `uv` installed | uv's installer (before Step 0) | `uv self uninstall` (or remove it the way it was installed) |
-| uv's package cache and the uv-managed Python 3.12 | `uv venv --python 3.12`, `uv sync` | `uv cache clean`; `uv python uninstall 3.12` |
+| uv's package cache and the uv-managed Python 3.12 | `uv sync` | `uv cache clean`; `uv python uninstall 3.12` |
 | `gh` (GitHub CLI) installed | winget / installer (before Step 0) | `winget uninstall GitHub.cli` (or Apps > Installed apps) |
 | `gh auth login`: a GitHub token in Windows Credential Manager | `gh auth login` | `gh auth logout` |
-| `$D\venv-step0` (OpenVINO, benchmark_app) | Step 0.1 | `Remove-Item -Recurse $D\venv-step0` |
-| `$D\venv-r1` (uv project environment) | `uv sync` | `Remove-Item -Recurse $D\venv-r1` |
+| `$D\venv-r1` (uv project environment: OpenVINO, benchmark_app) | `uv sync` (Step 0.1) | `Remove-Item -Recurse $D\venv-r1` |
 | `$D\models` (ONNX models, SVDLUT checkpoint) | fetch_models.py, export_svdlut.py | `Remove-Item -Recurse $D\models` |
 | `$D\bin` (mftool.exe, ovbench.exe, any portable ffmpeg) | `gh run download` | `Remove-Item -Recurse $D\bin` |
 | `$D\recordings` (raw takes; they show a face: private) | `mftool record` | delete when the round closes, unless told to keep |
@@ -40,7 +51,7 @@ Delete the whole data folder `$D` when the round closes (after the report), unle
 
 ## Step 0 kit
 
-Run from a clone of this branch, in PowerShell. Everything lands in the private data folder
+Run from a clone of main, in PowerShell. Everything lands in the private data folder
 `%USERPROFILE%\Projects\deSpudder` (outside OneDrive; recordings go in its `recordings\`, never anywhere else).
 The clone must NOT be inside the data folder, nor the data folder inside the clone (the laptop's clone is
 `%USERPROFILE%\Claude\deSpudder\repo`); `mftool record`, `--dump-inputs` and every Python harness refuse to run if it is:
@@ -51,15 +62,16 @@ The clone must NOT be inside the data folder, nor the data folder inside the clo
 Set `OPENVINO_TELEMETRY_OPTOUT=1` in every shell that runs OpenVINO (it lasts for that shell only; nothing to undo).
 The harness scripts also set it themselves.
 
-1. OpenVINO venv with uv (Python 3.12; `benchmark_app` comes with the `openvino` wheel). No `Activate.ps1` (the default
-   execution policy blocks it, and changing the policy is a state change): call the venv's exes directly:
+1. The uv project environment (Python 3.12; `benchmark_app` comes with the `openvino` wheel; Steps 1-3 below use the
+   same one). No `Activate.ps1` (the default execution policy blocks it, and changing the policy is a state change):
+   call the venv's exes directly:
 
-       uv venv --python 3.12 $D\venv-step0
-       uv pip install --python $D\venv-step0\Scripts\python.exe -r win\requirements.txt
-       $py = "$D\venv-step0\Scripts\python.exe"; $ba = "$D\venv-step0\Scripts\benchmark_app.exe"
+       $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"
+       uv sync --project win --locked
+       $py = "$D\venv-r1\Scripts\python.exe"; $ba = "$D\venv-r1\Scripts\benchmark_app.exe"
        & $py -c "import openvino as ov; c = ov.Core(); print(ov.__version__, c.available_devices, c.get_property('NPU', 'FULL_DEVICE_NAME'))"
 
-   Undo: `Remove-Item -Recurse $D\venv-step0`.
+   Undo: `Remove-Item -Recurse $D\venv-r1`.
 
 2. The four ready ONNX models, sha256-checked (prints `models OK`, exit code 0):
 
@@ -80,11 +92,11 @@ The harness scripts also set it themselves.
    If Longpipe's input is not called `rgb`, use `-shape "[1,3,320,512]"`. A model that does not compile on NPU
    is an early stop: report before anything else.
 
-4. `mftool.exe`, the Media Foundation probe. It is built by GitHub Actions on Windows, so the laptop needs no Rust:
+4. `mftool.exe`, the Media Foundation probe. It is built by GitHub Actions on Windows, so the laptop needs no Rust.
 
-       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b main -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n mftool --dir $D\bin
-       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --format=%H -- win .github   # must match
+       gh run view $run -R liamgconnolly/deSpudder --json headSha -q .headSha; git log -1 --first-parent --format=%H -- win .github   # must match
        & $D\bin\mftool.exe types      # webcam native media types (NV12 1920x1080 @ 30 must be listed)
        & $D\bin\mftool.exe decoders   # MJPEG decoder MFTs and their output subtypes (YUY2 vs NV12)
 
@@ -97,7 +109,7 @@ To build it yourself instead (needs Rust with the MSVC toolchain): `cargo build 
 
 ## Steps 1-3 (Python side, uv project)
 
-The Python side (bench's reference code for H3, the SVDLUT export, the Python cross-check of H1/H2) is the uv project
+The Python side (bench's reference code for H3, the SVDLUT export, the Python cross-check of H2) is the uv project
 in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folder, then run everything with `uv run`:
 
        $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"
@@ -122,7 +134,7 @@ The camera must be free; its properties are not touched.
                                                # intervals run; camprops save first): brightness and noise
 
 Every tool prints the commit it was built from (`built from <sha>`): it must be the clone's last commit touching
-`win` or `.github` (`git log -1 --format=%H -- win .github`).
+`win` or `.github` (`git log -1 --first-parent --format=%H -- win .github`).
 The first 60 frames (2 s) of every take are the camera's exposure settling: the recipes below skip them.
 
 `<name>.json` holds the format, the nominal range and YUV matrix Media Foundation reports (the Python side converts
@@ -171,7 +183,7 @@ restore after it, and after any failed or interrupted run. `restore` runs standa
 `ovbench.exe` times the nets through the openvino crate, the runtime path the engine will use. It loads OpenVINO's C
 library from the uv environment's wheel, and is built on GitHub Actions like mftool:
 
-       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b dev/r1-step0-kit -s success -L 1 --json databaseId -q '.[0].databaseId'
+       $run = gh run list -R liamgconnolly/deSpudder -w mftool -b main -s success -L 1 --json databaseId -q '.[0].databaseId'
        gh run download $run -R liamgconnolly/deSpudder -n ovbench --dir $D\bin
        $ov = "$D\venv-r1\Lib\site-packages\openvino\libs\openvino_c.dll"
        $env:PATH = "$(Split-Path $ov);$env:PATH"   # openvino.dll and tbb12.dll sit beside openvino_c.dll (this shell only)
@@ -191,7 +203,7 @@ per net. Make it once per recording with the Python harness on the CPU, then rep
 Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
 the round closes, with the recordings.
 
-N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the compiled model reads back:
+N1 power knobs (h2 only; the N1 plan is not in this repo). Each prints and records what the compiled model reads back:
 
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --no-infer          # harness only, 30 Hz
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --workload EFFICIENT
@@ -234,17 +246,15 @@ if present, else random bytes (ov_h1h2.py dumps only the f32 `<net>.bin`). The 3
 model: adopt one only after the face-agreement check on the recordings. Undo: delete `$D\models\prepared` (and the
 cache folders, as above).
 
-## H1 and H2, Python cross-check (ov_h1h2.py)
+## H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
 
-       uv run --project win python win\ov_h1h2.py h1 --device NPU                 # per net: compile, first inference, 1000 back to back, 300 paced
-       uv run --project win python win\ov_h1h2.py h1 --device GPU                 # Arc numbers for every net (K1)
        uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\a.nv12 --seconds 300                     # phase A, all five
        uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\b.nv12 --seconds 120 --hands             # phase B, p99 from the hands' entry
        uv run --project win python win\ov_h1h2.py h2 --clip $D\recordings\a.nv12 --seconds 300 --nets yunet,svdlut  # default configuration
 
-Results (numbers only) go to `$D\results\h1-*.json` / `h2-*.json`. H2 precomputes every net's input for one loop of
+Results (numbers only) go to `$D\results\h2-*.json`. H2 precomputes every net's input for one loop of
 the take before the clock starts (about 10 MB of RAM per frame with all five nets: ~3 GB for (a), ~6 GB for (b)), then
 paces at the take's own timestamps, loops it to `--seconds`, and prints how many frames were submitted more than 5 ms
 late. Its CPU figure is process CPU time inside the timed windows / wall time. A requested net that is missing or does
@@ -264,36 +274,6 @@ take, and 30, all after the 2 s of exposure settling; YuNet is NOT RUN if fp32 s
 `$D\results\h3-<time>.json`, and exits 0 only if every line passes. A set smaller than requested reads
 "PASS (n < plan)", never a plain PASS. A missing model file or a failed compile is a NOT RUN line (exit 1, listed under
 `"failed"` in the JSON), never a pass; so are Palm and Landmarks with fewer than 10 hand frames (the count is printed).
-
-## Raw MJPEG probe (done, kept for the record: no MJPG by any route, plan rev 11; read-only)
-
-Nothing here changes the camera, its driver settings or the registry. Close every app using the camera first.
-
-1. DirectShow route (kernel streaming via ksproxy, outside the Media Foundation frame server and its device MFT):
-
-       & $D\bin\mftool.exe dshow      # every format the capture pin offers; last line: "DirectShow: MJPG 1920x1080 @ 30: yes|no"
-       & $D\bin\mftool.exe types      # the frame-server route again, for comparison
-
-2. Second opinion with a portable ffmpeg in `$D\bin` (undo: delete `$D\bin\ffmpeg`):
-
-       gh release download -R BtbN/FFmpeg-Builds latest -p "ffmpeg-master-latest-win64-gpl.zip" -D $D\bin
-       Expand-Archive $D\bin\ffmpeg-master-latest-win64-gpl.zip $D\bin\ffmpeg; Get-FileHash $D\bin\ffmpeg-master-latest-win64-gpl.zip
-       $ff = (Get-ChildItem -Recurse $D\bin\ffmpeg -Filter ffmpeg.exe).DirectoryName
-       & $ff\ffmpeg.exe -hide_banner -f dshow -list_devices true -i dummy
-       & $ff\ffmpeg.exe -hide_banner -f dshow -list_options true -i video="<camera name from the line above>"
-
-3. If either route lists MJPG 1920x1080 at 30 fps, open it for 5 s (this records the camera, so it goes in
-   `recordings\` and is deleted after), then read the delivered codec and the frame intervals:
-
-       & $ff\ffmpeg.exe -hide_banner -f dshow -vcodec mjpeg -video_size 1920x1080 -framerate 30 -i video="<camera>" -t 5 -c copy $D\recordings\probe-mjpeg.mkv
-       & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,avg_frame_rate -of default=nw=1 $D\recordings\probe-mjpeg.mkv
-       $t = & $ff\ffprobe.exe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 $D\recordings\probe-mjpeg.mkv | ForEach-Object { [double]$_ }
-       $d = 1..($t.Count - 1) | ForEach-Object { ($t[$_] - $t[$_ - 1]) * 1000 } | Sort-Object
-       "frames $($t.Count)  median $($d[[int]($d.Count / 2)]) ms  max $($d[-1]) ms"
-       Remove-Item $D\recordings\probe-mjpeg.mkv
-
-   These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
-   If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
 
 ## Round 2 Stage 0: virtual camera probe (vcam, plans/R2-PLAN.md)
 
@@ -423,7 +403,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -435,10 +415,7 @@ of everything that can change skin: the SVDLUT colour stage (trained on PPR10K p
 run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
 `beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
 tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
-were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
-default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
-`-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
-from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
+were tuned with SVDLUT in front, so expect it flatter. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
 or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
 raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
 most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
@@ -448,8 +425,8 @@ chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yel
 up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
 mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
 0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
-(no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
-segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
+(no blur combination). `--blur` is not available on the laptop yet: it needs the fp32 segmentation ONNX that `fetch_models.py` downloads, at the path bench
+looks for it under `$D\bench-home\.cache\clearvideo\`, and stops with a message naming that path without it. Close the
 video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<take>__<tag>`,
 the tag being the extra version's suffix (or `base`), `-blur`, `-only` and the frame range, so earlier runs are never deleted
 (a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and

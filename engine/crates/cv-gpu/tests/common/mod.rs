@@ -1,4 +1,4 @@
-//! Helpers shared by the integration tests. They need `ffmpeg`, `cjpeg` and `glslc` on the machine.
+//! Helpers shared by the integration tests. They need `ffmpeg` and `glslc` on the machine.
 #![allow(dead_code)] // each test binary uses a subset
 
 use std::path::PathBuf;
@@ -43,10 +43,9 @@ pub fn scratch(name: &str) -> PathBuf {
     d.join(name)
 }
 
-/// A 1080p gradient JPEG with the camera's sampling (Y 2x1, Cb/Cr 1x1; ffmpeg's own encoder writes 2x2/1x2) and
-/// libjpeg's standard Huffman tables (Y: DC 0 / AC 0, Cb and Cr: DC 1 / AC 1).
-pub fn gradient_mjpeg(name: &str) -> PathBuf {
-    let ppm = scratch(&format!("{name}.ppm"));
+/// A 1080p gradient as rgb24 values / 255 (`upload_rgb`'s input).
+pub fn gradient(name: &str) -> Vec<f32> {
+    let raw = scratch(&format!("{name}.rgb"));
     ffmpeg(&[
         "-f",
         "lavfi",
@@ -54,17 +53,13 @@ pub fn gradient_mjpeg(name: &str) -> PathBuf {
         "gradients=size=1920x1080:rate=30:seed=4:speed=0.02:nb_colors=5",
         "-frames:v",
         "1",
+        "-f",
+        "rawvideo",
         "-pix_fmt",
         "rgb24",
-        "-f",
-        "image2",
-        "-c:v",
-        "ppm",
-        ppm.to_str().unwrap(),
+        raw.to_str().unwrap(),
     ]);
-    let jpg = scratch(name);
-    run("cjpeg", &["-sample", "2x1", "-quality", "90", "-outfile", jpg.to_str().unwrap(), ppm.to_str().unwrap()]);
-    jpg
+    std::fs::read(&raw).unwrap().iter().map(|&v| v as f32 / 255.0).collect()
 }
 
 /// Compile a GLSL compute shader to SPIR-V words.

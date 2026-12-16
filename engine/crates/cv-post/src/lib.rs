@@ -214,11 +214,6 @@ impl PostState {
         k as f32
     }
 
-    /// [`PostState::face_step_with`] of slot 0 at the default look and no fade.
-    pub fn face_step(&mut self, median: Option<f32>) -> Option<f32> {
-        self.face_step_with(0, &LookParams::default(), median, 1.0)
-    }
-
     /// FaceTone's gain update of face slot `slot` from this frame's face-core median (`None`: no measurement), the
     /// largest gain faded by `fade` (`face_fade`; 1: not at all). Returns the slot's log gain, `None` without a
     /// measurement (the state is kept).

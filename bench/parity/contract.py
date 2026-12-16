@@ -14,7 +14,7 @@ from common import SRC
 import enhance_lut as E
 
 warnings.filterwarnings("ignore")
-img = TF.to_tensor(Image.open(SRC / "Image-Adaptive-3DLUT/demo_images/sRGB/a1629.jpg")).unsqueeze(0)
+img = TF.to_tensor(Image.open(SRC / "SVDLUT/demo_img/input/a4632.jpg")).unsqueeze(0)
 x = F.interpolate(img, size=(1080, 1920), mode="bilinear", align_corners=False).clamp(0, 1).contiguous()
 x2 = (x * 0.7).contiguous()
 for name, factory in E.ENHANCERS.items():

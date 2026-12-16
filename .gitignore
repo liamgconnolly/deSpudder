@@ -3,7 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-# Recordings, golden fixtures, weights and builds live outside the tree (~/.local/share/clearvideo, ~/.cache/clearvideo).
+# Recordings, golden fixtures, weights and builds live outside the tree: the private data folder
+# (%USERPROFILE%\Projects\deSpudder); engine tests read golden fixtures from ~/.cache/clearvideo.
 *.mjpeg
 *.mkv
 win/mftool/target/
