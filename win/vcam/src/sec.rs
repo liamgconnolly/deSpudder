@@ -54,11 +54,24 @@ pub fn current_user_sid() -> windows::core::Result<String> {
 
 /// Rejects anything that is not a plain SID string, so it can be pasted into SDDL safely.
 pub fn is_sid(s: &str) -> bool {
-    // A domain or local account (S-1-5-21-...) only: never a well-known group such as Everyone.
-    s.starts_with("S-1-5-21-") && s.len() < 200 && s[4..].split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    // A local/domain (S-1-5-21-) or Entra ID (S-1-12-1-) account only: never a well-known group such as Everyone.
+    (s.starts_with("S-1-5-21-") || s.starts_with("S-1-12-1-")) && s.len() < 200 && s[4..].split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Rejects a name suffix with anything but [0-9a-f] (it becomes part of Global\ object names).
 pub fn is_suffix(s: &str) -> bool {
     (8..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sid_and_suffix_checks() {
+        assert!(super::is_sid("S-1-5-21-1004336348-1177238915-682003330-1001"));
+        assert!(super::is_sid("S-1-12-1-1234567890-1234567890-1234567890-1234567890"));
+        for bad in ["S-1-1-0", "S-1-5-19", "S-1-5-21-1)(A;;GA;;;WD", "S-1-5-21-", "WD"] {
+            assert!(!super::is_sid(bad), "{bad}");
+        }
+        assert!(super::is_suffix("0123456789abcdef") && !super::is_suffix("0123-456") && !super::is_suffix("abc"));
+    }
 }

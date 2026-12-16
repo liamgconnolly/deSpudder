@@ -77,10 +77,11 @@ if ($Action -eq "install") {
     New-Item -ItemType Directory -Force $bin, $logs | Out-Null
     Free-Dll { Copy-Item -Force $src $dll }
     # Only Administrators and SYSTEM own the data folder (ProgramData would let any user create files in it, and undo
-    # deletes it recursively); LocalService (S-1-5-19), which runs Frame Server, may write the logs folder only.
+    # deletes it recursively); LocalService (S-1-5-19), which runs Frame Server, may write the logs folder, and Users may
+    # read it (the log holds counts and names only).
     & icacls $data /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $data failed ($LASTEXITCODE)" }
-    & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" | Out-Null
+    & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $logs failed ($LASTEXITCODE)" }
     $p = Start-Process regsvr32 -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "regsvr32 failed ($($p.ExitCode))" }

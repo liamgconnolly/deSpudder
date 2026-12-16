@@ -571,13 +571,14 @@ impl Transport {
                 let _ = CloseHandle(section);
                 return e(E_FAIL, "MapViewOfFile");
             }
+            let mut g = Guard(vec![section], Some(view));
             let n = wname(name(&c.suffix, "frame"));
             let frame_evt = CreateEventW(Some(&sa.sa), false, false, PCWSTR(n.as_ptr()))?;
+            g.0.push(frame_evt);
             let open_evt = |what: &str| {
                 let n = wname(name(&c.suffix, what));
                 OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(n.as_ptr()))
             };
-            let mut g = Guard(vec![section, frame_evt], Some(view));
             let restricted = IsTokenRestricted(HANDLE(-4isize as *mut c_void)).is_ok(); // -4: GetCurrentProcessToken()
             let start_evt = open_evt("start").map_err(|er| Error::new(er.code(), format!("engine Start event not opened (token restricted: {restricted}): {er}")))?;
             g.0.push(start_evt);
@@ -628,7 +629,9 @@ impl Transport {
             let mut staging = None;
             dev.CreateTexture2D(&td, None, Some(&mut staging))?;
 
-            core::mem::forget(g); // the Transport owns the handles and view from here
+            // The Transport owns the handles and view from here.
+            g.0.clear();
+            g.1 = None;
             let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
@@ -774,7 +777,10 @@ impl MediaStream {
         let m = m.filter(|_| !st.cfg.as_ref().is_some_and(|c| c.force_cpu));
         unsafe {
             if let Some(a) = &st.allocator {
-                a.SetDirectXManager(m.as_ref().map(|m| m.cast::<IUnknown>()).transpose()?.as_ref())?;
+                // Frame Server's allocator may refuse a null manager: only clear one we set.
+                if m.is_some() || st.manager.is_some() {
+                    a.SetDirectXManager(m.as_ref().map(|m| m.cast::<IUnknown>()).transpose()?.as_ref())?;
+                }
             }
             if let Some((old, h)) = st.manager.take() {
                 let _ = old.CloseDeviceHandle(h);
@@ -815,6 +821,7 @@ impl MediaStream {
                         }
                         Err(er) => {
                             log(&format!("transport create failed: {er}"));
+                            let _ = alloc.UninitializeSampleAllocator();
                             return Err(er);
                         }
                     }
@@ -823,6 +830,7 @@ impl MediaStream {
                 SetEvent(t.start_evt)?;
                 st.transport = Some(t);
                 st.last_sent = 0;
+                st.fails = 0;
                 // The waiter: one thread blocked on the engine's frame event (or quit); no timer, no polling.
                 let quit = CreateEventW(None, true, false, None)?;
                 let sh = self.sh.clone();
@@ -842,6 +850,7 @@ impl MediaStream {
                 st.running = true;
                 log("stream started: engine Start signalled");
             }
+            st.paused = false;
             self.sh.queue.QueueEventParamVar(MEStreamStarted.0 as u32, &GUID::zeroed(), S_OK, core::ptr::null())?;
         }
         Ok(())
@@ -1082,6 +1091,12 @@ impl IMFMediaStream2_Impl for MediaStream_Impl {
                     let mut st = self.sh.st.lock().unwrap();
                     if st.running && st.paused {
                         st.paused = false;
+                        // The engine may have closed the ring while no frames were read: tell it to open it again.
+                        if let Some(t) = &st.transport {
+                            unsafe {
+                                let _ = SetEvent(t.start_evt);
+                            }
+                        }
                         deliver_pending(&self.sh, &mut st);
                         return Ok(());
                     }
