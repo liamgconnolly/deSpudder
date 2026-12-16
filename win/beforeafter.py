@@ -2,7 +2,7 @@
 shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_maf: adaptive denoise | SVDLUT c | tone
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
-    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N]
+    uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--face N]
         [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
 Writes only to its own folder <data>\\results\\private\\<take>__<tag> (never committed, uploaded or shared; the tag is
@@ -15,9 +15,6 @@ the extra version's suffix or "base", -blur, -only for --variant-only and the fr
   beforeafter-<take>-nosvdlut.mp4 the same without the SVDLUT colour stage (--no-svdlut; a diagnostic, not a tuned
                                   look: the later stages were tuned with SVDLUT in front); with both flags, one video
                                   beforeafter-<take>-noface-nosvdlut.mp4 with both off
-  beforeafter-<take>-sat1.mp4     the same with saturation 1.0 instead of the default look's 1.2 (--sat1: look step
-                                  color -2); it combines with the two flags above into one video, e.g.
-                                  beforeafter-<take>-noface-sat1.mp4
   beforeafter-<take>-netb-s0.50-neutral.mp4  the same with the colour net changed: --model picks the SVDLUT checkpoint
                                   (PPR10K retoucher a, b or c, or fivek; c ships), --strength S blends
                                   raw + S*(net - raw), --neutral divides out the tint each frame's colour table gives a
@@ -44,7 +41,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import benchwin  # noqa: E402  (paths, stubs, private-folder guard; before any bench module)
+import benchwin  # noqa: E402  (paths, private-folder guard; before any bench module)
 
 os.environ.setdefault("CLEARVIDEO_WEIGHTS", str(benchwin.MODELS / "weights"))
 import camera_probe as cp  # noqa: E402
@@ -153,8 +150,6 @@ def main():
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
                     "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
-    ap.add_argument("--sat1", action="store_true", help="also write a version at saturation 1.0 (look color -2; "
-                    "combines with --no-face and --no-svdlut into one version)")
     ap.add_argument("--variant-only", action="store_true", help="skip the base chain (and --blur): raw against the "
                     "extra version only")
     ap.add_argument("--windows", help="START:COUNT[,START:COUNT...]: render only these runs of frames, each from fresh "
@@ -216,15 +211,15 @@ def main():
                      "--blur off")
     # Variants: suffix -> (look, the chain sees faces, SVDLUT on, net). The flags below make one extra variant.
     face_step = f"-face{a.face:+d}" if a.face else ""
-    look = {**({"color": -2} if a.sat1 else {}), **({"face": a.face} if a.face else {})} or None
-    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1 + face_step + f"-net{a.model}" * (a.model != "c")
+    look = {"face": a.face} if a.face else None
+    plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != "c")
              + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
     variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
                 **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
                 **({plain: (look, not a.no_face, not a.no_svdlut,
                             (a.model, a.strength, a.neutral) if net else None)} if plain else {})}
     if not variants:
-        sys.exit("--variant-only needs a version to render: add --no-face, --sat1, --face, --model, --strength, ...")
+        sys.exit("--variant-only needs a version to render: add --no-face, --face, --model, --strength, ...")
     # Each run writes into its own folder, named by what it rendered; earlier runs' folders are never touched.
     tag = take.stem + "__" + (plain[1:] or "base") + "-blur" * (a.blur and not a.variant_only) + "-only" * a.variant_only + (
         "-w" + "-".join(f"{s}x{c}" for s, c in wins) if a.windows else

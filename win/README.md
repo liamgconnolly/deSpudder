@@ -403,7 +403,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -415,10 +415,7 @@ of everything that can change skin: the SVDLUT colour stage (trained on PPR10K p
 run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
 `beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
 tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
-were tuned with SVDLUT in front, so expect it flatter. `--sat1` runs MafTone's saturation at 1.0 instead of the
-default look's 1.2 (look step `color` -2) and joins the other two flags in one version, named in the order
-`-noface-nosvdlut-sat1` (stills too). `beforeafter-<take>-noface-sat1.mp4` keeps SVDLUT, so it separates SVDLUT's tint
-from the saturation that multiplies it. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
+were tuned with SVDLUT in front, so expect it flatter. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
 or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
 raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
 most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
@@ -428,8 +425,8 @@ chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yel
 up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's
 mean gain on the primary face (face-core linear luma after over before it; n/a with `--no-face`). `--face N` (-2, -1, 1, 2) sets the look's face step for the extra version: the face lift's target,
 0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
-(no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
-segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
+(no blur combination). `--blur` is not available on the laptop yet: it needs the fp32 segmentation ONNX that `fetch_models.py` downloads, at the path bench
+looks for it under `$D\bench-home\.cache\clearvideo\`, and stops with a message naming that path without it. Close the
 video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<take>__<tag>`,
 the tag being the extra version's suffix (or `base`), `-blur`, `-only` and the frame range, so earlier runs are never deleted
 (a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and
