@@ -367,7 +367,7 @@ mod win {
                             (Some(c), Some((_, clean))) => {
                                 // Swap the frame out so the capture thread is never held up by our write.
                                 let time = {
-                                    let mut l = c.latest.lock().unwrap();
+                                    let mut l = c.latest.lock().unwrap_or_else(|p| p.into_inner());
                                     if l.n == cam_used {
                                         continue;
                                     }
@@ -535,10 +535,11 @@ mod win {
                 let (done_tx, done) = mpsc::channel();
                 let (l, s, al, e) = (latest.clone(), stop.clone(), alive.clone(), evt.0 as usize); // HANDLE is not Send
                 std::thread::spawn(move || {
-                    let r = capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx);
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx)))
+                        .unwrap_or_else(|_| Err("webcam reader panicked".into()));
                     al.store(false, Ordering::Release);
+                    let _ = SetEvent(HANDLE(e as *mut _)); // wake the main loop to notice; before the send, which lets the handle close
                     let _ = done_tx.send(r);
-                    let _ = SetEvent(HANDLE(e as *mut _)); // wake the main loop to notice
                 });
                 let mut c = Capture { name: String::new(), latest, evt, stop, alive, done, finished: false };
                 // Opening a camera can stall: don't let it hang the run (the camera must still be removed at the end).
@@ -576,7 +577,7 @@ mod win {
         fn finish(mut self) -> u64 {
             self.shutdown().unwrap_or_else(|er| {
                 eprintln!("webcam: {er}");
-                self.latest.lock().unwrap().n
+                self.latest.lock().unwrap_or_else(|p| p.into_inner()).n
             })
         }
     }
@@ -682,13 +683,14 @@ mod win {
                         l.time = arrived;
                         l.n += 1;
                     };
-                    match buf.cast::<IMF2DBuffer>() {
+                    match buf.cast::<IMF2DBuffer2>() {
                         Ok(b2) => {
-                            let (mut ptr, mut pitch) = (core::ptr::null_mut(), 0i32);
-                            b2.Lock2D(&mut ptr, &mut pitch).map_err(|e| e.to_string())?;
-                            if pitch < W as i32 {
+                            let (mut ptr, mut pitch, mut start, mut len) = (core::ptr::null_mut(), 0i32, core::ptr::null_mut(), 0u32);
+                            b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut ptr, &mut pitch, &mut start, &mut len).map_err(|e| e.to_string())?;
+                            // Chroma must follow the 1080 luma rows directly (no padded height) for the copy below.
+                            if pitch < W as i32 || len as usize != pitch as usize * rows {
                                 let _ = b2.Unlock2D();
-                                return Err(format!("webcam frame pitch {pitch} (bottom-up or short)"));
+                                return Err(format!("webcam frame layout: pitch {pitch}, {len} bytes (need pitch >= {W} and pitch x {rows})"));
                             }
                             copy(ptr, pitch as usize);
                             let _ = b2.Unlock2D();
