@@ -176,7 +176,7 @@ calibration after frame 10 is compared too.
 == Background fixture =============================================================================================
 `--background` renders the background stage (bench/background.py; its docstring is the GPU spec) into
 `~/.cache/clearvideo/golden-bg/<take>/` for BG_TAKES: still source frames 60-71 (lit, still),
-dark 565-576 (the busiest run of its motion section) and multi-synth-a 40-67 (person B enters fast;
+dark 565-576 (18.8-19.2 s, inside its motion section; picked as the busiest run on the upstream recording) and multi-synth-a 40-67 (person B enters fast;
 it also holds the fail-closed case). The shipped chain at the default look from fresh state, face detection on
 frames 0, 2, ... (as above), the network = the fp32 Longpipe reference (background.Oracle) on every frame. Layout as
 above (index.json, raw .bin, the .mjpeg packets); index.json adds `background`: the constants, the blur sigmas, the

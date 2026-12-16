@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use clearvideo::face::frame_ns;
+use clearvideo::look::Look;
 use clearvideo::pipeline::{HEIGHT, Pipeline, WIDTH};
 use clearvideo::stats;
 use cv_gpu::{Gpu, PackOut, Rgb8Out, upload_rgb};
@@ -19,6 +20,8 @@ fn main() -> Result<()> {
     let [input, output] = &args[..] else { bail!("usage: replay <input.rgb> <output.rgb>") };
     let gpu = Gpu::new()?;
     let mut pipe = Pipeline::new(&gpu, true)?;
+    pipe.set_look(&Look::default()); // never the user's look.toml: a replay is the same whatever the tray last wrote
+    pipe.settle();
     let mut rgb8 = Rgb8Out::new(&gpu, WIDTH, HEIGHT)?;
     let mut src = BufReader::new(File::open(input).with_context(|| format!("opening {}", input.display()))?);
     let mut out = BufWriter::with_capacity(1 << 20, File::create(output)?);

@@ -180,7 +180,10 @@ stores that input beside the fixtures, so bench and the engine see the same pixe
 
        cargo test --release -p cv-pre --test chain -- --nocapture              # the pre-chain on every take
        cargo test --release -p clearvideo --test alloc face_frames_do_not_allocate -- --nocapture
-       cargo test --release -p cv-post -p cv-pre -p cv-npu -p clearvideo       # every stage test against the fixtures
+       cargo test --release -p cv-pre --test stages --test fused             # the stage tests these takes cover
+       cargo test --release -p cv-post --test golden --test look --test pack --test fused -- --skip multiface
+       cargo test --release -p cv-npu
+       cargo test --release -p clearvideo --test look_golden
        cargo build --release --example replay
        uv run --project win python engine\crates\clearvideo\tools\e2e.py     # (repo root) whole pipeline vs bench
 
