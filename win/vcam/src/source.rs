@@ -1083,6 +1083,7 @@ impl NtPool {
                 buf.SetCurrentLength(buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
                 let s = MFCreateVideoSampleFromSurface(None)?;
                 s.AddBuffer(&buf)?;
+                let _: IMFTrackedSample = s.cast()?; // fail Start here, clearly, if samples cannot be tracked
                 free.push(s);
             }
             Ok(ComObject::new(NtPool { free: Mutex::new(free) }).to_interface())
@@ -1102,10 +1103,10 @@ impl IMFVideoSampleAllocator_Impl for NtPool_Impl {
     }
     fn AllocateSample(&self) -> Result<IMFSample> {
         let s = self.free.lock().unwrap().pop().ok_or(Error::from(MF_E_SAMPLEALLOCATOR_EMPTY))?;
-        unsafe {
-            let _ = s.DeleteAllItems(); // the last frame's attributes
-            let cb: IMFAsyncCallback = self.to_object().to_interface();
-            s.cast::<IMFTrackedSample>()?.SetAllocator(&cb, None)?;
+        let cb: IMFAsyncCallback = self.to_object().to_interface();
+        if let Err(er) = unsafe { s.cast::<IMFTrackedSample>().and_then(|t| t.SetAllocator(&cb, None)) } {
+            self.free.lock().unwrap().push(s); // keep the pool whole
+            return Err(er);
         }
         Ok(s)
     }
@@ -1124,6 +1125,9 @@ impl IMFAsyncCallback_Impl for NtPool_Impl {
     fn Invoke(&self, r: Ref<IMFAsyncResult>) -> Result<()> {
         // The tracked sample's last reference went: it is free again.
         let s: IMFSample = unsafe { r.ok()?.GetObject()?.cast()? };
+        unsafe {
+            let _ = s.DeleteAllItems(); // drop the request token and last frame's attributes now, not at reuse
+        }
         self.free.lock().unwrap().push(s);
         Ok(())
     }
@@ -1188,13 +1192,13 @@ fn deliver_pending(sh: &Shared, st: &mut State) {
                     t.hdr().deliver_fails.fetch_add(1, Ordering::Relaxed);
                 }
                 log(&format!("deliver failed ({} in a row): {er}", st.fails));
+                st.last_sent = seq; // this frame is counted as failed; wait for the next engine frame
                 if st.fails >= 30 {
                     unsafe {
                         let _ = sh.queue.QueueEventParamVar(MEError.0 as u32, &GUID::zeroed(), er.code(), core::ptr::null());
                     }
                 } else {
                     st.pending.push_front(token);
-                    st.last_sent = seq; // wait for the next engine frame
                 }
                 return;
             }
@@ -1269,7 +1273,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         // if it is multithread-protected (Enter is a no-op otherwise).
                         let mt = d.cast::<ID3D11Multithread>().ok().filter(|m| m.GetMultithreadProtected().as_bool());
                         let Some(mt) = mt else {
-                            log("sample's device is not multithread-protected: CPU copy for the rest of this stream (this frame is retried)");
+                            log("sample's device is not multithread-protected: CPU copy for the rest of this stream (the request is retried with the next frame)");
                             t.gpu_off = true;
                             return Err(Error::new(E_UNEXPECTED, "sample device not multithread-protected"));
                         };
@@ -1280,7 +1284,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                 let r = (|| -> Result<()> {
                     if t.mgr_tex.as_ref().is_some_and(|(od, _)| od.as_raw() != d.as_raw()) && manager.is_none() {
                         // Samples from more than one device: reopening the ring every frame costs more than the CPU copy.
-                        log("samples come from a second device: CPU copy for the rest of this stream (this frame is retried)");
+                        log("samples come from a second device: CPU copy for the rest of this stream (the request is retried with the next frame)");
                         t.gpu_off = true;
                         return Err(Error::new(E_UNEXPECTED, "sample device changed"));
                     }
@@ -1296,7 +1300,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         ));
                         if dd.Format != DXGI_FORMAT_NV12 || dd.Width < W || dd.Height < H || dd.SampleDesc.Count != 1 {
                             // CopySubresourceRegion would silently copy nothing: the app would get stale frames.
-                            log("destination texture does not fit an NV12 1920x1080 copy: CPU copy for the rest of this stream (this frame is retried)");
+                            log("destination texture does not fit an NV12 1920x1080 copy: CPU copy for the rest of this stream (the request is retried with the next frame)");
                             t.gpu_off = true;
                             return Err(Error::new(E_UNEXPECTED, "destination texture does not fit"));
                         }
@@ -1306,7 +1310,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         } else {
                             let d1: ID3D11Device1 = d.cast()?;
                             t.tex_handles.iter().map(|h| d1.OpenSharedResource1(*h)).collect::<Result<Vec<_>>>().inspect_err(|er| {
-                                log(&format!("ring not opened on the sample's device ({er}): CPU copy for the rest of this stream (this frame is retried)"));
+                                log(&format!("ring not opened on the sample's device ({er}): CPU copy for the rest of this stream (the request is retried with the next frame)"));
                                 t.gpu_off = true;
                             })?
                         };
@@ -1327,7 +1331,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                             && !crate::keyed_acquire(k, 0, wait)?
                         {
                             // A fresh sample should be free: Frame Server's key protocol must differ. Don't wait on it again.
-                            log("allocator texture's keyed mutex not free: CPU copy for the rest of this stream (this frame is retried)");
+                            log("allocator texture's keyed mutex not free: CPU copy for the rest of this stream (the request is retried with the next frame)");
                             t.gpu_off = true;
                             return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
                         }
@@ -1335,9 +1339,9 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         if let Ok(c) = &c {
                             c.CopySubresourceRegion(&dst, sub, 0, 0, 0, src, 0, None);
                             c.Flush();
-                            if own && dkm.is_none() {
-                                // Our samples carry no keyed mutex: nothing orders Frame Server's reads after our copy,
-                                // so wait (bounded) for the GPU to finish it before the sample goes out.
+                            if own {
+                                // Nothing makes Frame Server's reads wait for our copy (it likely ignores the keyed
+                                // mutex too): wait (bounded) for the GPU to finish it before the sample goes out.
                                 gpu_done(t, &d);
                             }
                         }

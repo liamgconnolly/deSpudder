@@ -104,7 +104,6 @@ mod win {
         std::process::exit(code)
     }
 
-    /// Flat key/value results; values are already JSON (numbers, strings in quotes, booleans).
     /// What an app enumerating cameras sees, the way Chromium does (MFEnumDeviceSources with the video-capture source
     /// type, then the same with the sensor-camera category), plus the device interfaces registered under each camera
     /// category. Names and interface paths only: nothing is opened.
@@ -145,15 +144,21 @@ mod win {
         };
         let iface = |cat: &GUID| -> Vec<String> {
             unsafe {
-                let mut len = 0u32;
-                if CM_Get_Device_Interface_List_SizeW(&mut len, cat, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
-                    return vec!["(size query failed)".into()];
+                // A device can arrive between the two calls (CR_BUFFER_SMALL): try a few times.
+                let mut last = CR_SUCCESS;
+                for _ in 0..3 {
+                    let mut len = 0u32;
+                    let r = CM_Get_Device_Interface_List_SizeW(&mut len, cat, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+                    if r != CR_SUCCESS {
+                        return vec![format!("(size query failed: CONFIGRET {})", r.0)];
+                    }
+                    let mut buf = vec![0u16; len as usize];
+                    last = CM_Get_Device_Interface_ListW(cat, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+                    if last == CR_SUCCESS {
+                        return buf.split(|&c| c == 0).filter(|w| !w.is_empty()).map(String::from_utf16_lossy).collect();
+                    }
                 }
-                let mut buf = vec![0u16; len as usize];
-                if CM_Get_Device_Interface_ListW(cat, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
-                    return vec!["(list query failed)".into()];
-                }
-                buf.split(|&c| c == 0).filter(|w| !w.is_empty()).map(String::from_utf16_lossy).collect()
+                vec![format!("(list query failed: CONFIGRET {})", last.0)]
             }
         };
         let (vidcap, sensor) = (mf(false)?, mf(true)?);
@@ -172,6 +177,7 @@ mod win {
         ])
     }
 
+    /// Flat key/value results; values are already JSON (numbers, strings in quotes, booleans).
     fn serde_like(kv: &[(&str, String)]) -> String {
         let body: Vec<String> = kv.iter().map(|(k, v)| format!("  \"{k}\": {v}")).collect();
         format!("{{\n{}\n}}", body.join(",\n"))
@@ -550,11 +556,11 @@ mod win {
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
                 ("webcam_buffer_layout", q(&cams.layout)),
                 ("webcam_frames_captured", cams.frames.to_string()),
-                // captured = written + superseded (a newer one came before the write) + slot busy + this rest: arrived
-                // before the ring opened or after the last write
+                // captured = written + superseded (a newer one came before the write, which includes frames that came
+                // before the ring opened) + slot busy + this rest: arrived after the last write. Signed, as above.
                 ("webcam_frames_superseded", superseded.to_string()),
                 ("webcam_frames_not_written_other", if webcam.is_some() {
-                    cams.frames.saturating_sub(frames + superseded + skipped).to_string()
+                    (cams.frames as i64 - (frames + superseded + skipped) as i64).to_string()
                 } else {
                     "null".into()
                 }),
@@ -575,8 +581,8 @@ mod win {
                 ("frames_never_sent_newer_was_ready", unsent.get()[0].to_string()),
                 ("frames_never_sent_delivery_failed", unsent.get()[1].to_string()),
                 // written = read + skipped + failed + this rest: written after the app's last request (still in the
-                // ring at Stop), or while no session had the ring open
-                ("frames_written_unread_at_stop", (frames.saturating_sub(reads_total + unsent.get()[0] + unsent.get()[1])).to_string()),
+                // ring at Stop). Signed, so an accounting overshoot shows as a negative number.
+                ("frames_written_unread_at_stop", (frames as i64 - (reads_total + unsent.get()[0] + unsent.get()[1]) as i64).to_string()),
                 ("write_intervals", n.to_string()),
                 ("source_reads", reads_total.to_string()),
                 ("source_gpu_samples", gpu_total.to_string()),
