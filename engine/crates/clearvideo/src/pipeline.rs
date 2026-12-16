@@ -197,6 +197,14 @@ impl Pipeline {
         }
     }
 
+    /// The highlight anchor's live overrides (L1 K1a): leave clipped pixels out of its p95, and its darken floor in
+    /// (0, 1]; None keeps the look's. The bypass ignores them.
+    pub fn set_anchor(&mut self, unclipped: Option<bool>, floor: Option<f64>) {
+        if let Some(e) = &mut self.enhance {
+            e.post.set_anchor(unclipped, floor);
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();

@@ -142,6 +142,10 @@ def main():
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
                     "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
+    ap.add_argument("--anchor-unclipped", action="store_true", help="the highlight anchor's p95 leaves out clipped "
+                    "pixels (L1 K1a; every version; suffix -auc)")
+    ap.add_argument("--anchor-floor", type=float, default=None, help="the anchor's darken floor (default 0.4; every "
+                    "version; suffix -afF)")
     ap.add_argument("--tone-mid", action="store_true", help="with --tonemap: keep midtones, move only bright and "
                     "dark areas (chains.LocalTone mid=True; suffix -tmidS)")
     ap.add_argument("--tonemap", type=float, default=0.0, help="also write a version with local tone mapping at "
@@ -158,6 +162,8 @@ def main():
         sys.exit("--strength must be in [0, 2] with at most 2 decimals (it names the output)")
     if not 0 <= a.tonemap <= 1 or round(a.tonemap, 2) != a.tonemap:
         sys.exit("--tonemap must be in [0, 1] with at most 2 decimals (it names the output)")
+    if a.anchor_floor is not None and not (0 < a.anchor_floor <= 1 and round(a.anchor_floor, 2) == a.anchor_floor):
+        sys.exit("--anchor-floor must be in (0, 1] with at most 2 decimals (it names the output)")
     if a.tone_mid and not a.tonemap:
         sys.exit("--tone-mid goes with --tonemap S")
     if a.tonemap and a.neutral:
@@ -214,7 +220,8 @@ def main():
     face_step = f"-face{a.face:+d}" if a.face else ""
     look = {"face": a.face} if a.face else None
     plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != SHIPPED)
-             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral + f"-tm{'id' * a.tone_mid}{a.tonemap:.2f}" * (a.tonemap > 0))
+             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral + f"-tm{'id' * a.tone_mid}{a.tonemap:.2f}" * (a.tonemap > 0)
+             + "-auc" * a.anchor_unclipped + (f"-af{a.anchor_floor:.2f}" if a.anchor_floor is not None else ""))
     variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
                 **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
                 **({plain: (look, not a.no_face, not a.no_svdlut,
@@ -246,6 +253,10 @@ def main():
                 stages.insert(at[0], chains.LocalTone(a.tonemap, mid=a.tone_mid))
                 at[0] += 1
             for s in stages:
+                if isinstance(s, chains.MafTone):
+                    s.unclipped = a.anchor_unclipped
+                    if a.anchor_floor is not None:
+                        s.floor = a.anchor_floor
                 if isinstance(s, chains.MafTone):
                     s.face = FaceProbe(s.face)
                     probes[k] = s.face

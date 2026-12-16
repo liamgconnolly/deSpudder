@@ -22,11 +22,13 @@ layout(push_constant) uniform P {
     uint x1;
     uint y1;
     uint stride;   // between samples, from (x0, y0)
+    float skip;    // samples with linear luma at or above this are not counted (the anchor's unclipped p95; inf: none)
 } pc;
 
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy * pc.stride + uvec2(pc.x0, pc.y0);
     if (p.x >= pc.x1 || p.y >= pc.y1) return;
     ivec2 q = ivec2(p);
-    atomicAdd(hist[hist_bin(dot(to_lin(svdlut(q, imageLoad(src, q).rgb, pc.w, pc.h)), LUMA))], 1u);
+    float y = dot(to_lin(svdlut(q, imageLoad(src, q).rgb, pc.w, pc.h)), LUMA);
+    if (y < pc.skip) atomicAdd(hist[hist_bin(y)], 1u);
 }

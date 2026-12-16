@@ -320,6 +320,7 @@ impl Look {
         LookParams {
             anchor_target: room,
             anchor_floor: ANCHOR_FLOOR,
+            anchor_unclipped: false,
             face_target: face,
             face_max_gain,
             saturation: at(&COLOR, self.color),

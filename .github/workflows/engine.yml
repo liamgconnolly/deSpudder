@@ -23,7 +23,7 @@ jobs:
       - run: echo "$env:MAMBA_ROOT_PREFIX\envs\shaderc\Library\bin" >> $env:GITHUB_PATH
         shell: pwsh
       - run: glslc --version
-      - run: cargo build --release --locked --example replay
+      - run: cargo build --release --locked --example replay --example render
       # Every test binary under a stable name, <crate>-<test target>.exe (unit tests: <crate>-lib.exe)
       - run: cargo test --release --locked --workspace --no-run --message-format=json > build.jsonl
       - run: |
@@ -36,7 +36,8 @@ jobs:
                   crate = t["src_path"].replace("\\", "/").split("/crates/")[1].split("/")[0]
                   name = "lib" if "lib" in t["kind"] else t["name"]
                   shutil.copy(m["executable"], dist / f"{crate}-{name}.exe")
-          shutil.copy("target/release/examples/replay.exe", dist / "replay.exe")
+          for ex in ("replay", "render"):
+              shutil.copy(f"target/release/examples/{ex}.exe", dist / f"{ex}.exe")
           print("\n".join(sorted(p.name for p in dist.iterdir())))
         shell: python
       - run: Get-FileHash dist/* | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath dist/SHA256.txt

@@ -501,7 +501,14 @@ frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) a
 and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
 is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies it from the next frame, with no camera
 reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
-sets a key). The JSON keys report the last values. beforeafter takes the same
+sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
+0.85` (its darken floor, default 0.4). The JSON keys report the last values.
+
+**GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
+[--frames N] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]` runs a recorded take through the engine
+on the Arc and writes the webcam (left) beside the engine's output (right) as H.264 (ffmpeg on PATH); `.nv12` output
+writes the raw frames instead. The output must be in the take's folder. Use it for look comparisons; beforeafter.py
+stays the CPU reference for stage-by-stage checks. beforeafter takes the same
 `--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 

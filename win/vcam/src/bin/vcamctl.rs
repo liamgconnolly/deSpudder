@@ -27,7 +27,8 @@
 //!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
 //!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
 //!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
-//!       off .. 1), `tone_mid` (true/false). Command-line values hold until the file sets them; unknown keys are
+//!       off .. 1), `tone_mid` (true/false), `anchor_unclipped` (true/false: the highlight anchor ignores clipped
+//!       pixels), `anchor_floor` (0..1, its darken floor; default 0.4). Command-line values hold until the file sets them; unknown keys are
 //!       reported and ignored.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
@@ -814,6 +815,8 @@ mod win {
     struct Settings {
         tonemap: Option<f32>,
         tone_mid: Option<bool>,
+        anchor_unclipped: Option<bool>,
+        anchor_floor: Option<f64>,
     }
 
     /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one warning
@@ -834,9 +837,14 @@ mod win {
                     Ok(x) if (0.0..=1.0).contains(&x) => s.tonemap = Some(x),
                     _ => warn.push(format!("line {}: tonemap takes 0..1, got {v}", n + 1)),
                 },
-                "tone_mid" => match v.parse::<bool>() {
-                    Ok(b) => s.tone_mid = Some(b),
-                    Err(_) => warn.push(format!("line {}: tone_mid takes true or false, got {v}", n + 1)),
+                "tone_mid" | "anchor_unclipped" => match v.parse::<bool>() {
+                    Ok(b) if k == "tone_mid" => s.tone_mid = Some(b),
+                    Ok(b) => s.anchor_unclipped = Some(b),
+                    Err(_) => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
+                },
+                "anchor_floor" => match v.parse::<f64>() {
+                    Ok(x) if x > 0.0 && x <= 1.0 => s.anchor_floor = Some(x),
+                    _ => warn.push(format!("line {}: anchor_floor takes (0, 1], got {v}", n + 1)),
                 },
                 _ => warn.push(format!("line {}: unknown key {k}", n + 1)),
             }
@@ -848,7 +856,7 @@ mod win {
     #[test]
     fn settings_parse() {
         let (s, w) = parse_settings("# look\ntonemap = 0.4 # live\n\ntone_mid=true\nfoo = 1\ntonemap = 2\nbad line\n");
-        assert_eq!(s, Settings { tonemap: Some(0.4), tone_mid: Some(true) });
+        assert_eq!(s, Settings { tonemap: Some(0.4), tone_mid: Some(true), ..Settings::default() });
         assert_eq!(w.len(), 3, "{w:?}");
     }
 
@@ -974,7 +982,8 @@ mod win {
                 }
                 let (v, m) = (f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
                 self.pipe.set_tonemap(v, m);
-                eprintln!("settings: tonemap {v}{}", if m { " mid" } else { "" });
+                self.pipe.set_anchor(s.anchor_unclipped, s.anchor_floor);
+                eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
             }
             // bench's assumption when MF reports nothing: BT.601 studio range
             let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
