@@ -1,0 +1,3 @@
+# The media source is loaded by the Windows camera services: link the C runtime statically (plans/R2-PLAN.md).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

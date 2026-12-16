@@ -1,0 +1,542 @@
+//! vcamctl: the engine side of the Round 2 Stage 0 virtual-camera probe (plans/R2-PLAN.md).
+//!
+//!   vcamctl run [--seconds N] [--out run.json]
+//!       Registers the "deSpudder probe" virtual camera for this session, waits for the camera service to start it,
+//!       then writes dummy NV12 frames (a moving grey bar plus the frame's own sample time stamped in the Y plane) at
+//!       30 fps into the shared ring until the source signals Stop, the reads stop for 2 s, Ctrl+C or --seconds.
+//!       Removes the camera on exit. Prints and saves counts and times only.
+//!   vcamctl consume [--gpu] [--frames N] [--out consume.json]
+//!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
+//!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device so it can get DXGI
+//!       (GPU) samples. Saves counts and times only; no pixels are written anywhere.
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("vcamctl runs on Windows only");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(er) = win::main() {
+        eprintln!("error: {er}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use core::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use vcamsrc::proto::*;
+    use vcamsrc::sec::{Sa, current_user_sid};
+    use windows::Win32::Devices::Properties::*;
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::Win32::System::Memory::*;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::*;
+    use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result};
+
+    type Res<T> = std::result::Result<T, String>;
+
+    fn arg<T: std::str::FromStr>(args: &[String], flag: &str) -> Res<Option<T>> {
+        match args.iter().position(|a| a == flag) {
+            None => Ok(None),
+            Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).map(Some).ok_or(format!("{flag} needs a value")),
+        }
+    }
+
+    pub fn main() -> Res<()> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
+        }
+        let out: Option<String> = arg(&args, "--out")?;
+        let (json, code) = match args.first().map(String::as_str) {
+            Some("run") => (run(arg(&args, "--seconds")?)?, 0),
+            Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
+            _ => return Err("usage: vcamctl run [--seconds N] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+        };
+        let text = serde_like(&json);
+        println!("{text}");
+        if let Some(p) = out {
+            std::fs::write(&p, text + "\n").map_err(|e| format!("{p}: {e}"))?;
+        }
+        std::process::exit(code)
+    }
+
+    /// Flat key/value results; values are already JSON (numbers, strings in quotes, booleans).
+    fn serde_like(kv: &[(&str, String)]) -> String {
+        let body: Vec<String> = kv.iter().map(|(k, v)| format!("  \"{k}\": {v}")).collect();
+        format!("{{\n{}\n}}", body.join(",\n"))
+    }
+    fn q(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Median and 95th percentile of successive differences (ms), and their count.
+    fn intervals(times_100ns: &[i64]) -> (f64, f64, usize) {
+        let mut d: Vec<f64> = times_100ns.windows(2).map(|w| (w[1] - w[0]) as f64 / 1e4).collect();
+        if d.is_empty() {
+            return (0.0, 0.0, 0);
+        }
+        d.sort_by(f64::total_cmp);
+        (d[d.len() / 2], d[(d.len() * 95 / 100).min(d.len() - 1)], d.len())
+    }
+
+    // ------------------------------------------------------------ run (engine side)
+
+    static mut QUIT: HANDLE = HANDLE(core::ptr::null_mut());
+    extern "system" fn on_ctrl(_: u32) -> BOOL {
+        unsafe { SetEvent(QUIT).is_ok().into() }
+    }
+
+    /// What the camera service made for one streaming session, opened by the engine.
+    struct Opened {
+        section: HANDLE,
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
+        frame_evt: HANDLE,
+        tex: Vec<ID3D11Texture2D>,
+    }
+    impl Opened {
+        fn hdr(&self) -> &Header {
+            unsafe { &*(self.view.Value as *const Header) }
+        }
+        unsafe fn open(suffix: &str, dev: &ID3D11Device1) -> Res<Opened> {
+            unsafe {
+                let n = wide(&name(suffix, "section"));
+                let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
+                let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![] };
+                if view.Value.is_null() {
+                    return Err("map section failed".into());
+                }
+                let h = o.hdr();
+                if h.magic.load(Ordering::Acquire) != MAGIC || h.version.load(Ordering::Relaxed) != VERSION {
+                    return Err("section magic/version mismatch".into());
+                }
+                h.engine_pid.store(std::process::id(), Ordering::Relaxed);
+                let n = wide(&name(suffix, "frame"));
+                o.frame_evt = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open frame event: {e}"))?;
+                for i in 0..RING {
+                    let n = wide(&tex_name(suffix, i));
+                    let t: ID3D11Texture2D = dev
+                        .OpenSharedResourceByName(PCWSTR(n.as_ptr()), (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0)
+                        .map_err(|e| format!("open texture {i}: {e}"))?;
+                    o.tex.push(t);
+                }
+                Ok(o)
+            }
+        }
+    }
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.view.Value.is_null() {
+                    let _ = UnmapViewOfFile(self.view);
+                }
+                for h in [self.frame_evt, self.section] {
+                    if !h.is_invalid() {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(seconds: Option<f64>) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds).map_err(|e| e.to_string()) }
+    }
+
+    unsafe fn run_inner(seconds: Option<f64>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+        unsafe {
+            let suffix = format!("{:016x}", {
+                let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
+                g ^= g >> 64;
+                g as u64
+            });
+            let sid = current_user_sid().map_err(|e| e.to_string())?;
+            let mut session = 0u32;
+            ProcessIdToSessionId(std::process::id(), &mut session).map_err(|e| e.to_string())?;
+            let sa = Sa::for_user(&sid, false).map_err(|e| e.to_string())?;
+            let mk = |what: &str| -> Res<HANDLE> {
+                let n = wide(&name(&suffix, what));
+                let h = CreateEventW(Some(&sa.sa), false, false, PCWSTR(n.as_ptr())).map_err(|e| format!("create {what} event: {e}"))?;
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    return Err(format!("{what} event already exists"));
+                }
+                Ok(h)
+            };
+            let start_evt = mk("start")?;
+            let stop_evt = mk("stop")?;
+            QUIT = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
+            let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
+            let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).map_err(|e| e.to_string())?;
+
+            // The engine's D3D11 device: it writes the dummy frames through a staging texture into the shared ring.
+            let mut dev = None;
+            let mut ctx = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
+                .map_err(|e| e.to_string())?;
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            let dev1: ID3D11Device1 = dev.cast().map_err(|e| e.to_string())?;
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: W,
+                Height: H,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            dev.CreateTexture2D(&td, None, Some(&mut staging)).map_err(|e| e.to_string())?;
+            let staging = staging.unwrap();
+
+            let cam = MFCreateVirtualCamera(
+                MFVirtualCameraType_SoftwareCameraSource,
+                MFVirtualCameraLifetime_Session,
+                MFVirtualCameraAccess_CurrentUser,
+                &HSTRING::from(FRIENDLY_NAME),
+                &HSTRING::from(format!("{{{:?}}}", GUID::from_u128(CLSID_VCAM))),
+                None,
+            )
+            .map_err(|e| format!("MFCreateVirtualCamera: {e}"))?;
+            // Two ways to pass the config; the source logs which one reached it (a Stage 0 question).
+            cam.SetString(&GUID::from_u128(ATTR_SUFFIX), &HSTRING::from(&suffix)).map_err(|e| e.to_string())?;
+            cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
+            cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
+            let prop = |pid: u32, ty: DEVPROPTYPE, data: &[u8]| {
+                let key = DEVPROPKEY { fmtid: GUID::from_u128(ATTR_BASE), pid };
+                if let Err(e) = cam.AddProperty(&key, ty, data) {
+                    eprintln!("AddProperty {pid}: {e}");
+                }
+            };
+            let wbytes = |s: &str| wide(s).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+            prop(2, DEVPROP_TYPE_STRING, &wbytes(&suffix));
+            prop(3, DEVPROP_TYPE_STRING, &wbytes(&sid));
+            prop(4, DEVPROP_TYPE_UINT32, &session.to_le_bytes());
+            cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
+            eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
+
+            let t0 = Instant::now();
+            let deadline = seconds.map(Duration::from_secs_f64);
+            let (mut starts, mut stops, mut stale_closes, mut frames, mut open_errors) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut reads_total, mut gpu_total, mut cpu_total) = (0u64, 0u64, 0u64);
+            let mut matched_reads = 0u64; // reads whose sample time equals a time this engine stamped
+            let mut written: Vec<i64> = vec![];
+            let mut opened: Option<Opened> = None;
+            let mut last_reads = (0u64, Instant::now());
+            let mut next = MFGetSystemTime();
+            let mut seq = 0u64;
+            let mut end_reason = "ctrl+c";
+
+            let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
+                if let Some(o) = o {
+                    let h = o.hdr();
+                    let r = h.read_count.load(Ordering::Acquire);
+                    *reads += r;
+                    *gpu += h.gpu_samples.load(Ordering::Relaxed);
+                    *cpu += h.cpu_samples.load(Ordering::Relaxed);
+                    let last = h.last_read_time.load(Ordering::Acquire);
+                    if r > 0 && written.contains(&last) {
+                        *matched += 1;
+                    }
+                }
+            };
+
+            loop {
+                if let Some(d) = deadline
+                    && t0.elapsed() >= d
+                {
+                    end_reason = "seconds";
+                    break;
+                }
+                let due = -((next - MFGetSystemTime()).max(1));
+                SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
+                let w = WaitForMultipleObjects(&[QUIT, start_evt, stop_evt, timer], false, 1000);
+                match w.0 {
+                    0 => break,
+                    1 => {
+                        starts += 1;
+                        close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                        match Opened::open(&suffix, &dev1) {
+                            Ok(o) => {
+                                eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
+                                last_reads = (0, Instant::now());
+                                seq = 0;
+                                next = MFGetSystemTime();
+                                opened = Some(o);
+                            }
+                            Err(er) => {
+                                open_errors += 1;
+                                eprintln!("could not open the source's objects: {er}");
+                            }
+                        }
+                    }
+                    2 => {
+                        stops += 1;
+                        eprintln!("source stopped");
+                        close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                    }
+                    3 => {
+                        next += FRAME_100NS;
+                        let Some(o) = opened.as_ref() else { continue };
+                        // Liveness: no reads for 2 s means the source is gone without a Stop.
+                        let r = o.hdr().read_count.load(Ordering::Acquire);
+                        if r != last_reads.0 {
+                            last_reads = (r, Instant::now());
+                        } else if seq > 0 && last_reads.1.elapsed() > Duration::from_secs(2) {
+                            stale_closes += 1;
+                            eprintln!("no reads for 2 s: closing the shared objects");
+                            close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+                            continue;
+                        }
+                        let time = MFGetSystemTime();
+                        write_frame(&ctx, &staging, o, seq, time)?;
+                        seq += 1;
+                        frames += 1;
+                        if written.len() < 1_000_000 {
+                            written.push(time);
+                        }
+                    }
+                    0x102 => {} // WAIT_TIMEOUT: check the deadline again
+                    _ => return Err(format!("wait failed: {:?}", GetLastError())),
+                }
+            }
+            close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
+            let removed = cam.Remove().map(|_| true).unwrap_or_else(|e| {
+                eprintln!("IMFVirtualCamera::Remove: {e}");
+                false
+            });
+            let _ = cam.Shutdown();
+            for h in [start_evt, stop_evt, timer, QUIT] {
+                let _ = CloseHandle(h);
+            }
+            let (med, p95, n) = intervals(&written);
+            Ok(vec![
+                ("mode", q("run")),
+                ("end_reason", q(end_reason)),
+                ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
+                ("session", session.to_string()),
+                ("source_starts", starts.to_string()),
+                ("source_stops", stops.to_string()),
+                ("open_errors", open_errors.to_string()),
+                ("stale_closes", stale_closes.to_string()),
+                ("frames_written", frames.to_string()),
+                ("write_interval_median_ms", format!("{med:.3}")),
+                ("write_interval_p95_ms", format!("{p95:.3}")),
+                ("write_intervals", n.to_string()),
+                ("source_reads", reads_total.to_string()),
+                ("source_gpu_samples", gpu_total.to_string()),
+                ("source_cpu_samples", cpu_total.to_string()),
+                ("sessions_last_read_time_matched", matched_reads.to_string()),
+                ("camera_removed", removed.to_string()),
+            ])
+        }
+    }
+
+    /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
+    /// chroma. Written through the staging texture into ring slot seq % RING under its keyed mutex.
+    unsafe fn write_frame(ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, o: &Opened, seq: u64, time: i64) -> Res<()> {
+        unsafe {
+            let (w, h) = (W as usize, H as usize);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m)).map_err(|e| e.to_string())?;
+            let pitch = m.RowPitch as usize;
+            let y = core::slice::from_raw_parts_mut(m.pData as *mut u8, pitch * h * 3 / 2);
+            let bar = (seq as usize * 8) % w;
+            for row in 0..h {
+                let r = &mut y[row * pitch..row * pitch + w];
+                r.fill(96);
+                r[bar..(bar + 32).min(w)].fill(220);
+            }
+            y[pitch * h..].fill(128);
+            stamp(y, pitch, time);
+            ctx.Unmap(staging, 0);
+
+            let slot = (seq % RING as u64) as usize;
+            let hd = o.hdr();
+            let km: IDXGIKeyedMutex = o.tex[slot].cast().map_err(|e| e.to_string())?;
+            km.AcquireSync(0, 100).map_err(|e| format!("keyed mutex: {e}"))?;
+            ctx.CopyResource(&o.tex[slot], staging);
+            ctx.Flush();
+            km.ReleaseSync(0).map_err(|e| e.to_string())?;
+            let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
+            hd.slot_time[slot].store(time, Ordering::Relaxed);
+            hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
+            hd.write_seq.store(wseq, Ordering::Release);
+            SetEvent(o.frame_evt).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+
+    // ------------------------------------------------------------ consume (app side)
+
+    fn consume(gpu: bool, frames: usize) -> Res<(Vec<(&'static str, String)>, i32)> {
+        unsafe { consume_inner(gpu, frames).map_err(|e| e.to_string()) }
+    }
+
+    unsafe fn find_camera() -> Result<Option<IMFMediaSource>> {
+        unsafe {
+            let mut a = None;
+            MFCreateAttributes(&mut a, 1)?;
+            let a = a.unwrap();
+            a.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let mut list = core::ptr::null_mut();
+            let mut n = 0u32;
+            MFEnumDeviceSources(&a, &mut list, &mut n)?;
+            let acts = core::slice::from_raw_parts_mut(list, n as usize);
+            let mut found = None;
+            for act in acts.iter_mut() {
+                if let Some(act) = act.take() {
+                    let mut p = windows::core::PWSTR::null();
+                    let mut len = 0u32;
+                    if found.is_none() && act.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut p, &mut len).is_ok() {
+                        let name = p.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(p.0 as *const _));
+                        if name == FRIENDLY_NAME {
+                            found = Some(act.ActivateObject::<IMFMediaSource>()?);
+                        }
+                    }
+                }
+            }
+            CoTaskMemFree(Some(list as *const _));
+            Ok(found)
+        }
+    }
+
+    unsafe fn consume_inner(gpu: bool, frames: usize) -> std::result::Result<(Vec<(&'static str, String)>, i32), String> {
+        unsafe {
+            let src = find_camera().map_err(|e| e.to_string())?.ok_or(format!("no camera named \"{FRIENDLY_NAME}\" (is vcamctl run going?)"))?;
+            let mut a = None;
+            MFCreateAttributes(&mut a, 2).map_err(|e| e.to_string())?;
+            let a = a.unwrap();
+            let mut _mgr_keep = None;
+            if gpu {
+                let mut dev = None;
+                D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1]), D3D11_SDK_VERSION, Some(&mut dev), None, None)
+                    .map_err(|e| e.to_string())?;
+                let dev = dev.unwrap();
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                let (mut token, mut mgr) = (0u32, None);
+                MFCreateDXGIDeviceManager(&mut token, &mut mgr).map_err(|e| e.to_string())?;
+                let mgr = mgr.unwrap();
+                mgr.ResetDevice(&dev, token).map_err(|e| e.to_string())?;
+                a.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr).map_err(|e| e.to_string())?;
+                _mgr_keep = Some(mgr);
+            }
+            let reader = MFCreateSourceReaderFromMediaSource(&src, &a).map_err(|e| format!("source reader: {e}"))?;
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let ty = MFCreateMediaType().map_err(|e| e.to_string())?;
+            ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+            ty.SetUINT64(&MF_MT_FRAME_SIZE, ((W as u64) << 32) | H as u64).map_err(|e| e.to_string())?;
+            reader.SetCurrentMediaType(stream, None, &ty).map_err(|e| format!("set NV12 1080p: {e}"))?;
+
+            let t0 = Instant::now();
+            let (mut got, mut dxgi, mut stamp_checked, mut stamp_ok, mut gaps) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut times = vec![];
+            let mut arrivals = vec![];
+            let mut first_ms = None;
+            while got < frames && t0.elapsed() < Duration::from_secs(60 + frames as u64 / 10) {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
+                if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
+                    gaps += 1;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 || flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                    break;
+                }
+                let Some(sample) = sample else { continue };
+                first_ms.get_or_insert(t0.elapsed().as_secs_f64() * 1e3);
+                got += 1;
+                times.push(ts);
+                arrivals.push(MFGetSystemTime());
+                let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
+                if buf.cast::<IMFDXGIBuffer>().is_ok() {
+                    dxgi += 1;
+                    continue; // shortcut: GPU samples are counted, not read back; the CPU run checks the stamp.
+                }
+                let (mut p, mut pitch) = (core::ptr::null_mut(), 0i32);
+                let b2 = buf.cast::<IMF2DBuffer>().ok();
+                let locked = match &b2 {
+                    Some(b) => b.Lock2D(&mut p, &mut pitch).is_ok(),
+                    None => {
+                        pitch = W as i32;
+                        buf.Lock(&mut p, None, None).is_ok()
+                    }
+                };
+                if locked && pitch > 0 {
+                    let y = core::slice::from_raw_parts(p, pitch as usize * STAMP_BLOCK);
+                    stamp_checked += 1;
+                    stamp_ok += (read_stamp(y, pitch as usize) == ts) as usize;
+                    match &b2 {
+                        Some(b) => {
+                            let _ = b.Unlock2D();
+                        }
+                        None => {
+                            let _ = buf.Unlock();
+                        }
+                    }
+                }
+            }
+            let _ = src.Shutdown();
+            let (med, p95, n) = intervals(&times);
+            // Engine stamp to app arrival, both on MFGetSystemTime: the transport's latency.
+            let mut lat: Vec<f64> = times.iter().zip(&arrivals).map(|(t, a)| (a - t) as f64 / 1e4).collect();
+            lat.sort_by(f64::total_cmp);
+            let lat_med = lat.get(lat.len() / 2).copied().unwrap_or(0.0);
+            let lat_p95 = lat.get((lat.len() * 95 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            let pass = got == frames && (gpu || stamp_ok == stamp_checked && stamp_checked > 0);
+            Ok((
+                vec![
+                    ("mode", q("consume")),
+                    ("gpu_requested", gpu.to_string()),
+                    ("frames_asked", frames.to_string()),
+                    ("frames_read", got.to_string()),
+                    ("first_frame_ms", format!("{:.1}", first_ms.unwrap_or(-1.0))),
+                    ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
+                    ("dxgi_samples", dxgi.to_string()),
+                    ("stream_ticks", gaps.to_string()),
+                    ("sample_interval_median_ms", format!("{med:.3}")),
+                    ("sample_interval_p95_ms", format!("{p95:.3}")),
+                    ("sample_intervals", n.to_string()),
+                    ("stamp_checked", stamp_checked.to_string()),
+                    ("stamp_equals_sample_time", stamp_ok.to_string()),
+                    ("engine_to_app_median_ms", format!("{lat_med:.3}")),
+                    ("engine_to_app_p95_ms", format!("{lat_p95:.3}")),
+                    ("pass", pass.to_string()),
+                ],
+                if pass { 0 } else { 2 },
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn intervals_median() {
+            let (m, p, n) = super::intervals(&[0, 333_333, 666_666, 1_000_000]);
+            assert_eq!(n, 3);
+            assert!((m - 33.333).abs() < 0.01 && (p - 33.334).abs() < 0.01);
+        }
+    }
+}

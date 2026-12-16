@@ -1,4 +1,4 @@
-# Builds the Windows tools in win/ (mftool, ovbench, vkprobe) so the laptop can download the .exe files without installing Rust:
+# Builds the Windows tools in win/ (mftool, ovbench, vkprobe, vcam) so the laptop can download the .exe files without installing Rust:
 #   see win/README.md
 name: mftool
 on:
@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        tool: [mftool, ovbench, vkprobe]
+        tool: [mftool, ovbench, vkprobe, vcam]
     defaults:
       run:
         working-directory: win/${{ matrix.tool }}
@@ -21,4 +21,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.tool }}
-          path: win/${{ matrix.tool }}/target/release/${{ matrix.tool }}.exe
+          path: |
+            win/${{ matrix.tool }}/target/release/*.exe
+            win/${{ matrix.tool }}/target/release/*.dll
+            win/${{ matrix.tool }}/*.ps1

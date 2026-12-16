@@ -21,6 +21,9 @@ Every install and state change is listed under "State changes and undo" below, w
 | `$D\ov-cache`, `$D\ov-cache-rs` (compiled-model caches) | ov_h1h2.py / ov_h3.py, ovbench | `Remove-Item -Recurse $D\ov-cache, $D\ov-cache-rs` |
 | `$D\results` (numbers only, camprops.txt) | every tool | keep for the report; delete after |
 | Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
+| vcamsrc.dll in `C:\Program Files\deSpudder`, its COM class (HKLM), `C:\ProgramData\deSpudder\logs` (LocalService may write) | `vcam.ps1 install` (admin) | `vcam.ps1 undo` (admin; keeps the log in `$D\results`) |
+| The "deSpudder probe" virtual camera (this session only) | `vcamctl run` | gone when vcamctl exits; `vcam.ps1 undo` removes a leftover |
+| `$D\snapshots` (before/after text: registry key, files, ACL, camera devices) | `vcam.ps1` | `Remove-Item -Recurse $D\snapshots` |
 | Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
 | Power mode (manual) | nobody: checklist below | restore what was recorded |
@@ -267,3 +270,21 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 
    These intervals are the driver's timestamps as ffmpeg stores them, not arrival times (H4's logger measures arrival).
    If only NV12 is offered, `mftool intervals ... --subtype NV12` logs H4 on NV12 instead (Planning decides).
+
+## Round 2 Stage 0: virtual camera probe (vcam, plans/R2-PLAN.md)
+
+`vcamsrc.dll` is our media source, loaded by the camera service; `vcamctl.exe` is the engine side. It only ever moves
+dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened. Logs and results
+hold counts, names and times only. No screenshots or screen viewing while a preview is open.
+
+       gh run download <run id> -n vcam -D $D\bin\vcam                       # vcamsrc.dll, vcamctl.exe, vcam.ps1
+       cd $D\bin\vcam; powershell -ExecutionPolicy Bypass -File .\vcam.ps1 install          # elevated; snapshots + diff
+       .\vcamctl.exe run --seconds 120 --out $D\results\vcam-run.json        # terminal 1, normal user
+       .\vcamctl.exe consume --frames 300 --out $D\results\vcam-cpu.json     # terminal 2: system-memory samples
+       .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
+       powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated
+
+`consume` passes (exit 0) when it read every frame and, for system-memory samples, every stamped time equals the
+sample time the app got (the engine's time passed through). `run` reports how the source started and stopped, frames
+written, and what the source delivered (GPU vs CPU samples). `C:\ProgramData\deSpudder\logs\vcamsrc.log` says how the
+config reached the source (virtual camera attributes or device properties) and every attribute it was given.

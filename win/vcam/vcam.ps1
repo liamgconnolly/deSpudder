@@ -1,0 +1,94 @@
+# Round 2 Stage 0 item 5 (plans/R2-PLAN.md): install or undo the deSpudder probe media source on this laptop.
+# Run from an elevated PowerShell, in the folder that holds vcamsrc.dll (the "vcam" Actions artifact):
+#
+#   powershell -ExecutionPolicy Bypass -File .\vcam.ps1 install
+#   powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo
+#
+# install: copies vcamsrc.dll to C:\Program Files\deSpudder\, registers its COM class (HKLM), and creates
+#          C:\ProgramData\deSpudder\logs where the camera service (LocalService) may write vcamsrc.log.
+# undo:    removes any leftover "deSpudder probe" camera device, unregisters the class, deletes the DLL (restarting the
+#          camera services if they hold it), copies vcamsrc.log to $D\results and deletes C:\ProgramData\deSpudder.
+# Both write a before and an after snapshot (registry key, files, folder ACL, camera devices, Smart App Control state)
+# to $D\snapshots and print what changed. Nothing here turns Smart App Control or any other protection off.
+param([Parameter(Mandatory)][ValidateSet("install", "undo")][string]$Action)
+$ErrorActionPreference = "Stop"
+
+$clsid = "{e6d62a67-c1f2-451b-abd4-6bdc757e7863}"      # proto.rs CLSID_VCAM
+$key = "HKLM:\Software\Classes\CLSID\$clsid"
+$bin = Join-Path $env:ProgramFiles "deSpudder"
+$dll = Join-Path $bin "vcamsrc.dll"
+$data = Join-Path $env:ProgramData "deSpudder"
+$logs = Join-Path $data "logs"
+$D = "$env:USERPROFILE\Projects\deSpudder"
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+New-Item -ItemType Directory -Force "$D\snapshots", "$D\results" | Out-Null
+
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "run this from an elevated (Administrator) PowerShell"
+}
+
+function Snapshot([string]$when) {
+    $out = "$D\snapshots\vcam-$Action-$stamp-$when.txt"
+    $lines = @("== Smart App Control (0 off, 1 on, 2 evaluation)")
+    $lines += "VerifiedAndReputablePolicyState = " + (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+    $lines += "== $key"
+    if (Test-Path $key) {
+        $lines += Get-ChildItem $key -Recurse | ForEach-Object { $k = $_; $k.Property | ForEach-Object { "$($k.Name) [$_] = $($k.GetValue($_))" } }
+        $lines += "(default) = " + (Get-ItemProperty "$key\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+    } else { $lines += "absent" }
+    $lines += "== $bin"
+    if (Test-Path $bin) {
+        $lines += Get-ChildItem $bin -File | ForEach-Object { "$($_.Name) $($_.Length) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" }
+    } else { $lines += "absent" }
+    $lines += "== $logs ACL"
+    if (Test-Path $logs) { $lines += (Get-Acl $logs).Access | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights) $($_.AccessControlType)" } } else { $lines += "absent" }
+    $lines += "== camera devices"
+    $lines += Get-PnpDevice -Class Camera, Image -ErrorAction SilentlyContinue | Sort-Object InstanceId | ForEach-Object { "$($_.Status) $($_.FriendlyName) $($_.InstanceId)" }
+    $lines | Set-Content -Encoding utf8 $out
+    Write-Host "snapshot: $out"
+    return $out
+}
+
+$before = Snapshot "before"
+$sac = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+if ($sac -eq 1) { Write-Host "Smart App Control is ON: the camera service may refuse to load the unsigned vcamsrc.dll. Leave it on; the log will show whether it loaded." }
+
+if ($Action -eq "install") {
+    $src = Join-Path $PSScriptRoot "vcamsrc.dll"
+    if (-not (Test-Path $src)) { throw "vcamsrc.dll is not next to this script ($PSScriptRoot)" }
+    New-Item -ItemType Directory -Force $bin, $logs | Out-Null
+    Copy-Item -Force $src $dll
+    # LocalService (S-1-5-19) runs Frame Server; it may create and append files in the logs folder, nothing else here.
+    & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
+    $p = Start-Process regsvr32 -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "regsvr32 failed ($($p.ExitCode))" }
+    Write-Host "installed. Undo: powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo"
+} else {
+    # A Session-lifetime camera goes away when vcamctl exits; a crash can leave its device behind.
+    Get-PnpDevice -FriendlyName "deSpudder probe" -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "removing leftover device $($_.InstanceId)"
+        & pnputil /remove-device $_.InstanceId | Out-Null
+    }
+    if (Test-Path $dll) { Start-Process regsvr32 -ArgumentList "/u", "/s", "`"$dll`"" -Wait | Out-Null }
+    if (Test-Path $key) { Remove-Item -Recurse -Force $key }
+    if (Test-Path $dll) {
+        try { Remove-Item -Force $dll }
+        catch {
+            # The camera services keep the DLL loaded; both are demand-start and come back on the next camera use.
+            Write-Host "vcamsrc.dll is in use: restarting FrameServer and FrameServerMonitor (open camera apps lose the camera briefly)"
+            Restart-Service -Force FrameServerMonitor, FrameServer -ErrorAction SilentlyContinue
+            Start-Sleep 2
+            Remove-Item -Force $dll
+        }
+    }
+    if ((Test-Path $bin) -and -not (Get-ChildItem $bin)) { Remove-Item $bin }
+    $log = Join-Path $logs "vcamsrc.log"
+    if (Test-Path $log) { Copy-Item $log "$D\results\vcamsrc-$stamp.log"; Write-Host "log kept: $D\results\vcamsrc-$stamp.log" }
+    if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+    Write-Host "undone."
+}
+
+$after = Snapshot "after"
+Write-Host "== changes (<= before, => after)"
+Compare-Object (Get-Content $before) (Get-Content $after) | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }
