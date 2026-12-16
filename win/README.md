@@ -1,4 +1,4 @@
-# Windows tools: run recipes (Framework 13 Pro, Core Ultra X9)
+# Windows tools: run recipes (Core Ultra X7/X9 laptops; tested on the Framework 13 Pro, X9)
 
 | Section | Serves |
 |---|---|
@@ -464,6 +464,41 @@ CPU (into a staging texture; the GPU copies it into the ring); the source adds o
 A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's
 own delay is not included. If the webcam errors or fails to open, `run` ends at once with `end_reason` "webcam failed"
 and the reason on the console (a silent stall does not end it).
+
+## Round 3: the live enhanced camera (vcamctl run --webcam --enhance)
+
+The same install, undo and `vcam` artifact as Stage 0, from a build of the `dev/r3-gpu-port` branch. Reinstall the DLL
+first (`vcam.ps1 undo` then `install`, elevated): its media type now declares BT.709 full range (the webcam's own). `--enhance` runs every
+webcam frame through the engine on the GPU the ring lives on (Vulkan, picked by the D3D11 adapter's LUID) and the NPU,
+and writes the result into the ring as NV12: no CPU copy into a staging texture, no stamp (so `consume` fails its stamp
+check by design; judge the picture in the Camera app). It needs the prerequisites of "Reference fixtures" above: the
+OpenVINO libraries on PATH and the prepared models in `$D\models\prepared`. No frame is saved.
+
+       $env:PATH = "$D\venv-r1\Lib\site-packages\openvino\libs;$env:PATH"     # this shell only
+       .\vcamctl.exe run --webcam --enhance --seconds 120 --out $D\results\vcam3-run.json   # then open the Camera app on "deSpudder probe"
+
+For every day, `serve` keeps the camera there with no time limit (in a normal-user terminal; Ctrl+C, closing it or
+signing out removes the camera cleanly). The webcam and the engine run only while an app streams "deSpudder probe". If
+another app holds the webcam, `serve` joins it in Frame Server sharing mode when that app uses NV12 1080p30 (Windows 11
+24H2+); otherwise apps see a plain grey frame and the webcam is retried every 2 s.
+
+       .\vcamctl.exe serve --enhance
+
+`run` adds `enhance_adapter`, `enhance_frame_median_ms` / `enhance_frame_p95_ms` (wall time from a webcam frame taken in
+the loop to its ring texture written: input pass, pipeline, NV12 pass and copy), `enhance_gpu_submissions_per_frame`
+`enhance_npu_down_at_end`, and for light control `enhance_clip_pct_in_median_p95` / `..._out_...` (share of the luma at
+or above 250, input and output, every 4th pixel of every 4th row) and `enhance_face_y_in_median_p95` / `..._out_...`
+(mean luma over the AE face's core, 0..255, frames with a face). `mftool controls [--device N]` lists, read-only, the
+exposure controls the webcam offers (exposure, backlight compensation, gain, exposure priority, and the extended EV
+compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
+webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
+when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
+(with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
+`chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
+frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
+and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. beforeafter takes the same
+`--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
+artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
 

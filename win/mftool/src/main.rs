@@ -5,6 +5,12 @@
 //!                     MJPG 1920x1080 input
 //!   mftool camprops save|restore <file> [--device N]
 //!                     camera properties (exposure priority, IAMCameraControl, IAMVideoProcAmp) to/from a text file
+//!   mftool controls [--device N]
+//!                     read-only: the exposure-related controls the camera offers (IAMCameraControl and IAMVideoProcAmp
+//!                     ranges, exposure priority, and the extended controls' capability and current flags); sets nothing
+//!   mftool xu [--device N]
+//!                     read-only: the camera's vendor extension units (UVC XU topology nodes, DirectShow): each node,
+//!                     the property sets it answers and, per control 1..31, its length and current bytes (GET only)
 //!   mftool intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]
 //!                     frame arrival intervals of native 1080p30 (H4); camera controls restored on exit.
 //!                     --route dshow measures YUY2 1080p30 through a DirectShow graph (not gated)
@@ -92,9 +98,11 @@ mod win {
                 "decoders" => decoders()?,
                 "intervals" => intervals(args)?,
                 "camprops" => camprops(args)?,
+                "controls" => controls(args)?,
+                "xu" => xu(args)?,
                 "record" => crate::record::record(args)?,
                 _ => {
-                    eprintln!("usage: mftool types | decoders | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
+                    eprintln!("usage: mftool types | decoders | controls [--device N] | xu [--device N] | camprops save|restore <file> [--device N] | record <frames> <out-name> | intervals <seconds> <out.csv> [--device N] [--exposure-priority off|default] [--sharpness0] [--subtype NV12|MJPG] (default NV12) [--route mf|dshow]");
                     std::process::exit(2);
                 }
             }
@@ -744,6 +752,226 @@ mod win {
     const CAM_PROPS: [&str; 7] = ["Pan", "Tilt", "Roll", "Zoom", "Exposure", "Iris", "Focus"];
     const VP_PROPS: [&str; 10] =
         ["Brightness", "Contrast", "Hue", "Saturation", "Sharpness", "Gamma", "ColorEnable", "WhiteBalance", "BacklightCompensation", "Gain"];
+
+    /// Extended camera controls (KSPROPERTY_CAMERACONTROL_EXTENDED_*) that bear on exposure in a backlit or dark scene.
+    const EXT_PROPS: [(&str, KSPROPERTY_CAMERACONTROL_EXTENDED_PROPERTY); 8] = [
+        ("ExposureMode", KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE),
+        ("EvCompensation", KSPROPERTY_CAMERACONTROL_EXTENDED_EVCOMPENSATION),
+        ("Iso", KSPROPERTY_CAMERACONTROL_EXTENDED_ISO),
+        ("RoiConfigCaps", KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_CONFIGCAPS),
+        ("RoiIspControl", KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL),
+        ("VideoHdr", KSPROPERTY_CAMERACONTROL_EXTENDED_VIDEOHDR),
+        ("FaceDetection", KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION),
+        ("BackgroundSegmentation", KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION),
+    ];
+
+    /// `mftool controls [--device N]`: lists, changes nothing. Ranges as min..max step default (caps flags: 1 auto,
+    /// 2 manual); extended controls as capability and current flags (KSCAMERA_EXTENDEDPROP_*), then the payload's
+    /// 32-bit words after its 32-byte header (EV compensation: mode, min, max, value, step in its units).
+    /// One KSP_NODE property request on `ks` (TOPOLOGY flag added): `Ok(bytes)` on success, `Err((hr, bytes))` with the
+    /// length the driver asked for on a size query.
+    unsafe fn ks_node(ks: &IKsControl, set: GUID, id: u32, flags: u32, node: u32, buf: &mut [u8]) -> std::result::Result<usize, (HRESULT, u32)> {
+        let mut p = KSP_NODE::default();
+        p.Property.Anonymous.Anonymous = KSIDENTIFIER_0_0 { Set: set, Id: id, Flags: flags | KSPROPERTY_TYPE_TOPOLOGY };
+        p.NodeId = node;
+        let mut ret = 0u32;
+        let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut c_void };
+        match unsafe { ks.KsProperty(&p.Property, size_of::<KSP_NODE>() as u32, ptr, buf.len() as u32, &mut ret) } {
+            Ok(()) => Ok(ret as usize),
+            Err(e) => Err((e.code(), ret)),
+        }
+    }
+
+    /// Read-only listing of the extension units (KSNODETYPE_DEV_SPECIFIC nodes) of the DirectShow capture filter.
+    /// Only GET, size and set-support queries are sent: nothing on the camera changes.
+    unsafe fn xu(args: &[String]) -> Result<()> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IBindCtx, IEnumMoniker, IMoniker};
+        let dev_n = match args {
+            [] => 0usize,
+            [f, n] if f == "--device" => n.parse().unwrap_or_else(|_| std::process::exit(2)),
+            _ => {
+                eprintln!("usage: mftool xu [--device N]");
+                std::process::exit(2);
+            }
+        };
+        // Microsoft's UVC 1.5 extension unit, whose controls are documented (uvc-extensions-1-5).
+        const MSXU: GUID = GUID::from_u128(0x0F3F95DC_2632_4C4E_92C9_A04782F43BC8);
+        unsafe {
+            let devenum: ICreateDevEnum = CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)?;
+            let mut en: Option<IEnumMoniker> = None;
+            devenum.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut en, 0)?;
+            let mut mon = None;
+            if let Some(en) = en {
+                for _ in 0..=dev_n {
+                    let mut m = [None];
+                    if en.Next(&mut m, None).is_err() || m[0].is_none() {
+                        mon = None;
+                        break;
+                    }
+                    mon = m[0].take();
+                }
+            }
+            let Some(mon) = mon else {
+                eprintln!("no DirectShow capture device {dev_n}");
+                std::process::exit(1);
+            };
+            let filter: IBaseFilter = mon.BindToObject(None::<&IBindCtx>, None::<&IMoniker>)?;
+            let topo: IKsTopologyInfo = filter.cast()?;
+            let ks: IKsControl = filter.cast()?;
+            let n = topo.NumNodes()?;
+            println!("DirectShow device {dev_n}: {n} topology nodes");
+            for node in 0..n {
+                let ty = topo.get_NodeType(node)?;
+                let mut name = [0u16; 256];
+                let mut len = 0u32;
+                let _ = topo.get_NodeName(node, Some(PWSTR(name.as_mut_ptr())), name.len() as u32, &mut len);
+                let end = name.iter().position(|&c| c == 0).unwrap_or(0);
+                let xu = ty == KSNODETYPE_DEV_SPECIFIC;
+                println!("node {node}: type {ty:?}{} name \"{}\"", if xu { " (extension unit)" } else { "" }, String::from_utf16_lossy(&name[..end]));
+                if !xu {
+                    continue;
+                }
+                // The sets the node answers: SETSUPPORT on GUID_NULL lists them (size query first).
+                let mut sets: Vec<GUID> = Vec::new();
+                match ks_node(&ks, GUID::zeroed(), 0, KSPROPERTY_TYPE_SETSUPPORT, node, &mut []) {
+                    Err((_, need)) if need > 0 => {
+                        let mut b = vec![0u8; need as usize];
+                        if let Ok(got) = ks_node(&ks, GUID::zeroed(), 0, KSPROPERTY_TYPE_SETSUPPORT, node, &mut b) {
+                            sets = b[..got].chunks_exact(16).map(|c| GUID::from_u128(u128::from_be_bytes(guid_be(c)))).collect();
+                        }
+                    }
+                    r => println!("  set list not offered ({r:?})"),
+                }
+                if !sets.contains(&MSXU) {
+                    sets.push(MSXU); // probe Microsoft's XU even when the list is missing
+                }
+                for set in sets {
+                    let mut found = 0;
+                    for id in 1..32u32 {
+                        let need = match ks_node(&ks, set, id, KSPROPERTY_TYPE_GET, node, &mut []) {
+                            Ok(n) => n as u32,
+                            Err((_, need)) => need,
+                        };
+                        if need == 0 {
+                            continue;
+                        }
+                        found += 1;
+                        let mut b = vec![0u8; need as usize];
+                        match ks_node(&ks, set, id, KSPROPERTY_TYPE_GET, node, &mut b) {
+                            Ok(got) => println!("  set {set:?} control {id}: {need} bytes, now {}", hex(&b[..got])),
+                            Err((hr, _)) => println!("  set {set:?} control {id}: {need} bytes, GET failed {hr:?}"),
+                        }
+                    }
+                    if found == 0 {
+                        println!("  set {set:?}: no readable controls");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A GUID's 16 wire bytes (Data1..3 little-endian) in the big-endian order `GUID::from_u128` takes.
+    fn guid_be(c: &[u8]) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&[c[3], c[2], c[1], c[0]]);
+        b[4..6].copy_from_slice(&[c[5], c[4]]);
+        b[6..8].copy_from_slice(&[c[7], c[6]]);
+        b[8..].copy_from_slice(&c[8..16]);
+        b
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    }
+
+    unsafe fn controls(args: &[String]) -> Result<()> {
+        let dev_n = match args {
+            [] => 0usize,
+            [f, n] if f == "--device" => n.parse().unwrap_or_else(|_| std::process::exit(2)),
+            _ => {
+                eprintln!("usage: mftool controls [--device N]");
+                std::process::exit(2);
+            }
+        };
+        unsafe {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.unwrap();
+            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+            MFEnumDeviceSources(&attrs, &mut p, &mut n)?;
+            let devs = activates(p, n);
+            let Some(dev) = devs.get(dev_n) else {
+                eprintln!("no capture device {dev_n} ({} found)", devs.len());
+                std::process::exit(1);
+            };
+            println!("device {dev_n}: {}", string(dev, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME));
+            let src: IMFMediaSource = dev.ActivateObject()?;
+            let range = |name: &str, kind: &str, get: &dyn Fn(&mut [i32; 7]) -> bool| {
+                let mut r = [0i32; 7]; // min max step default caps value flags
+                if get(&mut r) {
+                    println!("{kind} {name}: {}..{} step {} default {} caps {} | now {} flags {}", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+                } else {
+                    println!("{kind} {name}: not offered");
+                }
+            };
+            let cam: Option<IAMCameraControl> = src.cast().ok();
+            let vp: Option<IAMVideoProcAmp> = src.cast().ok();
+            for (i, name) in CAM_PROPS.iter().enumerate().filter(|(_, n)| matches!(**n, "Exposure" | "Iris")) {
+                range(name, "camera", &|r| {
+                    cam.as_ref().is_some_and(|c| {
+                        let [a, b, c2, d, e, v, f] = r;
+                        c.GetRange(i as i32, a, b, c2, d, e).is_ok() && c.Get(i as i32, v, f).is_ok()
+                    })
+                });
+            }
+            for (i, name) in VP_PROPS.iter().enumerate().filter(|(_, n)| matches!(**n, "Brightness" | "Contrast" | "Gamma" | "BacklightCompensation" | "Gain")) {
+                range(name, "videoproc", &|r| {
+                    vp.as_ref().is_some_and(|c| {
+                        let [a, b, c2, d, e, v, f] = r;
+                        c.GetRange(i as i32, a, b, c2, d, e).is_ok() && c.Get(i as i32, v, f).is_ok()
+                    })
+                });
+            }
+            match src.cast::<IKsControl>().ok().map(|ks| ks_prio(&ks, None)) {
+                Some(Ok((v, f))) => println!("ks ExposurePriority: now {v} flags {f}"),
+                _ => println!("ks ExposurePriority: not offered"),
+            }
+            let ext: Option<IMFExtendedCameraController> =
+                src.cast::<IMFGetService>().ok().and_then(|g| g.GetService(&GUID::zeroed()).ok());
+            let Some(ext) = ext else {
+                println!("extended controls: no IMFExtendedCameraController on this source");
+                let _ = src.Shutdown();
+                return Ok(());
+            };
+            for (name, id) in EXT_PROPS {
+                // Filter-level first (the whole source), then the first stream (pin-level controls).
+                let got = [(MF_CAPTURE_ENGINE_MEDIASOURCE.0, "source"), (0, "stream 0")]
+                    .into_iter()
+                    .find_map(|(at, w)| ext.GetExtendedCameraControl(at, id.0 as u32).ok().map(|c| (c, w)));
+                let Some((c, at)) = got else {
+                    println!("extended {name}: not offered");
+                    continue;
+                };
+                let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+                let words = if c.LockPayload(&mut ptr, &mut len).is_ok() {
+                    let w: Vec<i32> = (32..len as usize)
+                        .step_by(4)
+                        .take(8)
+                        .map(|o| i32::from_le_bytes(std::slice::from_raw_parts(ptr.add(o), 4).try_into().unwrap()))
+                        .collect();
+                    let _ = c.UnlockPayload();
+                    format!("payload {len} bytes {w:?}")
+                } else {
+                    "no payload".into()
+                };
+                println!("extended {name} ({at}): capability {:#x} flags now {:#x} {words}", c.GetCapabilities(), c.GetFlags());
+            }
+            let _ = src.Shutdown();
+            Ok(())
+        }
+    }
 
     /// `mftool camprops save|restore <file> [--device N]`: every camera property the driver exposes, as text lines
     /// "<kind> <name> <value> <flags>" (kind: ks, camera, videoproc). restore sets back only the lines in the file.

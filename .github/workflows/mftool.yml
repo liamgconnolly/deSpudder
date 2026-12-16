@@ -3,7 +3,7 @@
 name: mftool
 on:
   push:
-    paths: ["win/**", ".github/workflows/mftool.yml"]  # every win/ commit gets a build, so built_from == HEAD
+    paths: ["win/**", "engine/**", ".github/workflows/mftool.yml"]  # every win/ commit gets a build, so built_from == HEAD; vcamctl links the engine
   workflow_dispatch:
 jobs:
   build:
@@ -16,6 +16,17 @@ jobs:
         working-directory: win/${{ matrix.tool }}
     steps:
       - uses: actions/checkout@v4
+      # glslc (shaderc) for the engine's shaders: vcamctl --enhance links the engine crates
+      - if: matrix.tool == 'vcam'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: shaderc
+          create-args: shaderc
+          condarc: |
+            channels: [conda-forge]
+      - if: matrix.tool == 'vcam'
+        run: echo "$env:MAMBA_ROOT_PREFIX\envs\shaderc\Library\bin" >> $env:GITHUB_PATH
+        shell: pwsh
       # rustup 1.28+ no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).
       - run: if (Test-Path rust-toolchain.toml) { rustup toolchain install }
         shell: pwsh

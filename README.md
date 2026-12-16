@@ -1,16 +1,17 @@
 <div align="center">
 
-<img src="docs/logo.svg" width="160" alt="deSpudder logo: a floating white glove pulling a pixel-art potato out of a webcam">
+<img src="docs/logo.png" width="280" alt="deSpudder logo: a white glove pulling a pixel-art potato out of a webcam">
 
 # deSpudder
 
 **Taking the potato out of your webcam.**
 
-A better-looking webcam for the Framework Laptop 13 Pro, powered by its Intel NPU and Arc GPU.
+A better-looking webcam for Intel Core Ultra X7/X9 (Panther Lake) laptops, powered by the Intel NPU and Arc GPU.
 
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 ![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078d4)
-![Hardware: Framework 13 Pro, Core Ultra X7/X9](https://img.shields.io/badge/hardware-Framework%2013%20Pro%20%C2%B7%20Core%20Ultra%20X7%2FX9-555)
+![Hardware: Intel Core Ultra X7/X9 (Panther Lake)](https://img.shields.io/badge/hardware-Core%20Ultra%20X7%2FX9%20(Panther%20Lake)-555)
+![Tested on: Framework Laptop 13 Pro](https://img.shields.io/badge/tested%20on-Framework%20Laptop%2013%20Pro-555)
 ![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-orange)
 [![Windows tools build](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml/badge.svg)](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml)
 
@@ -20,9 +21,12 @@ A better-looking webcam for the Framework Laptop 13 Pro, powered by its Intel NP
 
 </div>
 
-deSpudder makes the built-in webcam of the **Framework Laptop 13 Pro (Intel Core Ultra X7/X9, Panther Lake)** look
-better and closer to real life, in every video-call app, while adding as little power draw as it can. It is a fork of
+deSpudder makes the built-in webcam of **Intel Core Ultra X7/X9 (Panther Lake) laptops** look better and closer to
+real life, in every video-call app, while adding as little power draw as it can. It is a fork of
 [ClearVideo](https://github.com/LLJY/clearvideo), rebuilt for Intel hardware and Windows.
+
+It is written for any laptop with a Panther Lake X7/X9 chip, its NPU and its Arc GPU, but it has only been tested on
+one: the **Framework Laptop 13 Pro**. Other Panther Lake laptops should work and are untested.
 
 It sits between the webcam and your apps. The picture is cleaned up on the laptop's own Intel NPU and Arc GPU and
 shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser can select. Nothing leaves the laptop.
@@ -79,8 +83,8 @@ features that are switched off cost nothing.
 
 ## Principles
 
-- **Real hardware only.** Every claim about speed, power, latency or image quality comes from a run on the target
-  laptop with its real webcam. This page quotes no numbers.
+- **Real hardware only.** Every claim about speed, power, latency or image quality comes from a run on a real
+  laptop (so far the Framework Laptop 13 Pro) with its real webcam. This page quotes no numbers.
 - **Low power first.** Minimal added power draw is a top goal. Where power and raw speed conflict, the lower-power
   design wins.
 - **Natural fidelity.** The goal is a faithful, natural picture of the whole scene. Fixing lighting is in scope;

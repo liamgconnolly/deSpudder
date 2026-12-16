@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// LocalTone step 4: (A, B) upsampled as cv2 INTER_LINEAR (half-pixel centres; a coordinate below 0 or at/after the last
+// texel takes that edge texel), base = A L + B, and each pixel's linear RGB times 2^(-s d), clipped, back to sRGB, with
+// d = max(base - hi, 0) + min(base - lo, 0) (hi = lo = m: d = base - m).
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, rg32f) uniform readonly image2D ab;
+layout(binding = 2, rgba16f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P { int w; int h; int lw; int lh; float s; float hi; float lo; } pc;
+
+// cv2 INTER_LINEAR's source index and weight along one axis of an 8x upscale.
+void axis(int x, int n, out int x0, out float f) {
+    float fx = (float(x) + 0.5) * 0.125 - 0.5;
+    x0 = int(floor(fx));
+    f = fx - float(x0);
+    if (x0 < 0) { x0 = 0; f = 0.0; }
+    if (x0 >= n - 1) { x0 = n - 1; f = 0.0; }
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    int x0, y0;
+    float fx, fy;
+    axis(p.x, pc.lw, x0, fx);
+    axis(p.y, pc.lh, y0, fy);
+    int x1 = min(x0 + 1, pc.lw - 1), y1 = min(y0 + 1, pc.lh - 1);
+    vec2 t = mix(imageLoad(ab, ivec2(x0, y0)).rg, imageLoad(ab, ivec2(x1, y0)).rg, fx);
+    vec2 u = mix(imageLoad(ab, ivec2(x0, y1)).rg, imageLoad(ab, ivec2(x1, y1)).rg, fx);
+    vec2 c = mix(t, u, fy);
+    vec3 lin = to_lin(imageLoad(src, p).rgb);
+    float L = log2(max(dot(lin, LUMA), 1.0 / 4096.0));
+    float base = c.x * L + c.y;
+    float gain = exp2(-pc.s * (max(base - pc.hi, 0.0) + min(base - pc.lo, 0.0)));
+    imageStore(dst, p, px16(to_srgb(lin * gain)));
+}

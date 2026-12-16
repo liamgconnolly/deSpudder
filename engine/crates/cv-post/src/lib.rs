@@ -29,6 +29,7 @@
 
 mod background;
 mod compositor;
+mod local_tone;
 mod opencv;
 mod reactions;
 mod sharpen;
@@ -44,6 +45,7 @@ mod shaders {
 
 pub use background::{BLUR_STEPS, Background, Fill, MASK_H, MASK_W, Mask};
 pub use compositor::{BLUR_SIGMA, Compositor, CompositorTimings, EDGE_MAX_RADIUS, HOLD_NS, LO_H, LO_W};
+pub use local_tone::LocalTone;
 pub use reactions::{REACTION_DURATION_S, REACTION_SLOTS, Reaction, ReactionKind};
 pub use sharpen::Sharpen;
 pub use svdlut::SvdlutApply;

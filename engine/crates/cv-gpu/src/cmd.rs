@@ -2,6 +2,7 @@
 
 use crate::gpu::{Dev, Gpu, MAX_TIMESTAMPS, Slot};
 use crate::resources::{Bind, Buffer, BufferInner, Image, ImageInner, Pipeline, PipelineInner, Res, color_range};
+use crate::ring::{ExtInner, ExtNv12};
 use anyhow::{Result, bail, ensure};
 use ash::vk;
 use std::fmt;
@@ -17,6 +18,7 @@ pub(crate) enum Keep {
     Image(Arc<ImageInner>),
     Buffer(Arc<BufferInner>),
     Pipeline(Arc<PipelineInner>),
+    Ext(Arc<ExtInner>),
 }
 
 /// A descriptor as the dispatch needs it.
@@ -39,6 +41,8 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Cmd<'a> {
     pub(crate) dev: Arc<Dev>,
     slot: Option<Slot>,
+    /// A shared texture's memory whose keyed mutex the submission takes (key 0) and returns (key 0).
+    keyed: Option<vk::DeviceMemory>,
     _buffers: PhantomData<&'a Buffer>,
 }
 
@@ -87,7 +91,7 @@ impl Gpu {
             recycle(dev, slot);
             return Err(e.into());
         }
-        Ok(Cmd { dev: dev.clone(), slot: Some(slot), _buffers: PhantomData })
+        Ok(Cmd { dev: dev.clone(), slot: Some(slot), keyed: None, _buffers: PhantomData })
     }
 }
 
@@ -310,6 +314,68 @@ impl<'a> Cmd<'a> {
         );
     }
 
+    /// Fill the shared NV12 texture from `src` (tight Y plane, then tight interleaved CbCr): acquired from and
+    /// released to the external (D3D11) queue family around the copy, as win/vkprobe v2 case A. If the texture has a
+    /// keyed mutex the submission holds it (key 0 in and out, vkprobe case D's mechanism); at most one per submission.
+    pub(crate) fn copy_buffer_to_nv12(&mut self, src: &'a Buffer, dst: &ExtNv12) {
+        let i = &*dst.inner;
+        assert!(Arc::ptr_eq(&i.dev, &self.dev), "copy_buffer_to_nv12: the texture was imported on another Gpu");
+        let (w, h) = (i.w as u64, i.h as u64);
+        assert!(src.size() as u64 >= w * h * 3 / 2, "copy_buffer_to_nv12: buffer of {} bytes for {w}x{h}", src.size());
+        if dst.keyed {
+            assert!(self.keyed.is_none(), "copy_buffer_to_nv12: one keyed texture per submission");
+            self.keyed = Some(i.mem);
+        }
+        self.slot().keep.push(Keep::Ext(dst.inner.clone()));
+        self.slot().keep.push(Keep::Buffer(src.inner.clone()));
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        self.memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER | transfer,
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+            transfer,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        let planes = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::PLANE_0 | vk::ImageAspectFlags::PLANE_1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let (ext, me) = (vk::QUEUE_FAMILY_EXTERNAL, self.dev.qfam);
+        let own = |from: (vk::ImageLayout, u32), to: (vk::ImageLayout, u32)| {
+            [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .old_layout(from.0)
+                .new_layout(to.0)
+                .src_queue_family_index(from.1)
+                .dst_queue_family_index(to.1)
+                .image(i.image)
+                .subresource_range(planes)]
+        };
+        let region = |aspect, offset, pw: u64, ph: u64| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                .image_extent(vk::Extent3D { width: pw as u32, height: ph as u32, depth: 1 })
+        };
+        let regions = [
+            region(vk::ImageAspectFlags::PLANE_0, 0, w, h),
+            region(vk::ImageAspectFlags::PLANE_1, w * h, w / 2, h / 2),
+        ];
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let (cb, d) = (self.cb(), &self.dev.device);
+        // SAFETY: recording; the buffer is large enough (asserted); the image's whole content is rewritten.
+        unsafe {
+            let acquire = own((vk::ImageLayout::GENERAL, ext), (vk::ImageLayout::TRANSFER_DST_OPTIMAL, me));
+            d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[], &[], &acquire);
+            d.cmd_copy_buffer_to_image(cb, src.inner.buf, i.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
+            let release = own((vk::ImageLayout::TRANSFER_DST_OPTIMAL, me), (vk::ImageLayout::GENERAL, ext));
+            d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[], &[], &release);
+        }
+    }
+
     /// Record a timestamp after all previous work; `submit_wait` reports it in ms since the first one.
     pub fn timestamp(&mut self, label: &'static str) {
         let (cb, qp, n) = {
@@ -362,7 +428,20 @@ impl<'a> Cmd<'a> {
             );
             dev.device.end_command_buffer(slot.cb).and_then(|()| {
                 let cbs = [slot.cb];
-                let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                // A keyed texture: the queue waits (up to 1 s) for key 0, and releases it to key 0 when done.
+                let mems: Vec<_> = self.keyed.into_iter().collect();
+                let (keys, timeouts) = ([0u64; 1], [1000u32; 1]);
+                let n = mems.len();
+                let mut km = vk::Win32KeyedMutexAcquireReleaseInfoKHR::default()
+                    .acquire_syncs(&mems)
+                    .acquire_keys(&keys[..n])
+                    .acquire_timeouts(&timeouts[..n])
+                    .release_syncs(&mems)
+                    .release_keys(&keys[..n]);
+                let mut submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                if n > 0 {
+                    submit[0] = submit[0].push_next(&mut km);
+                }
                 let q = dev.queue.lock().unwrap();
                 dev.device.queue_submit(*q, &submit, slot.fence)
             })

@@ -780,6 +780,10 @@ impl MediaStream {
             t.SetUINT32(&MF_MT_DEFAULT_STRIDE, W)?;
             t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+            // What the engine's NV12 pass writes (cv-gpu Nv12Out, Nv12Format::BT709_FULL), and what the laptop's webcam
+            // reports for its own NV12, so a passthrough run is labelled right too; unset, apps guess.
+            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
             t.SetUINT32(&MF_MT_AVG_BITRATE, W * H * 3 / 2 * 8 * 30)?;
             let descriptor = MFCreateStreamDescriptor(0, &[Some(t.clone())])?;
             descriptor.GetMediaTypeHandler()?.SetCurrentMediaType(&t)?;

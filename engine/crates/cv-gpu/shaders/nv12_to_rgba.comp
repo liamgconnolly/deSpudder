@@ -1,0 +1,69 @@
+#version 450
+// Raw NV12 camera frame (Y plane, then interleaved UV at half size; tight rows) -> Rgba16f working image on the 8-bit
+// grid (k/255), alpha 1. Bit-exact with win/benchwin.py nv12_to_rgb, the reference's conversion:
+// - chroma upsampled 2x as cv2.resize INTER_LINEAR on u8 does it (centred siting, 11-bit weights, its SIMD vertical
+//   pass: ((S0 >> 4) * b0 >> 16) + ((S1 >> 4) * b1 >> 16) + 2 >> 2, edge rows and columns clamped with their weights kept);
+// - then float32 in numpy's order: y = (Y - 16) * 255/219, u, v = (C - 128) * 255/224 (full range: no offset or scale),
+//   r = y + cr v, b = y + cb u, g = (y - kr r - kb b) / kg, out = trunc(clip(x, 0, 255) + 0.5) / 255.
+// The constants come in as f32 already rounded as numpy rounds them.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) readonly buffer Src { uint words[]; } src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint full;   // 1: full range (0-255), 0: studio range (16-235 / 16-240)
+    float ys;    // 255/219 (studio) or 1
+    float cs;    // 255/224 (studio) or 1
+    float cr;    // 2 (1 - kr)
+    float cb;    // 2 (1 - kb)
+    float kr;
+    float kb;
+    float kg;    // 1 - kr - kb
+} pc;
+
+uint byte_at(uint i) {
+    return (src.words[i >> 2] >> ((i & 3u) * 8u)) & 255u;
+}
+
+// One axis of the 2x upsample: the two source taps (clamped) and their 11-bit weights.
+void taps(uint d, uint n, out uint i0, out uint i1, out int w0, out int w1) {
+    int j = (int(d) - 1) >> 1;            // floor((d + 0.5) / 2 - 0.5)
+    int k = (d & 1u) == 0u ? 3 : 1;       // weight of tap j + 1, out of 4: 0.75 for even d, 0.25 for odd
+    i0 = uint(clamp(j, 0, int(n) - 1));
+    i1 = uint(clamp(j + 1, 0, int(n) - 1));
+    w0 = (4 - k) * 512;
+    w1 = k * 512;
+}
+
+int chroma(uint x, uint y, uint c) {
+    uint cw = pc.w / 2u, ch = pc.h / 2u, base = pc.w * pc.h + c;
+    uint x0, x1, y0, y1;
+    int a0, a1, b0, b1;
+    taps(x, cw, x0, x1, a0, a1);
+    taps(y, ch, y0, y1, b0, b1);
+    int s0 = int(byte_at(base + y0 * pc.w + x0 * 2u)) * a0 + int(byte_at(base + y0 * pc.w + x1 * 2u)) * a1;
+    int s1 = int(byte_at(base + y1 * pc.w + x0 * 2u)) * a0 + int(byte_at(base + y1 * pc.w + x1 * 2u)) * a1;
+    return ((((s0 >> 4) * b0) >> 16) + (((s1 >> 4) * b1) >> 16) + 2) >> 2;
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    precise float y = float(byte_at(p.y * pc.w + p.x));
+    precise float u = float(chroma(p.x, p.y, 0u)) - 128.0;
+    precise float v = float(chroma(p.x, p.y, 1u)) - 128.0;
+    if (pc.full == 0u) y = y - 16.0;
+    y = y * pc.ys;
+    u = u * pc.cs;
+    v = v * pc.cs;
+    precise float r = y + pc.cr * v;
+    precise float b = y + pc.cb * u;
+    precise float t = pc.kr * r;
+    precise float g = (y - t - pc.kb * b) / pc.kg;
+    vec3 o = floor(clamp(vec3(r, g, b), 0.0, 255.0) + 0.5) / 255.0;
+    imageStore(dst, ivec2(p), vec4(o, 1.0));
+}

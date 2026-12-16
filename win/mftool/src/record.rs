@@ -80,8 +80,10 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
         let range = native.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).map(|v| v as i64).unwrap_or(-1);
         let matrix = native.GetUINT32(&MF_MT_YUV_MATRIX).map(|v| v as i64).unwrap_or(-1);
         let stride = native.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32 as i64).unwrap_or(0);
+        // MFVideoChromaSubsampling flags (-1: not reported); bench's conversion assumes centred chroma
+        let siting = native.GetUINT32(&MF_MT_VIDEO_CHROMA_SITING).map(|v| v as i64).unwrap_or(-1);
         let frame_bytes = 1920 * 1080 * 3 / 2;
-        println!("media type: native {k}, {want} 1920x1080 @ 30 fps; nominal range {range}, YUV matrix {matrix}, stride {stride}");
+        println!("media type: native {k}, {want} 1920x1080 @ 30 fps; nominal range {range}, YUV matrix {matrix}, stride {stride}, chroma siting {siting}");
 
         let raw_path = dir.join(format!("{name}.nv12"));
         let mut out = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&raw_path).map_err(io)?);
@@ -150,7 +152,7 @@ pub unsafe fn record(args: &[String]) -> Result<()> {
         let ns = |q: i64| ((q - t0) as i128 * 1_000_000_000 / freq as i128) as i64;
         let mut js = format!(
             "{{\"width\": 1920, \"height\": 1080, \"subtype\": \"{want}\", \"frame_bytes\": {frame_bytes}, \"frames\": {}, \
-             \"null_samples\": {ticks}, \"nominal_range\": {range}, \"yuv_matrix\": {matrix}, \"default_stride\": {stride}, \"qpc_ns\": [",
+             \"null_samples\": {ticks}, \"nominal_range\": {range}, \"yuv_matrix\": {matrix}, \"chroma_siting\": {siting}, \"default_stride\": {stride}, \"qpc_ns\": [",
             qpc.len()
         );
         js.push_str(&qpc.iter().map(|&q| ns(q).to_string()).collect::<Vec<_>>().join(","));

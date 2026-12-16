@@ -10,6 +10,21 @@
 //!       are not this probe), passed through unchanged. The webcam runs only while an app streams the probe camera. The
 //!       sample time stamp is still drawn along the top edge so `consume` can check it; --clean leaves it out (then
 //!       `consume` fails its stamp check by design). Frames go only to the camera's shared ring: nothing is saved.
+//!   vcamctl run --webcam --enhance ...  (Round 3)
+//!       The webcam's frames through the engine (clearvideo `Pipeline`, nets on the NPU, image work on the GPU the
+//!       ring's textures live on) into the ring as BT.709 full-range NV12 (what the media type declares); no stamp.
+//!       Needs the OpenVINO libraries on PATH and the prepared models (win/README.md, "Reference fixtures"). Reports
+//!       the engine's wall ms per frame (webcam frame in, ring texture written) beside the run's other counts.
+//!   vcamctl serve [--enhance] [--device N] [--out serve.json]
+//!       Always on: `run --webcam --clean [--enhance]` with no time limit. The camera stays registered and listed; the
+//!       webcam (and with --enhance the engine) runs only while an app streams it. If the webcam is busy (another app
+//!       controls it) it is opened in Frame Server sharing mode when that app uses NV12 1080p30, else the app sees a
+//!       plain grey frame and the webcam is retried every 2 s. Ends on Ctrl+C, closing the console or signing out.
+//!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
+//!       session and puts the old value back when the session ends.
+//!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
+//!       bright window down and a dark room up, keeping detail and colour. Off by default. `--tone-mid` keeps the
+//!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -49,6 +64,7 @@ mod win {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::Media::DirectShow::{IAMVideoProcAmp, VideoProcAmp_BacklightCompensation, VideoProcAmp_Flags_Manual};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Memory::*;
@@ -73,7 +89,22 @@ mod win {
         }
         let out: Option<String> = arg(&args, "--out")?;
         let (json, code) = match args.first().map(String::as_str) {
+            Some("run") | Some("serve") if arg::<i32>(&args, "--backlight")?.is_some_and(|b| b < 0) => {
+                return Err("--backlight takes a value of 0 or more (the webcam's range: mftool controls)".into());
+            }
+            Some("run") | Some("serve") if arg::<f32>(&args, "--tonemap")?.is_some_and(|s| !(s > 0.0 && s <= 1.0)) => {
+                return Err("--tonemap takes a strength in (0, 1]".into());
+            }
+            Some("run") | Some("serve") if args.iter().any(|a| a == "--tonemap") && !args.iter().any(|a| a == "--enhance") => {
+                return Err("--tonemap is an engine stage: it needs --enhance".into());
+            }
+            Some("run") | Some("serve") if args.iter().any(|a| a == "--tone-mid") && !args.iter().any(|a| a == "--tonemap") => {
+                return Err("--tone-mid goes with --tonemap S".into());
+            }
             Some("run") => {
+                BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
+                TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -91,11 +122,24 @@ mod win {
                         Some(v) => return Err(format!("--own-allocator {v}: expected plain, keyed, nt or nt-nomutex")),
                     },
                 };
-                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam)?, 0)
+                let enhance = has("--enhance");
+                if enhance && webcam.is_none() {
+                    return Err("--enhance processes the webcam's frames: it needs --webcam".into());
+                }
+                (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), own), webcam, enhance, false)?, 0)
+            }
+            // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
+            Some("serve") => {
+                BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
+                TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                let has = |f: &str| args.iter().any(|a| a == f);
+                let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
+                (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -204,8 +248,19 @@ mod win {
     // ------------------------------------------------------------ run (engine side)
 
     static mut QUIT: HANDLE = HANDLE(core::ptr::null_mut());
-    extern "system" fn on_ctrl(_: u32) -> BOOL {
-        unsafe { SetEvent(QUIT).is_ok().into() }
+    /// Set once `run` has removed the camera, so a close or sign-out waits for that before the process is ended.
+    static mut DONE: HANDLE = HANDLE(core::ptr::null_mut());
+    extern "system" fn on_ctrl(kind: u32) -> BOOL {
+        unsafe {
+            let ok = SetEvent(QUIT).is_ok();
+            // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6): Windows ends the process when this
+            // returns, so give the loop up to 4 s to release the webcam and remove the camera.
+            let done = DONE;
+            if kind >= 2 && !done.is_invalid() {
+                let _ = WaitForSingleObject(done, 4000);
+            }
+            ok.into()
+        }
     }
 
     /// What the camera service made for one streaming session, opened by the engine.
@@ -214,6 +269,8 @@ mod win {
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         frame_evt: HANDLE,
         tex: Vec<ID3D11Texture2D>,
+        /// The same textures imported into the engine's Vulkan device (--enhance), by name.
+        ext: Vec<cv_gpu::ExtNv12>,
         ctx: ID3D11DeviceContext,
         /// The source's counters when this engine opened the ring (they run on across a pause/resume or stale close).
         base: [u64; 5],
@@ -222,12 +279,12 @@ mod win {
         fn hdr(&self) -> &Header {
             unsafe { &*(self.view.Value as *const Header) }
         }
-        unsafe fn open(suffix: &str, dev: &ID3D11Device1, ctx: &ID3D11DeviceContext) -> Res<Opened> {
+        unsafe fn open(suffix: &str, dev: &ID3D11Device1, ctx: &ID3D11DeviceContext, gpu: Option<&cv_gpu::Gpu>) -> Res<Opened> {
             unsafe {
                 let n = wide(&name(suffix, "section"));
                 let section = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(n.as_ptr())).map_err(|e| format!("open section: {e}"))?;
                 let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES);
-                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ctx: ctx.clone(), base: [0; 5] };
+                let mut o = Opened { section, view, frame_evt: HANDLE::default(), tex: vec![], ext: vec![], ctx: ctx.clone(), base: [0; 5] };
                 if view.Value.is_null() {
                     return Err("map section failed".into());
                 }
@@ -252,6 +309,9 @@ mod win {
                         .OpenSharedResourceByName(PCWSTR(n.as_ptr()), (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0)
                         .map_err(|e| format!("open texture {i}: {e}"))?;
                     o.tex.push(t);
+                    if let Some(g) = gpu {
+                        o.ext.push(g.import_nv12(W, H, cv_gpu::Shared::Name(&n), true).map_err(|e| format!("import texture {i}: {e:#}"))?);
+                    }
                 }
                 Ok(o)
             }
@@ -261,6 +321,7 @@ mod win {
         fn drop(&mut self) {
             unsafe {
                 // Let go of the textures now, so the source's next session can reuse their names at once.
+                self.ext.clear();
                 self.tex.clear();
                 self.ctx.ClearState();
                 self.ctx.Flush();
@@ -278,11 +339,11 @@ mod win {
 
     /// `webcam`: Some((device, clean)) for Stage A (the real webcam's frames), None for the dummy frames.
     /// `exp`: the GPU-path experiments (--d3d-aware, --own-allocator).
-    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu, exp, webcam).map_err(|e| e.to_string()) }
+    fn run(seconds: Option<f64>, cpu: bool, exp: (bool, u32), webcam: Option<(usize, bool)>, enhance: bool, serve: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, exp, webcam, enhance, serve).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, (d3d_aware, own_alloc): (bool, u32), webcam: Option<(usize, bool)>, enhance: bool, serve: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -304,6 +365,7 @@ mod win {
             let start_evt = mk("start")?;
             let stop_evt = mk("stop")?;
             QUIT = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
+            DONE = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
             let _ = SetConsoleCtrlHandler(Some(on_ctrl), true);
             let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).map_err(|e| e.to_string())?;
 
@@ -329,6 +391,14 @@ mod win {
             let mut staging = None;
             dev.CreateTexture2D(&td, None, Some(&mut staging)).map_err(|e| e.to_string())?;
             let staging = staging.unwrap();
+            // Round 3: the engine on the adapter the ring's textures live on.
+            // Made at the first Start and kept (later sessions start at once); the NPU idles between sessions.
+            let mut engine: Option<Engine> = None;
+            let (hi, lo) = luid(&dev).ok_or("no adapter LUID for the D3D11 device")?;
+            let mut adapter = [0u8; 8];
+            adapter[..4].copy_from_slice(&lo.to_le_bytes());
+            adapter[4..].copy_from_slice(&hi.to_le_bytes());
+            let mut retry_at = Instant::now();
 
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
@@ -399,7 +469,7 @@ mod win {
                     break;
                 }
                 // Not streaming: no frame timer, only a 1 s wake for the deadline.
-                let due = if opened.is_some() && webcam.is_none() { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
+                let due = if opened.is_some() && (webcam.is_none() || cap.is_none()) { -((next - MFGetSystemTime()).max(1)) } else { -10_000_000 };
                 if cap.is_none() {
                     SetWaitableTimer(timer, &due, 0, None, None, false).map_err(|e| e.to_string())?;
                 }
@@ -419,10 +489,14 @@ mod win {
                             && !cap.as_ref().is_some_and(|c| c.alive.load(Ordering::Acquire))
                         {
                             end_capture(&mut cap, &mut cams);
-                            match Capture::start(d) {
+                            match open_webcam(d, serve) {
                                 Ok(c) => {
                                     cam_used = 0;
                                     cap = Some(c);
+                                }
+                                Err(er) if serve => {
+                                    eprintln!("webcam: {er}; showing the busy frame, retrying every 2 s");
+                                    retry_at = Instant::now() + Duration::from_secs(2);
                                 }
                                 Err(er) => {
                                     end_reason = "webcam failed";
@@ -431,7 +505,10 @@ mod win {
                                 }
                             }
                         }
-                        match Opened::open(&suffix, &dev1, &ctx) {
+                        if enhance && webcam.is_some() && engine.is_none() {
+                            engine = Some(Engine::new(adapter).map_err(|e| format!("engine: {e:#}"))?);
+                        }
+                        match Opened::open(&suffix, &dev1, &ctx, engine.as_ref().map(|e| &e.gpu)) {
                             Ok(o) => {
                                 eprintln!("source started streaming (service pid {})", o.hdr().service_pid.load(Ordering::Relaxed));
                                 last_reads = (0, Instant::now());
@@ -456,8 +533,21 @@ mod win {
                         next += FRAME_100NS;
                         if cap.as_ref().is_some_and(|c| !c.alive.load(Ordering::Acquire)) {
                             end_capture(&mut cap, &mut cams); // prints why
-                            end_reason = "webcam failed";
-                            break;
+                            if !serve {
+                                end_reason = "webcam failed";
+                                break;
+                            }
+                            retry_at = Instant::now() + Duration::from_secs(2);
+                        }
+                        // serve: the webcam was busy or lost while an app streams; try it again every 2 s.
+                        if let Some((d, _)) = webcam.filter(|_| serve && cap.is_none() && opened.is_some() && Instant::now() >= retry_at) {
+                            match open_webcam(d, true) {
+                                Ok(c) => {
+                                    cam_used = 0;
+                                    cap = Some(c);
+                                }
+                                Err(_) => retry_at = Instant::now() + Duration::from_secs(2),
+                            }
                         }
                         let Some(o) = opened.as_ref() else { continue };
                         // Liveness: no reads for 2 s means the source is gone without a Stop. A webcam stall offers the
@@ -480,16 +570,20 @@ mod win {
                             // Stage A: the newest webcam frame, once; its time is its arrival here (MF system time).
                             (Some(c), Some((_, clean))) => {
                                 // Take the sample out so the capture thread is never held up by our write.
-                                let (time, smp, spitch) = {
+                                let (time, smp, spitch, yuv) = {
                                     let mut l = c.latest.lock().unwrap_or_else(|p| p.into_inner());
                                     if l.n == cam_used {
                                         continue;
                                     }
                                     superseded += l.n.saturating_sub(cam_used + 1); // arrived, replaced before a write
                                     cam_used = l.n;
-                                    (l.time, l.sample.take(), l.pitch)
+                                    (l.time, l.sample.take(), l.pitch, l.yuv)
                                 };
                                 let Some(smp) = smp else { continue };
+                                if let Some(e) = engine.as_mut() {
+                                    let r = e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}"));
+                                    (time, r)
+                                } else {
                                 let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
                                     copy_sample(&smp.0, spitch, y, pitch)?;
                                     if !clean {
@@ -498,11 +592,16 @@ mod win {
                                     Ok(())
                                 });
                                 (time, r)
+                                }
                             }
                             _ => {
                                 let time = MFGetSystemTime();
                                 (time, write_frame(&ctx, &staging, o, time, |y, pitch| {
-                                    dummy(y, pitch, seq, time);
+                                    if webcam.is_some() {
+                                        busy(y, pitch); // serve: no webcam frame to show
+                                    } else {
+                                        dummy(y, pitch, seq, time);
+                                    }
                                     Ok(())
                                 }))
                             }
@@ -536,13 +635,26 @@ mod win {
                 false
             });
             let _ = cam.Shutdown();
+            let _ = SetEvent(DONE);
             for h in [start_evt, stop_evt, timer, QUIT] {
                 let _ = CloseHandle(h);
             }
             let (med, p95, n) = intervals(&written);
             Ok(vec![
-                ("mode", q("run")),
+                ("mode", q(if serve { "serve" } else { "run" })),
                 ("end_reason", q(end_reason)),
+                ("enhance", enhance.to_string()),
+                ("enhance_adapter", engine.as_ref().map_or("null".into(), |e| q(e.gpu.name()))),
+                ("enhance_tonemap", format!("{}", f32::from_bits(TONEMAP.load(Ordering::Relaxed)))),
+                ("enhance_tone_mid", TONE_MID.load(Ordering::Relaxed).to_string()),
+                ("enhance_frame_median_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.5)))),
+                ("enhance_frame_p95_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.95)))),
+                ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", (e.gpu.submissions() - e.setup_submits.unwrap_or(0)) as f64 / e.ms.len().max(1) as f64))),
+                ("enhance_clip_pct_in_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.clip[0]))),
+                ("enhance_clip_pct_out_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.clip[1]))),
+                ("enhance_face_y_in_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.face_y[0]))),
+                ("enhance_face_y_out_median_p95", engine.as_mut().map_or("null".into(), |e| Engine::spread(&mut e.face_y[1]))),
+                ("enhance_npu_down_at_end", engine.as_ref().map_or("null".into(), |e| e.pipe.npu_down().to_string())),
                 ("wall_s", format!("{:.3}", t0.elapsed().as_secs_f64())),
                 ("session", session.to_string()),
                 ("source_starts", starts.to_string()),
@@ -609,6 +721,25 @@ mod win {
         unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.map_or(0.0, |_| (ft(k) + ft(u)) / wall_s.max(1e-9) * 100.0)
     }
 
+    /// The frame shown while the webcam is busy (another app holds it) or lost: plain dark grey, no captured image.
+    fn busy(y: &mut [u8], pitch: usize) {
+        let h = H as usize;
+        y[..pitch * h].fill(40);
+        y[pitch * h..].fill(128);
+    }
+
+    /// Opens the webcam; `serve` falls back to sharing it with the app that controls it.
+    unsafe fn open_webcam(d: usize, serve: bool) -> Res<Capture> {
+        unsafe {
+            Capture::start(d, false).or_else(|er| {
+                if !serve {
+                    return Err(er);
+                }
+                Capture::start(d, true).map_err(|e2| format!("{er}; in sharing mode: {e2}"))
+            })
+        }
+    }
+
     /// One dummy frame: grey background, a white bar that moves 8 px a frame, the sample time stamped on top, neutral
     /// chroma.
     fn dummy(y: &mut [u8], pitch: usize, seq: u64, time: i64) {
@@ -635,9 +766,7 @@ mod win {
             ctx.Unmap(staging, 0);
             r?;
 
-            let hd = o.hdr();
-            let wseq = hd.write_seq.load(Ordering::Relaxed) + 1;
-            let slot = ((wseq - 1) % RING as u64) as usize; // the slot the source reads for write_seq
+            let (wseq, slot) = next_slot(o);
             let km: IDXGIKeyedMutex = o.tex[slot].cast().map_err(|e| e.to_string())?;
             if !keyed_acquire(&km, 0, 100).map_err(|e| format!("keyed mutex: {e}"))? {
                 return Ok(false);
@@ -645,11 +774,154 @@ mod win {
             ctx.CopyResource(&o.tex[slot], staging);
             ctx.Flush();
             km.ReleaseSync(0).map_err(|e| e.to_string())?;
-            hd.slot_time[slot].store(time, Ordering::Relaxed);
-            hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
-            hd.write_seq.store(wseq, Ordering::Release);
-            SetEvent(o.frame_evt).map_err(|e| e.to_string())?;
+            publish(o, wseq, slot, time)?;
             Ok(true)
+        }
+    }
+
+    /// Over a tight luma plane (every 4th pixel of every 4th row): the share at or above `top` (%), and the mean over
+    /// the middle 60% of `face` ([x, y, w, h], as the face lift's core).
+    fn luma_stats(y: &[u8], top: u8, face: Option<[u32; 4]>) -> (f32, Option<f32>) {
+        let (w, h) = (W as usize, H as usize);
+        let (mut n, mut hi) = (0u32, 0u32);
+        for r in (0..h).step_by(4) {
+            for &v in y[r * w..(r + 1) * w].iter().step_by(4) {
+                n += 1;
+                hi += (v >= top) as u32;
+            }
+        }
+        let mean = face.and_then(|[fx, fy, fw, fh]| {
+            let (x0, y0) = ((fx + fw / 5) as usize, (fy + fh / 5) as usize);
+            let (x1, y1) = (((fx + 4 * fw / 5) as usize).min(w), ((fy + 4 * fh / 5) as usize).min(h));
+            let (mut s, mut c) = (0u64, 0u64);
+            for r in (y0..y1).step_by(2) {
+                for &v in y[r * w + x0..r * w + x1.max(x0)].iter().step_by(2) {
+                    s += v as u64;
+                    c += 1;
+                }
+            }
+            (c > 0).then(|| s as f32 / c as f32)
+        });
+        (hi as f32 * 100.0 / n as f32, mean)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn luma_stats_counts_clip_and_face_core() {
+        let (w, h) = (W as usize, H as usize);
+        let mut y = vec![100u8; w * h];
+        y[..w * h / 4].fill(255); // the top quarter clipped
+        // face 400x400 at (800, 400): its core is (880, 480)..(1120, 720); fill it with 50
+        for r in 480..720 {
+            y[r * w + 880..r * w + 1120].fill(50);
+        }
+        let (clip, face) = luma_stats(&y, 250, Some([800, 400, 400, 400]));
+        assert!((clip - 25.0).abs() < 0.5, "{clip}"); // 68 of the 270 sampled rows
+        assert_eq!(face, Some(50.0));
+        assert_eq!(luma_stats(&y, 250, None).1, None);
+    }
+
+    /// The write_seq of the next frame and the slot the source reads for it.
+    fn next_slot(o: &Opened) -> (u64, usize) {
+        let wseq = o.hdr().write_seq.load(Ordering::Relaxed) + 1;
+        (wseq, ((wseq - 1) % RING as u64) as usize)
+    }
+
+    /// Hands the frame written into `slot` to the source with sample time `time`.
+    unsafe fn publish(o: &Opened, wseq: u64, slot: usize, time: i64) -> Res<()> {
+        let hd = o.hdr();
+        hd.slot_time[slot].store(time, Ordering::Relaxed);
+        hd.slot_seq[slot].store(wseq, Ordering::Relaxed);
+        hd.write_seq.store(wseq, Ordering::Release);
+        unsafe { SetEvent(o.frame_evt) }.map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ the engine (Round 3, --enhance)
+
+    /// The clearvideo pipeline between the webcam and the ring.
+    struct Engine {
+        gpu: cv_gpu::Gpu,
+        pipe: clearvideo::pipeline::Pipeline,
+        /// The input pass for the webcam's reported matrix and range (made at the first frame, remade on a change).
+        input: Option<(cv_gpu::Nv12Format, cv_gpu::Nv12In)>,
+        out: cv_gpu::Nv12Out,
+        /// One tight NV12 frame (the webcam's rows without their padding).
+        frame: Vec<u8>,
+        /// Wall ms per frame, webcam sample in to ring texture written.
+        ms: Vec<f32>,
+        /// GPU submissions before the first frame (setup), left out of the per-frame count.
+        setup_submits: Option<u64>,
+        /// Per frame, for light control (L1): clipped share of the luma (%), input then output, and the mean luma
+        /// (0..255 code values) over the AE face's core, input then output (frames with a face only).
+        clip: [Vec<f32>; 2],
+        face_y: [Vec<f32>; 2],
+    }
+
+    impl Engine {
+        fn new(luid: [u8; 8]) -> anyhow::Result<Engine> {
+            let gpu = cv_gpu::Gpu::on_adapter(luid)?;
+            let mut pipe = clearvideo::pipeline::Pipeline::new(&gpu, true)?;
+            pipe.set_look(&clearvideo::look::Look::default());
+            pipe.set_tonemap(f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
+            eprintln!("engine on {}", gpu.name());
+            Ok(Engine {
+                out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?,
+                pipe,
+                gpu,
+                input: None,
+                frame: vec![0; W as usize * H as usize * 3 / 2],
+                ms: Vec::with_capacity(1 << 16),
+                setup_submits: None,
+                clip: [vec![], vec![]],
+                face_y: [vec![], vec![]],
+            })
+        }
+
+        /// One webcam frame (MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE as `yuv`, 0 when unreported) through the
+        /// pipeline into the next ring slot, then published with sample time `time`.
+        unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
+            let t = Instant::now();
+            self.setup_submits.get_or_insert(self.gpu.submissions());
+            // bench's assumption when MF reports nothing: BT.601 studio range
+            let base = if yuv.0 == MFVideoTransferMatrix_BT709.0 as u32 { cv_gpu::Nv12Format::BT709_STUDIO } else { cv_gpu::Nv12Format::BT601_STUDIO };
+            let fmt = cv_gpu::Nv12Format { full_range: yuv.1 == MFNominalRange_0_255.0 as u32, ..base };
+            if self.input.as_ref().is_none_or(|(f, _)| *f != fmt) {
+                eprintln!("engine: webcam input {fmt:?}");
+                self.input = Some((fmt, cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?));
+            }
+            unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
+            let input = &mut self.input.as_mut().unwrap().1;
+            let img = input.convert(&self.gpu, &self.frame)?;
+            let done = self.pipe.process_image(&self.gpu, img, time as u64 * 100)?;
+            let (wseq, slot) = next_slot(o);
+            self.out.write(&self.gpu, done, &o.ext[slot])?;
+            unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
+            if self.ms.len() < 1_000_000 {
+                self.ms.push(t.elapsed().as_secs_f32() * 1e3);
+                // Highlights clip at 250 in full range, 233 in studio (white is 235).
+                let face = self.pipe.scalars().and_then(|s| s.face);
+                let planes: [(&[u8], u8); 2] = [(&self.frame, if fmt.full_range { 250 } else { 233 }), (self.out.last(), 250)];
+                for (k, (y, top)) in planes.into_iter().enumerate() {
+                    let (clip, mean) = luma_stats(&y[..(W * H) as usize], top, face);
+                    self.clip[k].push(clip);
+                    if let Some(m) = mean {
+                        self.face_y[k].push(m);
+                    }
+                }
+            }
+            Ok(true)
+        }
+
+        /// The median and p95 of `v`, as "median/p95" (null when empty).
+        fn spread(v: &mut [f32]) -> String {
+            v.sort_unstable_by(f32::total_cmp);
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            if v.is_empty() { "null".into() } else { format!("\"{:.2}/{:.2}\"", at(0.5), at(0.95)) }
+        }
+
+        fn quantile(&mut self, q: f64) -> f32 {
+            self.ms.sort_unstable_by(f32::total_cmp);
+            self.ms.get(((self.ms.len() as f64 - 1.0) * q).round().max(0.0) as usize).copied().unwrap_or(f32::NAN)
         }
     }
 
@@ -664,6 +936,8 @@ mod win {
     #[derive(Default)]
     struct Latest {
         sample: Option<SendSample>,
+        /// The native type's MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE (0: not reported).
+        yuv: (u32, u32),
         pitch: usize,
         time: i64,
         n: u64,
@@ -705,7 +979,8 @@ mod win {
     impl Capture {
         /// Opens capture device `dev_n` (counting only cameras that are not this probe) at its native NV12 1920x1080
         /// 30 fps type and starts reading; returns once the type is set, or the reason it could not be.
-        unsafe fn start(dev_n: usize) -> Res<Capture> {
+        /// The webcam in controlling mode, or (`share`) beside another app that controls it.
+        unsafe fn start(dev_n: usize, share: bool) -> Res<Capture> {
             unsafe {
                 let evt = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
                 let latest = Arc::new(Mutex::new(Latest::default()));
@@ -714,7 +989,7 @@ mod win {
                 let (done_tx, done) = mpsc::channel();
                 let (l, s, al, e) = (latest.clone(), stop.clone(), alive.clone(), evt.0 as usize); // HANDLE is not Send
                 std::thread::spawn(move || {
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx)))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture_thread(dev_n, share, &l, &s, HANDLE(e as *mut _), &tx)))
                         .unwrap_or_else(|_| Err("webcam reader panicked".into()));
                     al.store(false, Ordering::Release);
                     let _ = SetEvent(HANDLE(e as *mut _)); // wake the main loop to notice; before the send, which lets the handle close
@@ -805,7 +1080,16 @@ mod win {
         }
     }
 
-    fn capture_thread(dev_n: usize, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
+    /// `--backlight N` (VideoProcAmp BacklightCompensation for our capture sessions); -1 leaves it alone.
+    static BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+    /// `--tonemap S` as f32 bits (0: off).
+    static TONEMAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static TONE_MID: AtomicBool = AtomicBool::new(false);
+
+    /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
+    const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);
+
+    fn capture_thread(dev_n: usize, share: bool, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut a = None;
@@ -838,7 +1122,11 @@ mod win {
                 let _ = ready.send(Err(er.clone()));
                 return Err(er);
             };
-            let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32)> {
+            let opened = (|| -> Res<(IMFMediaSource, IMFSourceReader, u32, (u32, u32))> {
+                if share {
+                    // Frame Server sharing mode (Windows 11 24H2+): runs beside the app that controls the camera, in its type.
+                    dev.SetUINT32(&FRAMESERVER_SHARE_MODE, 1).map_err(|e| format!("share mode: {e}"))?;
+                }
                 let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
                 let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(|e| format!("source reader: {e}"))?;
                 let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -850,6 +1138,10 @@ mod win {
                 };
                 let mut k = 0;
                 let native = loop {
+                    if share {
+                        // A sharing client cannot set the type: it takes the controlling app's.
+                        break reader.GetCurrentMediaType(stream).map_err(|e| format!("shared type: {e}"))?;
+                    }
                     match reader.GetNativeMediaType(stream, k) {
                         Ok(t) if want(&t) => break t,
                         Ok(_) => k += 1,
@@ -859,15 +1151,18 @@ mod win {
                         }
                     }
                 };
-                reader.SetCurrentMediaType(stream, None, &native).map_err(|e| format!("set type: {e}"))?;
+                if !share {
+                    reader.SetCurrentMediaType(stream, None, &native).map_err(|e| format!("set type: {e}"))?;
+                }
                 // The delivered type must be the native one: no converter in between.
                 if !reader.GetCurrentMediaType(stream).is_ok_and(|t| want(&t)) {
                     let _ = src.Shutdown();
                     return Err("delivered type is not the native NV12 1920x1080 30 fps".into());
                 }
-                Ok((src, reader, stream))
+                let yuv = (native.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0), native.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0));
+                Ok((src, reader, stream, yuv))
             })();
-            let (src, reader, stream) = match opened {
+            let (src, reader, stream, yuv) = match opened {
                 Ok(x) => x,
                 Err(er) => {
                     let _ = dev.ShutdownObject();
@@ -875,6 +1170,22 @@ mod win {
                     return Err(er);
                 }
             };
+            latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
+            // --backlight N: the webcam's backlight compensation for this capture session; the old value goes back below.
+            let backlight = BACKLIGHT.load(Ordering::Relaxed);
+            let vp: Option<IAMVideoProcAmp> = (backlight >= 0).then(|| src.cast().ok()).flatten();
+            let old_backlight = vp.as_ref().and_then(|vp| {
+                let (mut v, mut f) = (0, 0);
+                vp.Get(VideoProcAmp_BacklightCompensation.0, &mut v, &mut f).ok()?;
+                match vp.Set(VideoProcAmp_BacklightCompensation.0, backlight, VideoProcAmp_Flags_Manual.0) {
+                    Ok(()) => eprintln!("webcam: backlight compensation {v} -> {backlight} for this session"),
+                    Err(e) => eprintln!("webcam: backlight compensation not set: {e}"),
+                }
+                Some((v, f))
+            });
+            if backlight >= 0 && vp.is_none() {
+                eprintln!("webcam: no backlight compensation control (IAMVideoProcAmp) on this source");
+            }
             let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
             let r = (|| -> Res<u64> {
@@ -927,6 +1238,12 @@ mod win {
                 }
                 Ok(got)
             })();
+            if let (Some(vp), Some((v, f))) = (&vp, old_backlight) {
+                match vp.Set(VideoProcAmp_BacklightCompensation.0, v, f) {
+                    Ok(()) => eprintln!("webcam: backlight compensation restored to {v}"),
+                    Err(e) => eprintln!("webcam: backlight compensation NOT restored to {v} ({e}): mftool camprops restore"),
+                }
+            }
             let _ = src.Shutdown();
             let _ = dev.ShutdownObject();
             r
