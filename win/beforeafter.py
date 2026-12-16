@@ -3,9 +3,10 @@ shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_ma
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N]
-        [--model c|a|b|fivek] [--strength S] [--neutral]
+        [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
-Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
+Writes only to its own folder <data>\\results\\private\\<tag> (never committed, uploaded or shared; the tag is the take,
+the extra version's suffix, -blur, -only for --variant-only and the frame range, so earlier runs are kept):
   beforeafter-<take>.mp4          left: the raw take, right: 14_maf
   beforeafter-<take>-blur.mp4     the same with background blur on (--blur; needs the segmentation model)
   beforeafter-<take>-noface.mp4   the same with the face-aimed step off (--no-face: the chain sees no face, so the
@@ -24,7 +25,10 @@ Writes only to <data>\\results\\private\\ (never committed, uploaded or shared):
                                   the flags above in one video (not with --no-svdlut)
   beforeafter-<take>-face-1.mp4   the same with the look's face step at N (--face N, -2..2 without 0: the face lift's
                                   target 0.40 .. 0.55, default 0.45, and its largest gain; suffix -face+1 for positive steps); it joins the flags above in the one extra video
-  beforeafter-<take><suffix>-<frame>.png  3 stills per video, side by side
+  beforeafter-<take><suffix>-<frame>.png  3 stills per video (one per window with --windows), side by side
+--variant-only skips the base chain (and --blur): raw against the extra version only. --windows renders only those
+runs of frames, each from fresh chain state, joined in one video; the first 20 of each run but are not scored, and
+the Lab summary is per window.
 Prints numbers only (frames, s/frame, and per version a Lab summary against the raw take, on every 10th frame:
 neutral-pixel b shift, coloured-pixel chroma ratio, face hue shift in degrees (+ is towards yellow) and face L* change; each for the
 whole chain and up to the colour net (denoise then net), so the net's tint shows apart from the later stages and
@@ -33,7 +37,6 @@ win\\export_svdlut.py fetches into <data>\\models\\weights.
 """
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -113,6 +116,7 @@ def lab_stats(raw, out, face):
 
 
 LAB_N = 8  # lab_stats' length
+WARMUP = 20  # --windows: frames each window runs before it is scored (temporal state settles)
 
 
 class FaceProbe:
@@ -151,6 +155,10 @@ def main():
                     "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
     ap.add_argument("--sat1", action="store_true", help="also write a version at saturation 1.0 (look color -2; "
                     "combines with --no-face and --no-svdlut into one version)")
+    ap.add_argument("--variant-only", action="store_true", help="skip the base chain (and --blur): raw against the "
+                    "extra version only")
+    ap.add_argument("--windows", help="START:COUNT[,START:COUNT...]: render only these runs of frames, each from fresh "
+                    "chain state, joined in one video; the first %d frames of each are run but not scored" % WARMUP)
     a = ap.parse_args()
     if a.start < 0 or (a.frames is not None and a.frames < 1):
         sys.exit("--start must be >= 0 and --frames >= 1")
@@ -159,6 +167,8 @@ def main():
         sys.exit("--strength must be in [0, 2]")
     if net and a.no_svdlut:
         sys.exit("--model, --strength and --neutral change the SVDLUT stage: they do not combine with --no-svdlut")
+    if a.windows and (a.start or a.frames is not None):
+        sys.exit("--windows replaces --start and --frames")
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found: put it on PATH or set DESPUDDER_FFMPEG (see win/README.md)")
 
@@ -168,18 +178,26 @@ def main():
     meta = benchwin.take_meta(take)
     if (meta["width"], meta["height"]) != (chains.W, chains.H):
         sys.exit(f"the take is {meta['width']}x{meta['height']}; the chain expects {chains.W}x{chains.H}")
-    stop = meta["frames"] if a.frames is None else min(meta["frames"], a.start + a.frames)
-    n = stop - a.start
-    if n < 1:
-        sys.exit("no frames in that range")
+    if a.windows:
+        try:
+            wins = [tuple(int(v) for v in w.split(":")) for w in a.windows.split(",")]
+        except ValueError:
+            sys.exit("--windows: expected START:COUNT[,START:COUNT...]")
+        if any(len(w) != 2 or w[0] < 0 or w[1] <= WARMUP or w[0] + w[1] > meta["frames"] for w in wins):
+            sys.exit(f"--windows: each COUNT must exceed {WARMUP} and each window fit the take's {meta['frames']} frames")
+        warm = WARMUP
+    else:
+        stop = meta["frames"] if a.frames is None else min(meta["frames"], a.start + a.frames)
+        wins, warm = [(a.start, stop - a.start)], 0
+        if wins[0][1] < 1:
+            sys.exit("no frames in that range")
+    n = sum(c for _, c in wins)
     # bench looks for YuNet under its own (redirected) home; fetch_models.py puts it in <data>\models (as take_stats.py)
     cp.YUNET = benchwin.MODELS / "yunet.onnx"
     if not cp.YUNET.exists():
         sys.exit(f"{cp.YUNET} missing (win\\fetch_models.py): without it no face is found and the face lift never runs")
     if any(w.startswith("(WARNING") for w in meta["assumed"]):
         sys.exit(f"the take's range is in doubt ({'; '.join(meta['assumed'])}): both halves would show wrong colours")
-    out = benchwin.private(benchwin.DATA / "results" / "private")
-    out.mkdir(parents=True, exist_ok=True)
     if net and a.model != "c":  # export_svdlut.py fetches only the shipped c: the others on first use, pinned as bench
         from export_svdlut import CKPT_SHA, SVD
         from fetch_models import fetch
@@ -188,12 +206,6 @@ def main():
         sha = FIVEK_SHA if a.model == "fivek" else CKPT_SHA[a.model]
         if not fetch(benchwin.MODELS / "weights" / "svdlut" / f"{f}.pth", f"{SVD}/{f}.pth", sha):
             sys.exit(f"the {a.model} checkpoint is missing or does not match its pinned sha256")
-    # Outputs of an earlier run of this take (stills, a -blur.mp4 this run would not replace) go first.
-    old = re.compile(rf"beforeafter-{re.escape(take.stem)}(-blur|(?:-noface)?(?:-nosvdlut)?(?:-sat1)?(?:-face[+-][12])?(?:-net(?:a|b|c|fivek))?(?:-s[0-9.]+)?(?:-neutral)?)(-\d+\.png|\.mp4)")
-    for f in out.iterdir():
-        if old.fullmatch(f.name):
-            f.unlink()
-
     if a.blur:
         import background
 
@@ -205,75 +217,94 @@ def main():
     look = {**({"color": -2} if a.sat1 else {}), **({"face": a.face} if a.face else {})} or None
     plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + "-sat1" * a.sat1 + face_step + f"-net{a.model}" * (a.model != "c")
              + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral)
-    variants = {"": (None, True, True, None), **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur else {}),
+    variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
+                **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
                 **({plain: (look, not a.no_face, not a.no_svdlut,
                             (a.model, a.strength, a.neutral) if net else None)} if plain else {})}
-    runs, sees_face, net_at, probes = {}, {}, {}, {}
-    for k, (look, face, svdlut, change) in variants.items():
-        stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
-        at = [i for i, s in enumerate(stages) if isinstance(s, chains.Model)]
-        assert len(at) == 1, "the shipped chain should hold exactly one SVDLUT stage"
-        if not svdlut:
-            del stages[at[0]]
-        elif change:
-            stages[at[0]] = Net(*change)
-        for s in stages:
-            if isinstance(s, chains.MafTone):
-                s.face = FaceProbe(s.face)
-                probes[k] = s.face
-        runs[k], sees_face[k], net_at[k] = stages, face, (at[0] if svdlut else None)
-    # per version: lab_stats sums for the whole chain, then up to the net; face lift gain sum, count
-    lab = {k: np.zeros(2 * LAB_N + 2) for k in runs}
-    mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in runs}
+    if not variants:
+        sys.exit("--variant-only needs a version to render: add --no-face, --sat1, --face, --model, --strength, ...")
+    # Each run writes into its own folder, named by what it rendered; earlier runs' folders are never touched.
+    tag = take.stem + plain + "-blur" * (a.blur and not a.variant_only) + "-only" * a.variant_only + (
+        "-w" + "-".join(f"{s}x{c}" for s, c in wins) if a.windows else
+        f"-f{wins[0][0]}x{wins[0][1]}" if a.start or a.frames is not None else "")
+    out = benchwin.private(benchwin.DATA / "results" / "private" / tag)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def build():
+        """Fresh chain state per window: the stages, which ones see faces, where the net sits, the face probes."""
+        runs, sees_face, net_at, probes = {}, {}, {}, {}
+        for k, (look, face, svdlut, change) in variants.items():
+            stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
+            at = [i for i, s in enumerate(stages) if isinstance(s, chains.Model)]
+            assert len(at) == 1, "the shipped chain should hold exactly one SVDLUT stage"
+            if not svdlut:
+                del stages[at[0]]
+            elif change:
+                stages[at[0]] = Net(*change)
+            for s in stages:
+                if isinstance(s, chains.MafTone):
+                    s.face = FaceProbe(s.face)
+                    probes[k] = s.face
+            runs[k], sees_face[k], net_at[k] = stages, face, (at[0] if svdlut else None)
+        return runs, sees_face, net_at, probes
+
+    # per version and window: lab_stats sums for the whole chain, then up to the net; face lift gain sum, count
+    lab = {(k, w): np.zeros(2 * LAB_N + 2) for k in variants for w in range(len(wins))}
+    mp4s = {k: out / f"beforeafter-{take.stem}{k}.mp4" for k in variants}
     encs = {k: encoder(p, 2 * chains.W, chains.H) for k, p in mp4s.items()}
-    stills = {a.start + n // 4, a.start + n // 2, a.start + 3 * n // 4}
-    tracker = chains.FaceTracker()
-    with_face = 0
-    t_cpu, t0 = dict.fromkeys(runs, 0.0), time.perf_counter()
+    stills = {s + warm + (c - warm) * q // 4 for s, c in wins for q in ((1, 2, 3) if len(wins) == 1 else (2,))}
+    with_face = done_frames = 0
+    t_cpu, t0 = dict.fromkeys(variants, 0.0), time.perf_counter()
     done = False
     try:
-        for j, (i, _, rgb) in enumerate(benchwin.take_frames(take, a.start, stop)):
-            # as chains.run_chain: the face tracker ticks every frame and sees YuNet every FACE_EVERY-th
-            tracker.tick(chains.frame_ns(j))
-            if j % chains.FACE_EVERY == 0:
-                tracker.observe(chains.faces_of(rgb))
-            tracker.settle()
-            with_face += tracker.face is not None
-            for k, stages in runs.items():
-                if not sees_face[k]:  # Liam (2026-12-16): no skin smoothing or face retouching; the chain sees no face
-                    ctx = {"face": None, "slots": [None] * chains.FACE_SLOTS, "primary": None}
-                else:
-                    ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
-                x = rgb.astype(np.float32) / 255
-                c0 = time.process_time()
-                after_net = None
-                for si, s in enumerate(stages):
-                    if k in probes:
-                        probes[k].box = tracker.face
-                    x = s(x, ctx)
-                    if si == net_at[k]:
-                        after_net = x
-                t_cpu[k] += time.process_time() - c0
-                if j % 10 == 0:
-                    lab[k][:LAB_N] += lab_stats(rgb, x, tracker.face)
-                    if after_net is not None:
-                        lab[k][LAB_N:2 * LAB_N] += lab_stats(rgb, after_net, tracker.face)
-                    if k in probes and sees_face[k] and probes[k].gain is not None:
-                        lab[k][-2:] += probes[k].gain, 1
-                pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
-                try:
-                    encs[k].stdin.write(pair.tobytes())
-                except OSError:
-                    sys.exit(f"ffmpeg stopped (exit {encs[k].wait()}) at frame {j + 1}: see its message above")
-                if i in stills:
-                    ok, png = cv2.imencode(".png", cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
-                    if not ok:
-                        sys.exit("PNG encode failed")
-                    (out / f"beforeafter-{take.stem}{k}-{i}.png").write_bytes(png.tobytes())  # imwrite fails on non-ASCII paths
-            if j in (9, n - 1) or (j + 1) % 60 == 0:
-                cpu = ", ".join(f"{k or 'maf'} {t / (j + 1):.2f}" for k, t in t_cpu.items())
-                print(f"frame {j + 1}/{n}: CPU s/frame {cpu}; wall {(time.perf_counter() - t0) / (j + 1):.2f} s/frame "
-                      "(offline CPU stand-in: not a speed result)", flush=True)
+        for w, (w_start, w_count) in enumerate(wins):
+            runs, sees_face, net_at, probes = build()
+            tracker = chains.FaceTracker()
+            for j, (i, _, rgb) in enumerate(benchwin.take_frames(take, w_start, w_start + w_count)):
+                # as chains.run_chain: the face tracker ticks every frame and sees YuNet every FACE_EVERY-th
+                tracker.tick(chains.frame_ns(j))
+                if j % chains.FACE_EVERY == 0:
+                    tracker.observe(chains.faces_of(rgb))
+                tracker.settle()
+                with_face += tracker.face is not None
+                scored = j >= warm and (j - warm) % 10 == 0
+                for k, stages in runs.items():
+                    if not sees_face[k]:  # the chain sees no face (--no-face)
+                        ctx = {"face": None, "slots": [None] * chains.FACE_SLOTS, "primary": None}
+                    else:
+                        ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary}
+                    x = rgb.astype(np.float32) / 255
+                    c0 = time.process_time()
+                    after_net = None
+                    for si, s in enumerate(stages):
+                        if k in probes:
+                            probes[k].box = tracker.face
+                        x = s(x, ctx)
+                        if si == net_at[k]:
+                            after_net = x
+                    t_cpu[k] += time.process_time() - c0
+                    if scored:
+                        v = lab[k, w]
+                        v[:LAB_N] += lab_stats(rgb, x, tracker.face)
+                        if after_net is not None:
+                            v[LAB_N:2 * LAB_N] += lab_stats(rgb, after_net, tracker.face)
+                        if k in probes and sees_face[k] and probes[k].gain is not None:
+                            v[-2:] += probes[k].gain, 1
+                    pair = np.concatenate([rgb, (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)], axis=1)
+                    try:
+                        encs[k].stdin.write(pair.tobytes())
+                    except OSError:
+                        sys.exit(f"ffmpeg stopped (exit {encs[k].wait()}) at frame {done_frames + 1}: see its message above")
+                    if i in stills:
+                        ok, png = cv2.imencode(".png", cv2.cvtColor(pair, cv2.COLOR_RGB2BGR))
+                        if not ok:
+                            sys.exit("PNG encode failed")
+                        (out / f"beforeafter-{take.stem}{k}-{i}.png").write_bytes(png.tobytes())  # imwrite fails on non-ASCII paths
+                done_frames += 1
+                if done_frames in (10, n) or done_frames % 60 == 0:
+                    cpu = ", ".join(f"{k or 'maf'} {t / done_frames:.2f}" for k, t in t_cpu.items())
+                    print(f"frame {done_frames}/{n}: CPU s/frame {cpu}; wall {(time.perf_counter() - t0) / done_frames:.2f} "
+                          "s/frame (offline CPU stand-in: not a speed result)", flush=True)
         done = True
     finally:
         for e in encs.values():
@@ -288,19 +319,20 @@ def main():
                 p.unlink(missing_ok=True)
     if bad:
         sys.exit(f"ffmpeg failed for {bad}")
-    for k, w in lab.items():
-        for where, v in (("whole chain", w[:LAB_N]), ("up to the net", w[LAB_N:2 * LAB_N])):
-            if where == "up to the net" and net_at[k] is None:
+    for (k, w), v8 in lab.items():
+        seg = f"window {wins[w][0]}:{wins[w][1]}" if a.windows else "frames"
+        for where, v in (("whole chain", v8[:LAB_N]), ("up to the net", v8[LAB_N:2 * LAB_N])):
+            if where == "up to the net" and variants[k][2] is False:
                 continue
             face = (f"hue shift " + (f"{v[4] / v[5]:+.1f} deg ({v[5]:.0f} px)" if v[5] else "n/a (no coloured skin)")
                     + f", L change {v[6] / v[7]:+.1f}" if v[7] else "no face")
-            print(f"lab {k or 'maf'}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
+            print(f"lab {k or 'maf'}, {seg}, {where} vs raw: neutral b shift {v[0] / max(v[1], 1):+.2f} ({v[1]:.0f} px), "
                   f"coloured chroma x{v[2] / max(v[3], 1e-6):.2f}, face {face}")
-        g = w[-2:]
-        print(f"lab {k or 'maf'}: face lift mean gain " + (f"x{g[0] / g[1]:.3f} (primary face, {g[1]:.0f} sampled frames)" if g[1] else "n/a (no face, or the chain sees none)"))
-    print(f"done: {n} frames ({with_face} with a tracked face), {len(runs)} chain(s), {len(stills)} stills; assumed: "
-          f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private")
-
+        g = v8[-2:]
+        print(f"lab {k or 'maf'}, {seg}: face lift mean gain "
+              + (f"x{g[0] / g[1]:.3f} (primary face, {g[1]:.0f} sampled frames)" if g[1] else "n/a (no face, or the chain sees none)"))
+    print(f"done: {n} frames ({with_face} with a tracked face), {len(variants)} chain(s), {len(stills)} stills; assumed: "
+          f"{', '.join(meta['assumed']) or 'nothing (MF reported range and matrix)'}; outputs in <data>\\results\\private\\{tag}")
 
 if __name__ == "__main__":
     main()

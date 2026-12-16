@@ -257,7 +257,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--sat1] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -284,7 +284,13 @@ mean gain on the primary face (face-core linear luma after over before it; n/a w
 0.40 / 0.425 / 0.45 (default) / 0.50 / 0.55, and its largest gain; suffix e.g. `-face-1` or `-face+1`; -1 or -2 make it subtler. Each extra version adds up to half the run time, and is separate from `--blur`
 (no blur combination). `--blur` is not available on the laptop yet: it needs bench's segmentation calibration (`longpipe_q.npz`, made from upstream's
 segmentation takes) in `$D\bench-home\.cache\clearvideo\npu-build\`, and stops with that message without it. Close the
-video before a re-run (an open player locks it). The video is tagged BT.709; view it
-at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A new run of a take
-replaces its earlier outputs; a failed run leaves no partial video. Undo:
+video before a re-run (an open player locks it). Each run writes into its own folder `$D\results\private\<tag>`,
+the take name plus the extra version's suffix, `-blur`, `-only` and the frame range, so earlier runs are never deleted
+(a re-run of the same flags replaces that folder's files). `--variant-only` skips the base chain (and `--blur`) and
+pairs raw against the extra version alone, halving the run. `--windows 300:80,1500:80,2700:80` renders only those
+runs of frames, each from fresh chain state (denoise history, face tracking), joined in one video; the first 20 frames
+of each window run but are not scored, the Lab summary is printed per window, and each window gives one still. It
+replaces `--start` and `--frames`. The video is tagged BT.709; view it
+at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
+partial video. Undo:
 `Remove-Item -Recurse $D\results\private`.
