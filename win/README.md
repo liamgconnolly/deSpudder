@@ -120,7 +120,8 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
 
 `export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
-checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.
+checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`; the heads file:
+`Remove-Item $D\models\prepared\svdlut_ppr10k_b_heads.bin`.
 
 ## Recordings (raw NV12, plan rev 11)
 

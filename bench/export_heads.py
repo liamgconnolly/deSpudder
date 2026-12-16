@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Export the heads of the shipped SVDLUT PPR10K retoucher (`bench/enhance_lut.SVDLUT_SHIPPED`: every non-backbone
-tensor of the checkpoint, the ones `bench/enhance_lut.SVDLUT.heads` holds) to `<out>/<SVDLUT_SHIPPED>_heads.bin` (svdlut_ppr10k_b_heads.bin) for the Rust
+tensor of the checkpoint, the ones `bench/enhance_lut.SVDLUT.heads` holds) to `<out>/<SVDLUT_SHIPPED>_heads.bin`
+(svdlut_ppr10k_b_heads.bin) for the Rust
 `cv_npu::Svdlut`.
 
     python bench/export_heads.py --out <dir> [--ckpt <checkpoint.pth>]
