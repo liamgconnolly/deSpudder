@@ -1018,6 +1018,9 @@ impl MediaStream {
 /// A sample allocator of our own with a D3D manager on the transport's device (multithread-protected, since Frame
 /// Server's threads use the samples): NV12 textures that can be shared across processes.
 unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType, mode: u32) -> Result<(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, HANDLE)> {
+    if !(1..=4).contains(&mode) {
+        return Err(Error::new(E_INVALIDARG, format!("own allocator mode {mode}: expected 1 to 4")));
+    }
     unsafe {
         // Frame Server's threads use our samples and so our device: this is what makes that safe.
         let was = t._dev.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
@@ -1026,9 +1029,6 @@ unsafe fn own_allocator(t: &Transport, ty: &IMFMediaType, mode: u32) -> Result<(
         MFCreateDXGIDeviceManager(&mut token, &mut m)?;
         let m = m.ok_or(Error::from(E_UNEXPECTED))?;
         m.ResetDevice(&t._dev, token)?;
-        if !(1..=4).contains(&mode) {
-            return Err(Error::new(E_INVALIDARG, format!("own allocator mode {mode}: expected 1 to 4")));
-        }
         let a: IMFVideoSampleAllocatorEx = if mode >= 3 {
             // MF's allocator cannot make NT-handle textures: a pool of our own (mode 4 without the keyed mutex).
             NtPool::create(&t._dev, mode == 3)?
@@ -1104,13 +1104,20 @@ impl NtPool {
     }
 }
 
+impl Drop for NtPool {
+    fn drop(&mut self) {
+        log(&format!("own pool released with {} of {NT_POOL} samples free", self.free.get_mut().map(|v| v.len()).unwrap_or(0)));
+    }
+}
+
 impl IMFVideoSampleAllocator_Impl for NtPool_Impl {
     fn SetDirectXManager(&self, _m: Ref<IUnknown>) -> Result<()> {
         Ok(()) // the textures already live on our device
     }
     fn UninitializeSampleAllocator(&self) -> Result<()> {
-        // Samples still out come back to a pool that is about to go.
-        log(&format!("own pool: {} of {NT_POOL} samples back at stop", self.free.lock().unwrap().len()));
+        // Samples still out come back to a pool that is about to go; Frame Server may still hold the last few, and they
+        // return later, so this is a snapshot, not a leak count (the pool's drop line says whether it was released).
+        log(&format!("own pool: {} of {NT_POOL} samples free at uninitialize", self.free.lock().unwrap().len()));
         Ok(())
     }
     fn InitializeSampleAllocator(&self, _n: u32, _ty: Ref<IMFMediaType>) -> Result<()> {
@@ -1263,7 +1270,8 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                     Err(e) => res(e),
                 };
                 let legacy = match tex.cast::<IDXGIResource>().and_then(|r| r.GetSharedHandle()) {
-                    Ok(_) => "ok".to_string(), // a legacy handle is not owned: nothing to close
+                    Ok(h) if !h.is_invalid() => "ok".to_string(), // a legacy handle is not owned: nothing to close
+                    Ok(_) => "null handle".to_string(),
                     Err(e) => res(e),
                 };
                 Some(format!(
