@@ -12,7 +12,7 @@
 //!       `consume` fails its stamp check by design). Frames go only to the camera's shared ring: nothing is saved.
 //!   vcamctl run --webcam --enhance ...  (Round 3)
 //!       The webcam's frames through the engine (clearvideo `Pipeline`, nets on the NPU, image work on the GPU the
-//!       ring's textures live on) into the ring as BT.709 studio-range NV12 (what the media type declares); no stamp.
+//!       ring's textures live on) into the ring as BT.709 full-range NV12 (what the media type declares); no stamp.
 //!       Needs the OpenVINO libraries on PATH and the prepared models (win/README.md, "Reference fixtures"). Reports
 //!       the engine's wall ms per frame (webcam frame in, ring texture written) beside the run's other counts.
 //!   vcamctl serve [--enhance] [--device N] [--out serve.json]
@@ -785,7 +785,7 @@ mod win {
             pipe.set_look(&clearvideo::look::Look::default());
             eprintln!("engine on {}", gpu.name());
             Ok(Engine {
-                out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_STUDIO)?,
+                out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?,
                 pipe,
                 gpu,
                 input: None,

@@ -458,7 +458,7 @@ and the reason on the console (a silent stall does not end it).
 ## Round 3: the live enhanced camera (vcamctl run --webcam --enhance)
 
 The same install, undo and `vcam` artifact as Stage 0, from a build of the `dev/r3-gpu-port` branch. Reinstall the DLL
-first (`vcam.ps1 undo` then `install`, elevated): its media type now declares BT.709 studio range. `--enhance` runs every
+first (`vcam.ps1 undo` then `install`, elevated): its media type now declares BT.709 full range (the webcam's own). `--enhance` runs every
 webcam frame through the engine on the GPU the ring lives on (Vulkan, picked by the D3D11 adapter's LUID) and the NPU,
 and writes the result into the ring as NV12: no CPU copy into a staging texture, no stamp (so `consume` fails its stamp
 check by design; judge the picture in the Camera app). It needs the prerequisites of "Reference fixtures" above: the

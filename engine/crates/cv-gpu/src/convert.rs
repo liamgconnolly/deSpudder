@@ -238,6 +238,7 @@ pub struct Nv12Format {
 impl Nv12Format {
     pub const BT601_STUDIO: Nv12Format = Nv12Format { full_range: false, kr: 0.299, kb: 0.114 };
     pub const BT709_STUDIO: Nv12Format = Nv12Format { full_range: false, kr: 0.2126, kb: 0.0722 };
+    pub const BT709_FULL: Nv12Format = Nv12Format { full_range: true, kr: 0.2126, kb: 0.0722 };
 
     /// The shader's constants, each rounded to f32 from the f64 numpy's float32 arithmetic rounds it from.
     fn push(&self, w: u32, h: u32) -> [u32; 10] {
