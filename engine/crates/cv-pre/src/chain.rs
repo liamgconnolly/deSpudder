@@ -7,7 +7,7 @@ use crate::stages::{
     RGB224_BYTES, ScenePercentile, SegInput, Sigma,
 };
 use anyhow::{Result, ensure};
-use cv_gpu::{Buffer, Cmd, Fmt, Gpu, Image, Mem, Timestamps};
+use cv_gpu::{Buffer, Cmd, Fmt, Gpu, Image, Mem, Nv12In, Timestamps};
 
 /// Word slots of the scalar buffer the shaders write and read.
 const SIGMA_DEBLOCK: u32 = 0; // + 1: the deblock threshold t
@@ -207,10 +207,36 @@ impl PreChain {
         face_luma: Option<&Buffer>,
         seg: SegWork<'_>,
     ) -> Result<PreOut<'a>> {
+        self.submit_from(gpu, input, None, face_luma, seg)
+    }
+
+    /// `submit` of the frame `nv12` holds (loaded): its conversion into `nv12.image()` (the `input`) is recorded first,
+    /// in the same submission.
+    pub fn submit_nv12<'a>(
+        &'a mut self,
+        gpu: &Gpu,
+        nv12: &'a Nv12In,
+        face_luma: Option<&Buffer>,
+        seg: SegWork<'_>,
+    ) -> Result<PreOut<'a>> {
+        self.submit_from(gpu, nv12.image(), Some(nv12), face_luma, seg)
+    }
+
+    fn submit_from<'a>(
+        &'a mut self,
+        gpu: &Gpu,
+        input: &'a Image,
+        nv12: Option<&'a Nv12In>,
+        face_luma: Option<&Buffer>,
+        seg: SegWork<'_>,
+    ) -> Result<PreOut<'a>> {
         self.check_input(input)?;
         let first = self.first;
         self.calib.store(self.state.mapped_mut());
         let mut cmd = gpu.begin()?;
+        if let Some(nv12) = nv12 {
+            nv12.record(&mut cmd);
+        }
         self.record_a(&mut cmd, input, face_luma)?;
         if !first {
             self.calib_pass.record(&mut cmd, &self.hist, &self.state);

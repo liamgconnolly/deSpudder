@@ -11,7 +11,7 @@
 
 use crate::{check_size, groups, shaders};
 use anyhow::Result;
-use cv_gpu::{Bind, Buffer, Fmt, Gpu, Image, Mem, Pipeline, Res, push_u32, spirv_words};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
 /// chains.LocalTone defaults.
 const SCALE: u32 = 8;
@@ -67,13 +67,22 @@ impl LocalTone {
         self.m
     }
 
-    /// Tone `input` (sRGB Rgba16f) with `strength` in [0, 1]. Returns `input` itself on a first frame (not with `mid`).
-    // shortcut: its own submission and wait (~0.2 ms); fold into the pre- or post-chain submission at R3 step 4.
+    /// Tone `input` (sRGB Rgba16f) with `strength` in [0, 1], in a submission of its own. Returns `input` itself on a
+    /// first frame (not with `mid`).
     pub fn run<'a>(&'a mut self, gpu: &Gpu, input: &'a Image, strength: f32, mid: bool) -> Result<&'a Image> {
+        let mut cmd = gpu.begin()?;
+        let toned = self.record(&mut cmd, input, strength, mid)?;
+        cmd.submit_wait()?;
+        self.finish(mid);
+        Ok(if toned { &self.out } else { input })
+    }
+
+    /// `run`'s passes, recorded into `cmd`; call `finish` once it completed. Returns whether they write `output()`
+    /// (false on a first frame: the frame stays `input`).
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, input: &'a Image, strength: f32, mid: bool) -> Result<bool> {
         check_size(input, self.w, self.h)?;
         let (lw, lh) = (self.w / SCALE, self.h / SCALE);
         let lg = [groups(lw, 16), groups(lh, 16), 1];
-        let mut cmd = gpu.begin()?;
         cmd.dispatch(&self.down, &[Res::Image(input), Res::Image(&self.lo)], push_u32(&[lw, lh]), lg);
         let knees = if mid { Some((MID_HI, MID_LO)) } else { self.m.map(|m| (m as f32, m as f32)) };
         if let Some((hi, lo)) = knees {
@@ -91,17 +100,24 @@ impl LocalTone {
                 [groups(self.w, 16), groups(self.h, 16), 1],
             );
         }
-        if mid {
-            cmd.submit_wait()?;
-            return Ok(&self.out);
+        if !mid {
+            cmd.copy_image_to_buffer(&self.lo, &self.readback);
         }
-        cmd.copy_image_to_buffer(&self.lo, &self.readback);
-        cmd.submit_wait()?;
-        let m = self.m;
-        let lo = self.readback.mapped();
-        let cur = lo.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).sum::<f64>()
-            / (lw * lh) as f64;
-        self.m = Some(m.map_or(cur, |m| EMA * m + (1.0 - EMA) * cur));
-        Ok(if m.is_some() { &self.out } else { input })
+        Ok(knees.is_some())
+    }
+
+    /// After `record`'s submission: the scene mean's EMA for the next frame (not with `mid`).
+    pub fn finish(&mut self, mid: bool) {
+        if mid {
+            return;
+        }
+        let n = (self.w / SCALE * (self.h / SCALE)) as f64;
+        let cur = self.readback.mapped().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).sum::<f64>() / n;
+        self.m = Some(self.m.map_or(cur, |m| EMA * m + (1.0 - EMA) * cur));
+    }
+
+    /// The toned image `record` wrote.
+    pub fn output(&self) -> &Image {
+        &self.out
     }
 }

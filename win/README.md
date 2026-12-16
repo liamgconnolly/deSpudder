@@ -486,6 +486,8 @@ another app holds the webcam, `serve` joins it in Frame Server sharing mode when
 
 `run` adds `enhance_adapter`, `enhance_frame_median_ms` / `enhance_frame_p95_ms` (wall time from a webcam frame taken in
 the loop to its ring texture written: input pass, pipeline, NV12 pass and copy), `enhance_gpu_submissions_per_frame`
+(2 on most frames: the NV12 input pass rides in the pre-chain's submission; the tone map, NV12 pass and copy in the
+post-chain's; a background mode with `current` segmentation timing adds one on segmenting frames),
 `enhance_npu_down_at_end`, and for light control `enhance_clip_pct_in_median_p95` / `..._out_...` (share of the luma at
 or above 250, input and output, every 4th pixel of every 4th row) and `enhance_face_y_in_median_p95` / `..._out_...`
 (mean luma over the AE face's core, 0..255, frames with a face). `mftool controls [--device N]` lists, read-only, the

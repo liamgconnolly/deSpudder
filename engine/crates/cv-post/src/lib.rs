@@ -54,7 +54,7 @@ pub use tone::{FaceStat, FaceTone};
 
 use anyhow::{Result, ensure};
 use compositor::Plan;
-use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, PackOut};
+use cv_gpu::{Buffer, ExtNv12, Fmt, Gpu, Image, Mem, Nv12Out, PackOut};
 use state::{STATE_BYTES, StatePass};
 use svdlut::{SvdlutStats, SvdlutTables};
 use tone::MaskBuild;
@@ -309,6 +309,10 @@ pub struct PostChain {
     state_pass: StatePass,
     /// `submit`'s GPU state (state.rs); the reference path uses only its first two words, the toe's b and b_eff.
     gpu_state: Buffer,
+    /// Local tone mapping in front of `submit`'s passes (L1), at strength `tonemap` (0: skipped), `tone_mid` mode.
+    tone: LocalTone,
+    tonemap: f32,
+    tone_mid: bool,
 }
 
 impl PostChain {
@@ -327,14 +331,27 @@ impl PostChain {
             look: LookParams::default(),
             state_pass: StatePass::new(gpu)?,
             gpu_state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
+            tone: LocalTone::new(gpu, w, h)?,
+            tonemap: 0.0,
+            tone_mid: false,
         })
     }
 
     /// Back to the initial state: the next frame initializes the EMAs and has no mask state.
     pub fn reset(&mut self) {
         self.state = PostState::default();
+        self.tone.reset();
         self.compositor.reset();
         self.sharpen.set_reactions(&[]).expect("clearing reactions is infallible");
+    }
+
+    /// Local tone mapping strength in [0, 1] (`LocalTone`; 0, the default, skips it) and mode, from `submit`'s next
+    /// frame; switching it on starts from a measuring frame. The reference path (`run`) does not tone.
+    pub fn set_tonemap(&mut self, strength: f32, mid: bool) {
+        if self.tonemap == 0.0 {
+            self.tone.reset();
+        }
+        (self.tonemap, self.tone_mid) = (strength.clamp(0.0, 1.0), mid);
     }
 
     /// Optional atlas/pipeline availability, resolved at open. Missing or invalid assets never fail an unused chain.
@@ -482,6 +499,24 @@ impl PostChain {
     /// between them on the GPU (`state::StatePass`). `out`: as `run_packed`, None writes the image (`output`).
     /// Afterwards `state`, `face_medians`, `face_fade` and `timings` are what `run` gives.
     pub fn submit(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
+        self.submit_to(gpu, input, p, out, None)
+    }
+
+    /// `submit`, ending in `nv12`'s conversion of the frame into its shared texture (`Nv12Out::write`) in the same
+    /// submission. Not with `out`.
+    pub fn submit_to(
+        &mut self,
+        gpu: &Gpu,
+        input: &Image,
+        p: &PostParams,
+        out: Option<&PackOut>,
+        nv12: Option<(&Nv12Out, &ExtNv12)>,
+    ) -> Result<()> {
+        ensure!(out.is_none() || nv12.is_none(), "a frame is packed once: out or nv12");
+        if let Some((_, dst)) = nv12 {
+            // before `start` moves any state
+            ensure!((dst.width(), dst.height()) == (WIDTH, HEIGHT), "texture is {}x{}, not the frame's size", dst.width(), dst.height());
+        }
         if let Some(o) = out {
             self.sharpen.check_out(o)?;
         }
@@ -502,6 +537,12 @@ impl PostChain {
         let state = &self.gpu_state;
 
         let mut cmd = gpu.begin()?;
+        let toning = self.tonemap > 0.0;
+        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, self.tone_mid)? {
+            self.tone.output()
+        } else {
+            input
+        };
         cmd.timestamp("start");
         for build in masks.iter().flatten() {
             self.facetone.record_mask(&mut cmd, build);
@@ -531,7 +572,13 @@ impl PostChain {
         };
         self.sharpen.record(&mut cmd, toned, state, p.sigma, out, composite.as_ref());
         cmd.timestamp("sharpen");
+        if let Some((conv, dst)) = nv12 {
+            conv.record_write(&mut cmd, self.sharpen.output(), dst)?;
+        }
         let t = cmd.submit_wait()?;
+        if toning {
+            self.tone.finish(self.tone_mid);
+        }
 
         let any_mask = masks.iter().any(Option::is_some);
         for build in masks.into_iter().flatten() {
