@@ -507,7 +507,7 @@ sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clippe
 largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
-returns to its default.
+returns to its default (tonemap and tone_mid keep their last value).
 
 **GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
 [--frames N] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]` runs a recorded take through the engine
