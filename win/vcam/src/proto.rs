@@ -14,6 +14,7 @@ pub const ATTR_SUFFIX: u128 = ATTR_BASE; // string: random name suffix for every
 pub const ATTR_SID: u128 = ATTR_BASE + 1; // string: the engine user's SID (S-1-5-...)
 pub const ATTR_SESSION: u128 = ATTR_BASE + 2; // u32: the engine's session id
 pub const ATTR_FORCE_CPU: u128 = ATTR_BASE + 3; // u32: 1 = ignore the D3D manager, deliver system-memory samples
+pub const ATTR_D3D_AWARE: u128 = ATTR_BASE + 4; // u32: 1 = the source reports MF_SA_D3D11_AWARE (experiment: does it bring SetD3DManager?)
 pub const FRIENDLY_NAME: &str = "deSpudder probe";
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"DSPD");

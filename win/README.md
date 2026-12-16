@@ -283,6 +283,7 @@ hold counts, names and times only. No screenshots or screen viewing while a prev
        .\vcamctl.exe consume --frames 300 --out $D\results\vcam-cpu.json     # terminal 2: system-memory samples
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcam-gpu.json   # GPU (DXGI) samples
        .\vcamctl.exe run --cpu --seconds 60 --out $D\results\vcam-run-cpu.json  # CPU copy fills the samples (they may still be DXGI buffers)
+       .\vcamctl.exe run --d3d-aware --seconds 60 --out $D\results\vcam-run-aware.json  # experiment: source reports MF_SA_D3D11_AWARE
        powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo                # elevated, after vcamctl has exited
 
 Use 64-bit PowerShell. `consume` passes (exit 0) when it read every frame and every frame it could read back carries a
@@ -297,4 +298,4 @@ Frame Server called `SetD3DManager`, and on the GPU path which device it copies 
 sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
-file's SHA-256, and the same commit should give the same hash on the same runner image (an image update can change it).
+file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).

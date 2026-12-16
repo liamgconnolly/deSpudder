@@ -8,7 +8,8 @@
 //!   vcamctl consume [--gpu] [--frames N] [--out consume.json]
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
-//!       DXGI (GPU) samples arrive. `run --cpu` makes the source ignore any D3D manager (system-memory samples). Saves counts and times only; no pixels are written anywhere.
+//!       DXGI (GPU) samples arrive. `run --cpu` makes the source use its CPU copy. `run --d3d-aware` makes the source report
+//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
 fn main() {
@@ -61,9 +62,9 @@ mod win {
         }
         let out: Option<String> = arg(&args, "--out")?;
         let (json, code) = match args.first().map(String::as_str) {
-            Some("run") => (run(arg(&args, "--seconds")?, args.iter().any(|a| a == "--cpu"))?, 0),
+            Some("run") => (run(arg(&args, "--seconds")?, args.iter().any(|a| a == "--cpu"), args.iter().any(|a| a == "--d3d-aware"))?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--out f.json] | consume [--gpu] [--frames N] [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -165,11 +166,11 @@ mod win {
         }
     }
 
-    fn run(seconds: Option<f64>, cpu: bool) -> Res<Vec<(&'static str, String)>> {
-        unsafe { run_inner(seconds, cpu).map_err(|e| e.to_string()) }
+    fn run(seconds: Option<f64>, cpu: bool, d3d_aware: bool) -> Res<Vec<(&'static str, String)>> {
+        unsafe { run_inner(seconds, cpu, d3d_aware).map_err(|e| e.to_string()) }
     }
 
-    unsafe fn run_inner(seconds: Option<f64>, cpu: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
+    unsafe fn run_inner(seconds: Option<f64>, cpu: bool, d3d_aware: bool) -> std::result::Result<Vec<(&'static str, String)>, String> {
         unsafe {
             let suffix = format!("{:016x}", {
                 let mut g = GUID::new().map_err(|e| e.to_string())?.to_u128();
@@ -231,6 +232,7 @@ mod win {
             cam.SetString(&GUID::from_u128(ATTR_SID), &HSTRING::from(&sid)).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
+            cam.SetUINT32(&GUID::from_u128(ATTR_D3D_AWARE), d3d_aware as u32).map_err(|e| e.to_string())?;
             // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
@@ -351,6 +353,7 @@ mod win {
                 ("open_errors", open_errors.to_string()),
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
+                ("d3d_aware", d3d_aware.to_string()),
                 ("frames_written", frames.to_string()),
                 ("frames_skipped_slot_busy", skipped.to_string()),
                 ("write_interval_median_ms", format!("{med:.3}")),

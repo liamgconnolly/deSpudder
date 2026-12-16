@@ -25,7 +25,7 @@ jobs:
       - run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/*.exe, target/release/*.dll, *.ps1 dist -ErrorAction SilentlyContinue
-          Get-FileHash dist/* | Format-Table -AutoSize Hash, Path | Out-String -Width 200  # vcam is pinned to build reproducibly: compare across runs
+          Get-FileHash dist/* | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath SHA256.txt; Move-Item SHA256.txt dist  # vcam is pinned to build reproducibly: compare across runs
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:

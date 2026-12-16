@@ -1,8 +1,9 @@
 //! The media source: Activator (IMFActivate, what the camera services create), MediaSource and MediaStream, following
 //! VCamSampleSource's structure. One stream, NV12 1920x1080 30 fps. Frames are not generated here: on stream start the
 //! source creates the shared section, frame event and three shared NV12 textures (proto.rs), signals the engine's Start
-//! event, and from then on answers each RequestSample with the newest engine frame (GPU copy into the allocator's
-//! texture when the sample is a DXGI buffer, on the manager's device or the texture's own, else a CPU copy), stamped with the engine's own sample time.
+//! event, and from then on answers each RequestSample with the newest engine frame: a GPU copy into the allocator's
+//! texture when the sample is a DXGI buffer (on the manager's device, or the texture's own device if it is
+//! multithread-protected), else a CPU copy, stamped with the engine's own sample time.
 
 use crate::log;
 use crate::proto::*;
@@ -340,8 +341,13 @@ impl MediaSource {
             MFCreateAttributes(&mut a, 8)?;
             let attrs = a.unwrap();
             act.CopyAllItems(&attrs)?;
-            for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU] {
+            for k in [ATTR_SUFFIX, ATTR_SID, ATTR_SESSION, ATTR_FORCE_CPU, ATTR_D3D_AWARE] {
                 let _ = attrs.DeleteItem(&GUID::from_u128(k)); // apps can read source attributes; keep the engine's to us
+            }
+            // Frame Server gives its D3D manager to Device MFTs that report this; it may gate SetD3DManager the same way.
+            if act.GetUINT32(&GUID::from_u128(ATTR_D3D_AWARE)).unwrap_or(0) == 1 {
+                attrs.SetUINT32(&MF_SA_D3D11_AWARE, 1)?;
+                log("source reports MF_SA_D3D11_AWARE");
             }
             let coll = MFCreateSensorProfileCollection()?;
             let p = MFCreateSensorProfile(&KSCAMERAPROFILE_Legacy, 0, PCWSTR::null())?;
@@ -981,10 +987,25 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
         let dxgi = buf.cast::<IMFDXGIBuffer>().ok();
         if !t.first_logged {
             t.first_logged = true;
+            // What this sample is, whichever path takes it: the evidence for why the GPU path runs or not.
+            let detail = dxgi.as_ref().and_then(|dx| {
+                let mut p = core::ptr::null_mut();
+                dx.GetResource(&ID3D11Texture2D::IID, &mut p).ok()?;
+                let tex = ID3D11Texture2D::from_raw(p);
+                let mut dd = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut dd);
+                let d = tex.GetDevice().ok()?;
+                let prot = d.cast::<ID3D11Multithread>().map(|m| m.GetMultithreadProtected().as_bool()).ok();
+                Some(format!(
+                    "; texture {}x{} format {} samples {} bind {:#x} misc {:#x}; its device: adapter {:?}, multithread-protected {prot:?}",
+                    dd.Width, dd.Height, dd.Format.0, dd.SampleDesc.Count, dd.BindFlags, dd.MiscFlags, luid(&d)
+                ))
+            });
             log(&format!(
-                "first sample: DXGI buffer {}, D3D manager {}, force_cpu {force_cpu}",
+                "first sample: DXGI buffer {}, D3D manager {}, force_cpu {force_cpu}{}",
                 dxgi.is_some(),
-                manager.is_some()
+                manager.is_some(),
+                detail.unwrap_or_default()
             ));
         }
         let gpu = match dxgi.filter(|_| !force_cpu && !t.gpu_off) {
@@ -998,7 +1019,18 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                 let (d, mt) = match &manager {
                     Some((m, h)) => {
                         let mut pd = core::ptr::null_mut();
-                        m.LockDevice(*h, &ID3D11Device::IID, &mut pd, false)?; // busy: a transient failure, retried next frame
+                        // busy: a transient failure, retried next frame. A new device: reopen our handle for the next frame.
+                        if let Err(er) = m.LockDevice(*h, &ID3D11Device::IID, &mut pd, false) {
+                            if er.code() == MF_E_DXGI_NEW_VIDEO_DEVICE
+                                && let Some((m, h)) = st.manager.as_mut()
+                            {
+                                let _ = m.CloseDeviceHandle(*h);
+                                *h = m.OpenDeviceHandle()?;
+                                t.mgr_tex = None;
+                                log("D3D manager has a new device: handle reopened");
+                            }
+                            return Err(er);
+                        }
                         (ID3D11Device::from_raw(pd), None)
                     }
                     None => {
@@ -1032,6 +1064,12 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                             dd.Width, dd.Height, dd.Format.0, dd.ArraySize, dd.BindFlags, dd.MiscFlags,
                             luid(&d), luid(&t._dev)
                         ));
+                        if dd.Format != DXGI_FORMAT_NV12 || dd.Width < W || dd.Height < H || dd.SampleDesc.Count != 1 {
+                            // CopySubresourceRegion would silently copy nothing: the app would get stale frames.
+                            log("destination texture does not fit an NV12 1920x1080 copy: CPU copy for the rest of this stream (this frame is retried)");
+                            t.gpu_off = true;
+                            return Err(Error::new(E_UNEXPECTED, "destination texture does not fit"));
+                        }
                         let d1: ID3D11Device1 = d.cast()?;
                         let ring = t.tex_handles.iter().map(|h| d1.OpenSharedResource1(*h)).collect::<Result<Vec<_>>>().inspect_err(|er| {
                             log(&format!("ring not opened on the sample's device ({er}): CPU copy for the rest of this stream (this frame is retried)"));
@@ -1053,6 +1091,9 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
                         if let Some(k) = &dkm
                             && !crate::keyed_acquire(k, 0, wait)?
                         {
+                            // A fresh sample should be free: Frame Server's key protocol must differ. Don't wait on it again.
+                            log("allocator texture's keyed mutex not free: CPU copy for the rest of this stream (this frame is retried)");
+                            t.gpu_off = true;
                             return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "allocator texture busy"));
                         }
                         let c = d.GetImmediateContext();
