@@ -1,4 +1,24 @@
+<div align="center">
+
+<img src="docs/logo.svg" width="160" alt="deSpudder logo: a happy pixel-art potato hopping out of a webcam">
+
 # deSpudder
+
+**Taking the potato out of your webcam.**
+
+A webcam clean-up pipeline for the Framework Laptop 13 Pro, running on its Intel NPU and Arc GPU.
+
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
+![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078d4)
+![Hardware: Framework 13 Pro, Core Ultra X7/X9](https://img.shields.io/badge/hardware-Framework%2013%20Pro%20%C2%B7%20Core%20Ultra%20X7%2FX9-555)
+![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-orange)
+[![Windows tools build](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml/badge.svg)](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml)
+
+[Why the name](#why-the-name) · [Status](#status) · [What it does](#what-it-does) · [How it is meant to work](#how-it-is-meant-to-work) ·
+[Principles](#principles) · [Layout](#repository-layout) · [Building](#building-and-testing) · [Roadmap](#roadmap) ·
+[Licence](#licence-and-credits)
+
+</div>
 
 deSpudder is a webcam clean-up pipeline for one machine: the **Framework Laptop 13 Pro with an Intel Core Ultra X7/X9
 (Panther Lake), on Windows**. It is a fork of [ClearVideo](https://github.com/LLJY/clearvideo), which targets AMD
@@ -9,6 +29,11 @@ The design: five neural nets run on the Intel NPU through OpenVINO, the image pr
 Vulkan, and the result appears in video-call apps as a Windows virtual camera. The pieces exist; they are not joined yet.
 
 It is work in progress and non-commercial personal research.
+
+## Why the name
+
+A "potato camera" is a camera so bad its pictures look like they were taken with a potato. Laptop webcams have a
+reputation. deSpudder takes the spud out.
 
 ## Status
 
@@ -30,6 +55,20 @@ a test app reading the virtual camera. No webcam frame has gone through the pipe
 
 Not built yet: a Windows engine program that joins capture, the GPU stages, the nets and the virtual camera; settings;
 an installer.
+
+## What it does
+
+These are the stages the pipeline is built from. Each exists as code; none is joined into a running app yet.
+
+| Stage | Runs on | What it is for |
+|---|---|---|
+| Deblock and denoise | Arc GPU | removes compression blocks and grain, guided by optical flow so movement leaves no ghosts |
+| Colour and tone | NPU + GPU | a colour net (SVDLUT) predicts colour tables for each frame; the GPU applies them |
+| Face lighting | NPU + GPU | finds faces (YuNet) and lifts a face that is in shadow; lighting only, never retouching |
+| Sharpen | Arc GPU | restores detail after the clean-up |
+| Background blur or replace | NPU + GPU | person matting (Longpipe); off unless asked for |
+| Gesture reactions | NPU + GPU | hand landmarks (MediaPipe) trigger overlays; off unless asked for |
+| Virtual camera | Windows | publishes the result to video-call apps through Media Foundation |
 
 ## How it is meant to work
 
@@ -109,6 +148,17 @@ What each needs:
   check is still to be built.
 - `bench/` and the golden fixture tools were written for Linux (they read `HOME` and `~/.cache`) and have not been
   moved to Windows yet.
+
+## Roadmap
+
+- [x] All five nets compile and run on the Intel NPU through OpenVINO
+- [x] Windows virtual camera that an app can read
+- [x] GPU stages and net code free of the AMD and Linux layers
+- [ ] Windows engine program: webcam in, GPU stages, nets, virtual camera out
+- [ ] Whole-pipeline replay check against the Python reference, on Windows
+- [ ] Measured frame rate, added power, latency and image quality on the laptop
+- [ ] Settings and an installer
+- [ ] Linux, rebuilt from scratch
 
 ## Upstream, Linux and AMD
 
