@@ -575,6 +575,9 @@ mod win {
                     to_ring.sort_unstable();
                     to_ring.get(to_ring.len() / 2).map_or(0.0, |&v| v as f64 / 1e4)
                 })),
+                ("arrival_to_ring_p99_ms", format!("{:.3}", { // to_ring was sorted by the median entry just above
+                    to_ring.get((to_ring.len() * 99 / 100).min(to_ring.len().saturating_sub(1))).map_or(0.0, |&v| v as f64 / 1e4)
+                })),
                 ("frames_written", frames.to_string()),
                 ("frames_skipped_slot_busy", skipped.to_string()),
                 ("write_interval_median_ms", format!("{med:.3}")),
@@ -1116,13 +1119,23 @@ mod win {
             let lat_med = lat.get(lat.len() / 2).copied().unwrap_or(0.0);
             let lat_p95 = lat.get((lat.len() * 95 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
             let lat_p99 = lat.get((lat.len() * 99 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
-            // Where a latency tail comes from: time blocked in ReadSample (waiting on the camera stack), and the app's
-            // own time per frame between returning and asking again (a slow app leaves frames queued behind it).
+            // Where a latency tail comes from. Each frame's latency splits exactly into time queued waiting for the app
+            // to ask (stamp to ReadSample call, 0 if the call came first) and the stack's own delay (the rest); the
+            // mean of each part over the frames at or above the p99 says which one makes the tail.
             let p99 = |mut v: Vec<f64>| {
                 v.sort_by(f64::total_cmp);
                 v.get((v.len() * 99 / 100).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
             };
-            let read_wait_p99 = p99(calls.iter().zip(&arrivals).map(|(c, a)| (a - c) as f64 / 1e4).collect());
+            let (mut tail_queued, mut tail_stack, mut tail_n) = (0.0, 0.0, 0usize);
+            for ((t, c), a) in times.iter().zip(&calls).zip(&arrivals) {
+                if (a - t) as f64 / 1e4 >= lat_p99 {
+                    let start = (*t).max(*c);
+                    tail_queued += (start - t) as f64 / 1e4;
+                    tail_stack += (a - start) as f64 / 1e4;
+                    tail_n += 1;
+                }
+            }
+            let tail_n = tail_n.max(1) as f64;
             let app_work_p99 = p99(app_work);
             // --gpu must really get GPU samples; without it the stamp must be read on every frame it could lock.
             let pass = got == frames && stamp_ok == stamp_checked && if gpu { dxgi > 0 } else { stamp_checked > 0 };
@@ -1146,7 +1159,8 @@ mod win {
                     ("engine_to_app_median_ms", format!("{lat_med:.3}")),
                     ("engine_to_app_p95_ms", format!("{lat_p95:.3}")),
                     ("engine_to_app_p99_ms", format!("{lat_p99:.3}")), // R2-PLAN H3's criterion is p99
-                    ("read_wait_p99_ms", format!("{read_wait_p99:.3}")),
+                    ("tail_queued_ms", format!("{:.3}", tail_queued / tail_n)),
+                    ("tail_stack_ms", format!("{:.3}", tail_stack / tail_n)),
                     ("app_work_p99_ms", format!("{app_work_p99:.3}")),
                     ("pass", pass.to_string()),
                 ],
