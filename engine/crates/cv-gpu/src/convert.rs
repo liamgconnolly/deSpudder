@@ -5,7 +5,7 @@
 
 use crate::cmd::check_same_size;
 use crate::resources::{Bind, Buffer, Fmt, Image, Mem, Pipeline, Res, push_u32, spirv_words};
-use crate::{Gpu, shaders};
+use crate::{ExtNv12, Gpu, shaders};
 use anyhow::{Result, ensure};
 use half::f16;
 
@@ -146,6 +146,81 @@ impl<'o> PackOut<'o> {
             PackOut::Yuyv(c) => c.convert(gpu, img),
             PackOut::Rgb8(c) => c.convert(gpu, img),
         }
+    }
+}
+
+/// Rgba16f image -> NV12 (tight `w * h` Y bytes, then `w * h / 2` interleaved CbCr) in `fmt`'s matrix and range,
+/// read back (`convert`) or copied into a shared D3D11 texture (`write`, win/vcam's ring).
+pub struct Nv12Out {
+    pipe: Pipeline,
+    out: Buffer,
+    fmt: Nv12Format,
+    w: u32,
+    h: u32,
+    gpu_ms: f32,
+}
+
+impl Nv12Out {
+    pub fn new(gpu: &Gpu, w: u32, h: u32, fmt: Nv12Format) -> Result<Nv12Out> {
+        ensure!(w.is_multiple_of(4) && h.is_multiple_of(2), "NV12 needs w % 4 == 0 and an even height, got {w}x{h}");
+        Ok(Nv12Out {
+            pipe: gpu.pipeline(&spirv_words(shaders::RGBA_TO_NV12), &[Bind::StorageImage, Bind::StorageBuffer], 32)?,
+            out: gpu.buffer(w as usize * h as usize * 3 / 2, Mem::Readback)?,
+            fmt,
+            w,
+            h,
+            gpu_ms: 0.0,
+        })
+    }
+
+    fn pack<'a>(&'a self, cmd: &mut crate::Cmd<'a>, img: &'a Image) -> Result<()> {
+        ensure!(img.format() == Fmt::Rgba16f, "Nv12Out needs an Rgba16f image");
+        check_same_size(img, self.w, self.h)?;
+        let (ys, yo, cs) = if self.fmt.full_range { (255.0, 0.0, 255.0) } else { (219.0, 16.0, 224.0) };
+        let (kr, kb) = (self.fmt.kr, self.fmt.kb);
+        let f = |v: f64| (v as f32).to_bits();
+        let push = [self.w, self.h, f(ys), f(yo), f(cs), f(kr), f(kb), f(1.0 - kr - kb)];
+        cmd.timestamp("start");
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(img), Res::Buffer(&self.out)],
+            push_u32(&push),
+            [groups(self.w / 4, 16), groups(self.h / 2, 16), 1],
+        );
+        Ok(())
+    }
+
+    /// Convert `img`; the returned bytes are valid until the next call.
+    pub fn convert(&mut self, gpu: &Gpu, img: &Image) -> Result<&[u8]> {
+        let mut cmd = gpu.begin()?;
+        self.pack(&mut cmd, img)?;
+        cmd.timestamp("nv12");
+        self.gpu_ms = cmd.submit_wait()?[1].1;
+        Ok(self.out.mapped())
+    }
+
+    /// Convert `img` into `dst` and wait until the GPU is done, so the texture holds the frame when this returns
+    /// (completion is our fence's, never the D3D11 side's). With a keyed texture the GPU holds its mutex (key 0)
+    /// for the copy; a D3D11 holder past 1 s fails the submission. `last()` then has the same bytes.
+    // shortcut: its own submission and a buffer-to-texture copy; R3 step 4 folds it into the frame's one submission.
+    pub fn write(&mut self, gpu: &Gpu, img: &Image, dst: &ExtNv12) -> Result<()> {
+        ensure!((dst.width(), dst.height()) == (self.w, self.h), "texture is {}x{}, converter {}x{}", dst.width(), dst.height(), self.w, self.h);
+        let mut cmd = gpu.begin()?;
+        self.pack(&mut cmd, img)?;
+        cmd.copy_buffer_to_nv12(&self.out, dst);
+        cmd.timestamp("nv12");
+        self.gpu_ms = cmd.submit_wait()?[1].1;
+        Ok(())
+    }
+
+    /// The bytes the last `convert` or `write` packed.
+    pub fn last(&mut self) -> &[u8] {
+        self.out.mapped()
+    }
+
+    /// GPU time of the last `convert` or `write`.
+    pub fn gpu_ms(&self) -> f32 {
+        self.gpu_ms
     }
 }
 

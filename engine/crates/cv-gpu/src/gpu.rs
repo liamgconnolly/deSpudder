@@ -27,6 +27,10 @@ pub(crate) struct Dev {
     pub queue: Mutex<vk::Queue>,
     pub qfam: u32,
     pub push_desc: ash::khr::push_descriptor::Device,
+    /// VK_KHR_external_memory_win32, when the device offers it (Windows): D3D11 texture import.
+    pub win32_mem: Option<ash::khr::external_memory_win32::Device>,
+    /// VK_KHR_win32_keyed_mutex is enabled.
+    pub keyed_mutex: bool,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub timestamp_period_ns: f64,
     pub timestamp_mask: u64,
@@ -164,7 +168,18 @@ fn has_ext(exts: &[vk::ExtensionProperties], name: &CStr) -> bool {
 }
 
 impl Gpu {
+    /// The first Vulkan 1.3 device, hardware first.
     pub fn new() -> Result<Gpu> {
+        Self::open(None)
+    }
+
+    /// The Vulkan device of the adapter with this LUID (DXGI_ADAPTER_DESC::AdapterLuid as LowPart then HighPart,
+    /// little-endian): the adapter whose D3D11 textures the frames come from and go to.
+    pub fn on_adapter(luid: [u8; 8]) -> Result<Gpu> {
+        Self::open(Some(luid))
+    }
+
+    fn open(luid: Option<[u8; 8]>) -> Result<Gpu> {
         // SAFETY: loads the system Vulkan loader.
         let entry = unsafe { Entry::load() }.context("loading libvulkan")?;
         let app = vk::ApplicationInfo::default().application_name(c"clearvideo").api_version(vk::API_VERSION_1_3);
@@ -175,7 +190,7 @@ impl Gpu {
 
         // A clone of `entry`: the loader must stay loaded until `destroy_instance` below (dropping the only `Entry`
         // unloads libvulkan, and the call then jumps into unmapped code: the SIGSEGV of every failed `Gpu::new`).
-        match Self::with_instance(entry.clone(), instance.clone()) {
+        match Self::with_instance(entry.clone(), instance.clone(), luid) {
             Ok(g) => Ok(g),
             Err(e) => {
                 // SAFETY: no device was kept; only the instance remains.
@@ -185,21 +200,36 @@ impl Gpu {
         }
     }
 
-    fn with_instance(entry: Entry, instance: Instance) -> Result<Gpu> {
+    fn with_instance(entry: Entry, instance: Instance, luid: Option<[u8; 8]>) -> Result<Gpu> {
         // SAFETY: valid instance.
         let phys_devices = unsafe { instance.enumerate_physical_devices() }?;
-        // Any Vulkan 1.3 device, hardware first; a CPU (software) device only when nothing else exists (tests on
-        // lavapipe). shortcut: first match wins; pick by the camera's adapter LUID once the Windows path exists.
-        let kind = |pd: vk::PhysicalDevice| {
-            // SAFETY: valid physical device.
-            let p = unsafe { instance.get_physical_device_properties(pd) };
-            (p.api_version >= vk::API_VERSION_1_3).then_some(p.device_type == vk::PhysicalDeviceType::CPU)
+        let phys = match luid {
+            Some(want) => *phys_devices
+                .iter()
+                .find(|&&pd| {
+                    let mut id = vk::PhysicalDeviceIDProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+                    // SAFETY: valid physical device; Vulkan 1.1 core query.
+                    unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+                    let api = p2.properties.api_version;
+                    api >= vk::API_VERSION_1_3 && id.device_luid_valid == vk::TRUE && id.device_luid == want
+                })
+                .with_context(|| format!("no Vulkan 1.3 device has adapter LUID {want:02x?}"))?,
+            // Any Vulkan 1.3 device, hardware first; a CPU (software) device only when nothing else exists (tests on
+            // lavapipe).
+            None => {
+                let kind = |pd: vk::PhysicalDevice| {
+                    // SAFETY: valid physical device.
+                    let p = unsafe { instance.get_physical_device_properties(pd) };
+                    (p.api_version >= vk::API_VERSION_1_3).then_some(p.device_type == vk::PhysicalDeviceType::CPU)
+                };
+                [false, true]
+                    .iter()
+                    .find_map(|&cpu| phys_devices.iter().find(|&&pd| kind(pd) == Some(cpu)))
+                    .copied()
+                    .context("no Vulkan 1.3 device found")?
+            }
         };
-        let phys = [false, true]
-            .iter()
-            .find_map(|&cpu| phys_devices.iter().find(|&&pd| kind(pd) == Some(cpu)))
-            .copied()
-            .context("no Vulkan 1.3 device found")?;
 
         // SAFETY: valid physical device.
         let (props, exts, qprops, mem_props) = unsafe {
@@ -226,7 +256,16 @@ impl Gpu {
         if !has_ext(&exts, ash::khr::push_descriptor::NAME) {
             bail!("the device lacks VK_KHR_push_descriptor");
         }
-        let enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+        let mut enabled: Vec<*const std::ffi::c_char> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+        // D3D11 texture import (win/vcam's ring) and its keyed mutex, where offered (Windows drivers).
+        let win32_mem = has_ext(&exts, ash::khr::external_memory_win32::NAME);
+        let keyed_mutex = win32_mem && has_ext(&exts, ash::khr::win32_keyed_mutex::NAME);
+        if win32_mem {
+            enabled.push(ash::khr::external_memory_win32::NAME.as_ptr());
+        }
+        if keyed_mutex {
+            enabled.push(ash::khr::win32_keyed_mutex::NAME.as_ptr());
+        }
 
         // A HIGH global-priority queue when this process may have one, so its work wins over desktop apps' work.
         // The driver lists HIGH for the family only when the process may use it (on Linux, CAP_SYS_NICE); otherwise
@@ -306,6 +345,8 @@ impl Gpu {
             };
             Dev {
                 push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
+                win32_mem: win32_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device)),
+                keyed_mutex,
                 _entry: entry,
                 instance,
                 device,

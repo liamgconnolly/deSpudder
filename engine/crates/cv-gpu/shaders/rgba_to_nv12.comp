@@ -1,0 +1,51 @@
+#version 450
+// Rgba16f working image -> NV12 (tight Y plane, then tight interleaved CbCr), the matrix and range in the push
+// constants (Nv12Format; the virtual camera declares BT.709 studio range). RGB is clamped to [0,1]; each chroma sample
+// is the mean of its 2x2 pixels (centred siting, as the input pass's cv2 2x resize assumes). One invocation packs 4x2
+// pixels: one Y word per row and one CbCr word.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1) buffer Out { uint nv12[]; } dst;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    float ys;  // 219 studio, 255 full
+    float yo;  // 16 studio, 0 full
+    float cs;  // 224 studio, 255 full
+    float kr;
+    float kb;
+    float kg;  // 1 - kr - kb
+} pc;
+
+uint pack4(vec4 v) {
+    uvec4 q = uvec4(clamp(floor(v + 0.5), 0.0, 255.0));
+    return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
+
+void main() {
+    uvec2 g = gl_GlobalInvocationID.xy;   // x: 4-pixel column group, y: row pair
+    uint qw = pc.w / 4u;
+    if (g.x >= qw || g.y * 2u >= pc.h) return;
+
+    vec4 y[2];
+    vec3 m[2] = vec3[2](vec3(0.0), vec3(0.0));
+    for (int r = 0; r < 2; r++) {
+        for (int i = 0; i < 4; i++) {
+            vec3 c = clamp(imageLoad(src, ivec2(g.x * 4u + uint(i), g.y * 2u + uint(r))).rgb, 0.0, 1.0);
+            y[r][i] = pc.yo + pc.ys * (pc.kr * c.r + pc.kg * c.g + pc.kb * c.b);
+            m[i / 2] += 0.25 * c;
+        }
+    }
+    vec2 c[2];
+    for (int k = 0; k < 2; k++) {
+        float l = pc.kr * m[k].r + pc.kg * m[k].g + pc.kb * m[k].b;
+        c[k] = 128.0 + pc.cs * vec2((m[k].b - l) / (2.0 * (1.0 - pc.kb)), (m[k].r - l) / (2.0 * (1.0 - pc.kr)));
+    }
+    uint row = g.y * 2u;
+    dst.nv12[row * qw + g.x] = pack4(y[0]);
+    dst.nv12[(row + 1u) * qw + g.x] = pack4(y[1]);
+    dst.nv12[pc.h * qw + g.y * qw + g.x] = pack4(vec4(c[0], c[1]));
+}
