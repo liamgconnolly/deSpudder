@@ -274,7 +274,7 @@ Nothing here changes the camera, its driver settings or the registry. Close ever
 ## Round 2 Stage 0: virtual camera probe (vcam, plans/R2-PLAN.md)
 
 `vcamsrc.dll` is our media source, loaded by the camera service; `vcamctl.exe` is the engine side. It only ever moves
-dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened. Logs and results
+dummy frames (grey, a moving bar, the frame's own time stamped in the top rows): no webcam is opened (Stage A's `--webcam`, below, opens it). Logs and results
 hold counts, names and times only. No screenshots or screen viewing while a preview is open.
 
        gh run download <run id> -n vcam -D $D\bin\vcam                       # vcamsrc.dll, vcamctl.exe, vcam.ps1
@@ -311,8 +311,11 @@ camera unchanged: native NV12 1920x1080 30 fps, read with Media Foundation only 
        .\vcamctl.exe consume --gpu --frames 300 --out $D\results\vcamA-gpu.json
 
 `--device N` picks the Nth camera that is not the probe (default 0; a miss lists the names seen). The engine still
-draws the sample-time stamp (a strip of grey/white 16x16 blocks along the top-left edge) so `consume` can check every
+draws the sample-time stamp (a strip of black/white 16x16 blocks along the top-left edge; "unchanged" means apart from it) so `consume` can check every
 frame; `--clean` leaves it out for a look in a real app such as the Camera app or Teams (then `consume` fails its stamp
 check by design). `run` adds: `frames_from`, `webcam` (its name), `webcam_frames_captured`, and
-`arrival_to_ring_median_ms` (a frame's arrival in vcamctl to its write into the ring). A frame's sample time is its
-arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's own delay is not included.
+`arrival_to_ring_median_ms` (from ReadSample returning a frame in vcamctl to its write into the ring, written frames
+only). Only the newest frame is written: if the source holds a slot, frames are dropped (`frames_skipped_slot_busy`).
+A frame's sample time is its arrival time in vcamctl, so `consume`'s engine-to-app latency starts there; the webcam's
+own delay is not included. If the webcam stops or errors, `run` ends at once with `end_reason` "webcam failed" and the
+reason on the console.

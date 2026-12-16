@@ -265,6 +265,8 @@ mod win {
             let mut cap: Option<Capture> = None;
             let (mut cam_frames, mut cam_name, mut cam_used) = (0u64, String::new(), 0u64);
             let mut to_ring: Vec<i64> = vec![];
+            let mut frame = vec![0u8; W as usize * H as usize * 3 / 2]; // swapped with the capture thread's buffer
+            let mut last_tick = Instant::now();
 
             let close = |o: Option<Opened>, reads: &mut u64, gpu: &mut u64, cpu: &mut u64, matched: &mut u64, written: &[i64]| {
                 if let Some(o) = o {
@@ -308,6 +310,7 @@ mod win {
                                     match Capture::start(d) {
                                         Ok(c) => {
                                             eprintln!("webcam: {}", c.name);
+                                            cam_used = 0;
                                             cam_name = c.name.clone();
                                             cap = Some(c);
                                         }
@@ -337,9 +340,19 @@ mod win {
                     }
                     3 => {
                         next += FRAME_100NS;
+                        if cap.as_ref().is_some_and(|c| !c.alive.load(Ordering::Acquire)) {
+                            cam_frames += cap.take().map_or(0, Capture::finish); // prints why
+                            end_reason = "webcam failed";
+                            break;
+                        }
                         let Some(o) = opened.as_ref() else { continue };
-                        // Liveness: no reads for 2 s means the source is gone without a Stop.
+                        // Liveness: no reads for 2 s means the source is gone without a Stop. A webcam stall offers the
+                        // source nothing to read, so the 2 s count from the first frame after one.
                         let r = o.hdr().read_count.load(Ordering::Acquire);
+                        if last_tick.elapsed() > Duration::from_secs(1) {
+                            last_reads = (r, Instant::now());
+                        }
+                        last_tick = Instant::now();
                         if r != last_reads.0 {
                             last_reads = (r, Instant::now());
                         } else if seq > 0 && last_reads.1.elapsed() > Duration::from_secs(2) {
@@ -352,31 +365,37 @@ mod win {
                         let (time, wrote) = match (&cap, webcam) {
                             // Stage A: the newest webcam frame, once; its time is its arrival here (MF system time).
                             (Some(c), Some((_, clean))) => {
-                                let l = c.latest.lock().unwrap();
-                                if l.n == cam_used {
-                                    continue;
-                                }
-                                cam_used = l.n;
-                                let r = write_frame(&ctx, &staging, o, l.time, |y, pitch| {
+                                // Swap the frame out so the capture thread is never held up by our write.
+                                let time = {
+                                    let mut l = c.latest.lock().unwrap();
+                                    if l.n == cam_used {
+                                        continue;
+                                    }
+                                    cam_used = l.n;
+                                    std::mem::swap(&mut l.data, &mut frame);
+                                    l.time
+                                };
+                                let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
                                     for row in 0..H as usize * 3 / 2 {
-                                        y[row * pitch..row * pitch + W as usize].copy_from_slice(&l.data[row * W as usize..(row + 1) * W as usize]);
+                                        y[row * pitch..row * pitch + W as usize].copy_from_slice(&frame[row * W as usize..(row + 1) * W as usize]);
                                     }
                                     if !clean {
-                                        stamp(y, pitch, l.time);
+                                        stamp(y, pitch, time);
                                     }
                                 });
-                                (l.time, r)
+                                (time, r)
                             }
                             _ => {
                                 let time = MFGetSystemTime();
                                 (time, write_frame(&ctx, &staging, o, time, |y, pitch| dummy(y, pitch, seq, time)))
                             }
                         };
-                        if webcam.is_some() && to_ring.len() < 1_000_000 {
-                            to_ring.push(MFGetSystemTime() - time);
-                        }
                         match wrote {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if webcam.is_some() && to_ring.len() < 1_000_000 {
+                                    to_ring.push(MFGetSystemTime() - time);
+                                }
+                            }
                             Ok(false) => {
                                 skipped += 1; // the source held the slot: drop this frame, keep going
                                 continue;
@@ -492,57 +511,81 @@ mod win {
     }
 
     /// The real webcam, read on its own thread for one streaming session (opened on the source's Start, closed on its
-    /// Stop, so the camera is off while no app streams). `evt` is set at every new frame.
+    /// Stop, so the camera is off while no app streams). `evt` is set at every new frame and when the thread ends;
+    /// `alive` goes false when it ends (a read error, the camera gone).
     struct Capture {
         name: String,
         latest: Arc<Mutex<Latest>>,
         evt: HANDLE,
         stop: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<Res<u64>>>,
+        alive: Arc<AtomicBool>,
+        done: mpsc::Receiver<Res<u64>>,
+        finished: bool,
     }
 
     impl Capture {
         /// Opens capture device `dev_n` (counting only cameras that are not this probe) at its native NV12 1920x1080
-        /// 30 fps type and starts reading; returns once the first type is set, or the reason it could not be.
+        /// 30 fps type and starts reading; returns once the type is set, or the reason it could not be.
         unsafe fn start(dev_n: usize) -> Res<Capture> {
             unsafe {
                 let evt = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
                 let latest = Arc::new(Mutex::new(Latest { data: vec![0; W as usize * H as usize * 3 / 2], ..Default::default() }));
-                let stop = Arc::new(AtomicBool::new(false));
+                let (stop, alive) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
                 let (tx, rx) = mpsc::channel();
-                let (l, s, e) = (latest.clone(), stop.clone(), evt.0 as usize); // HANDLE is not Send
-                let thread = std::thread::spawn(move || capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx));
-                match rx.recv() {
-                    Ok(Ok(name)) => Ok(Capture { name, latest, evt, stop, thread: Some(thread) }),
-                    Ok(Err(er)) => {
-                        let _ = thread.join();
-                        let _ = CloseHandle(evt);
-                        Err(er)
+                let (done_tx, done) = mpsc::channel();
+                let (l, s, al, e) = (latest.clone(), stop.clone(), alive.clone(), evt.0 as usize); // HANDLE is not Send
+                std::thread::spawn(move || {
+                    let r = capture_thread(dev_n, &l, &s, HANDLE(e as *mut _), &tx);
+                    al.store(false, Ordering::Release);
+                    let _ = done_tx.send(r);
+                    let _ = SetEvent(HANDLE(e as *mut _)); // wake the main loop to notice
+                });
+                let mut c = Capture { name: String::new(), latest, evt, stop, alive, done, finished: false };
+                // Opening a camera can stall: don't let it hang the run (the camera must still be removed at the end).
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Ok(name)) => {
+                        c.name = name;
+                        Ok(c)
                     }
-                    Err(_) => {
-                        let r = thread.join();
-                        let _ = CloseHandle(evt);
-                        Err(format!("capture thread ended: {:?}", r.map(|r| r.err())))
-                    }
+                    Ok(Err(er)) => Err(er),
+                    Err(_) => Err(c.shutdown().err().unwrap_or_else(|| "webcam did not open within 10 s".into())),
                 }
             }
         }
 
-        /// Stops the reader and returns how many frames it delivered.
-        fn finish(mut self) -> u64 {
-            self.stop.store(true, Ordering::Relaxed);
-            let n = match self.thread.take().map(|t| t.join()) {
-                Some(Ok(Ok(n))) => n,
-                Some(Ok(Err(er))) => {
-                    eprintln!("webcam: {er}");
-                    self.latest.lock().unwrap().n
-                }
-                _ => self.latest.lock().unwrap().n,
-            };
-            unsafe {
-                let _ = CloseHandle(self.evt);
+        /// Stops the reader; the frames it delivered, or why it ended. Waits at most 3 s: a reader stuck in ReadSample
+        /// is left behind (its event handle too) rather than holding up the camera's removal.
+        fn shutdown(&mut self) -> Res<u64> {
+            if self.finished {
+                return Ok(0);
             }
-            n
+            self.finished = true;
+            self.stop.store(true, Ordering::Relaxed);
+            match self.done.recv_timeout(Duration::from_secs(3)) {
+                Ok(r) => {
+                    unsafe {
+                        let _ = CloseHandle(self.evt);
+                    }
+                    r
+                }
+                Err(_) => Err("webcam reader did not stop within 3 s: left running".into()),
+            }
+        }
+
+        /// Stops the reader and returns how many frames it delivered, printing why it ended if that was an error.
+        fn finish(mut self) -> u64 {
+            self.shutdown().unwrap_or_else(|er| {
+                eprintln!("webcam: {er}");
+                self.latest.lock().unwrap().n
+            })
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            if let Err(er) = self.shutdown() {
+                eprintln!("webcam: {er}");
+            }
         }
     }
 
@@ -624,24 +667,43 @@ mod win {
                     let mut sample = None;
                     reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
                     let arrived = MFGetSystemTime();
-                    if f & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                        return Err("webcam ended its stream".into());
+                    if f & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
+                        return Err(format!("webcam stream ended (flags {f:#x})"));
                     }
                     let Some(sample) = sample else { continue };
-                    let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
-                    let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
-                    buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
-                    if len as usize != bytes {
-                        let _ = buf.Unlock();
-                        return Err(format!("webcam frame has {len} bytes, expected {bytes}"));
-                    }
-                    {
+                    let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
+                    // Rows may be padded: copy W bytes of each row at the buffer's pitch when it says what that is.
+                    let (w, rows) = (W as usize, H as usize * 3 / 2);
+                    let copy = |src: *const u8, pitch: usize| {
                         let mut l = latest.lock().unwrap();
-                        l.data.copy_from_slice(core::slice::from_raw_parts(ptr, bytes));
+                        for r in 0..rows {
+                            l.data[r * w..(r + 1) * w].copy_from_slice(core::slice::from_raw_parts(src.add(r * pitch), w));
+                        }
                         l.time = arrived;
                         l.n += 1;
+                    };
+                    match buf.cast::<IMF2DBuffer>() {
+                        Ok(b2) => {
+                            let (mut ptr, mut pitch) = (core::ptr::null_mut(), 0i32);
+                            b2.Lock2D(&mut ptr, &mut pitch).map_err(|e| e.to_string())?;
+                            if pitch < W as i32 {
+                                let _ = b2.Unlock2D();
+                                return Err(format!("webcam frame pitch {pitch} (bottom-up or short)"));
+                            }
+                            copy(ptr, pitch as usize);
+                            let _ = b2.Unlock2D();
+                        }
+                        Err(_) => {
+                            let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
+                            buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
+                            if len as usize != bytes {
+                                let _ = buf.Unlock();
+                                return Err(format!("webcam frame has {len} bytes, expected {bytes}"));
+                            }
+                            copy(ptr, w);
+                            let _ = buf.Unlock();
+                        }
                     }
-                    let _ = buf.Unlock();
                     got += 1;
                     let _ = SetEvent(evt);
                 }
