@@ -899,15 +899,16 @@ impl MediaStream {
             };
             if !st.running {
                 // The installed camera's source can outlive one vcamctl run: take this session's names from the file again.
-                if st.cfg.as_ref().is_some_and(|c| c.via == "config file") {
-                    let old = st.cfg.clone().unwrap();
+                // A source made before vcamctl ran (no config then) takes it now too, if it needs no creation-time flags.
+                if st.cfg.as_ref().is_none_or(|c| c.via == "config file") {
+                    let made = st.cfg.as_ref().map_or((0, false), |c| (c.own_mode, c.d3d_aware));
                     match read_cfg(None) {
-                        Some(c) if (c.own_mode, c.d3d_aware) != (old.own_mode, old.d3d_aware) => {
+                        Some(c) if (c.own_mode, c.d3d_aware) != made => {
                             return e(MF_E_NOT_INITIALIZED, "the engine's experiment flags changed since this source was made: close and reopen the app");
                         }
                         Some(c) => {
-                            if c.suffix != old.suffix {
-                                log(&format!("config file re-read at Start: suffix {} (was {})", c.suffix, old.suffix));
+                            if st.cfg.as_ref().is_none_or(|o| o.suffix != c.suffix) {
+                                log(&format!("config file read at Start: suffix {}", c.suffix));
                             }
                             st.cfg = Some(c);
                         }

@@ -23,7 +23,8 @@ No frame reaches an app yet. The riskiest parts are Windows-only and untested:
 3. Holding the webcam only while an app uses the virtual camera, and never leaving it on by mistake.
 
 ## Design fixed for this round (not knobs)
-- Lifetime: Session lifetime, CurrentUser access. The camera exists only while the engine holds the virtual camera object
+- Lifetime (superseded 2026-12-16: the camera is now registered once at install with System lifetime, because Edge
+  running in the background never listed a camera that appeared after it started; see win/README.md): Session lifetime, CurrentUser access. The camera exists only while the engine holds the virtual camera object
   (it goes when the engine exits), so apps list it only while the engine runs: the shipped app starts at sign-in and
   idles, and P5 below is that standing cost. Stage 0 confirms this.
 - Registration: the media source is a Rust COM DLL (windows crate, static C runtime) in C:\Program Files\deSpudder\

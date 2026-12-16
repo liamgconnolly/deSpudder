@@ -126,8 +126,8 @@ mod win {
                 None,
             )
             .map_err(|e| format!("MFCreateVirtualCamera: {e}"))?;
-            let r = if add { cam.Start(None) } else { cam.Remove() };
-            // No Shutdown: the handle is released on drop; a System camera stays registered until Remove.
+            // After Start, no Shutdown: the handle is released on drop and a System camera stays registered until Remove.
+            let r = if add { cam.Start(None) } else { cam.Remove().and_then(|_| cam.Shutdown()) };
             r.map_err(|e| format!("IMFVirtualCamera::{}: {e}", if add { "Start" } else { "Remove" }))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" {}", if add { "registered (System lifetime, this user)" } else { "removed" });
             Ok(vec![("mode", q(if add { "register" } else { "unregister" })), ("ok", "true".into())])
@@ -361,9 +361,22 @@ mod win {
             let cfg = EngineCfg { suffix: suffix.clone(), sid: sid.clone(), session, force_cpu: cpu, d3d_aware, own_mode: own_alloc };
             let path = cfg_path();
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, cfg.to_text())
+            let text = cfg.to_text();
+            std::fs::write(&tmp, &text)
                 .and_then(|_| std::fs::rename(&tmp, &path))
                 .map_err(|e| format!("write {}: {e} (is the camera installed? vcam.ps1 install)", path.display()))?;
+            // Deleted on every exit, error or not; a newer run's config (another vcamctl) is left alone.
+            struct CfgFile(std::path::PathBuf, String);
+            impl Drop for CfgFile {
+                fn drop(&mut self) {
+                    if std::fs::read_to_string(&self.0).is_ok_and(|t| t == self.1)
+                        && let Err(e) = std::fs::remove_file(&self.0)
+                    {
+                        eprintln!("remove {}: {e}", self.0.display());
+                    }
+                }
+            }
+            let cfg_file = CfgFile(path, text);
             eprintln!("config written for the installed camera \"{FRIENDLY_NAME}\" (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
 
             let t0 = Instant::now();
@@ -546,10 +559,9 @@ mod win {
             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
             end_capture(&mut cap, &mut cams);
             // An app that opens the camera after this exit gets no config, and its Start fails ("is vcamctl run up?").
-            let cfg_removed = std::fs::remove_file(&path).map(|_| true).unwrap_or_else(|e| {
-                eprintln!("remove {}: {e}", path.display());
-                false
-            });
+            let cfg_path = cfg_file.0.clone();
+            drop(cfg_file);
+            let cfg_removed = !cfg_path.exists();
             for h in [start_evt, stop_evt, timer, QUIT] {
                 let _ = CloseHandle(h);
             }

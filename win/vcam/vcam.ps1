@@ -78,18 +78,24 @@ if ($sac -eq 1) { Write-Host "Smart App Control is ON: the camera service may re
 if ($Action -eq "install") {
     $src = Join-Path $PSScriptRoot "vcamsrc.dll"
     if (-not (Test-Path $src)) { throw "vcamsrc.dll is not next to this script ($PSScriptRoot)" }
+    # A folder (or a junction) someone else made at this name first would keep them its owner: refuse it.
+    if ((Test-Path $data) -and ((Get-Item $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$data is a link: remove it first" }
     New-Item -ItemType Directory -Force $bin, $logs | Out-Null
     Free-Dll { Copy-Item -Force $src $dll }
     # Only Administrators and SYSTEM own the data folder (ProgramData would let any user create files in it, and undo
     # deletes it recursively); LocalService (S-1-5-19), which runs Frame Server, may write the logs folder, and Users may
     # read it (the log holds counts and names only).
+    & icacls $data /setowner "*S-1-5-32-544" /T /C | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $data /setowner failed ($LASTEXITCODE)" }
     & icacls $data /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $data failed ($LASTEXITCODE)" }
     & icacls $logs /grant "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $logs failed ($LASTEXITCODE)" }
     $cfg = Join-Path $data "vcam"
     New-Item -ItemType Directory -Force $cfg | Out-Null
-    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value   # elevation keeps the same user
+    # Elevation keeps the same user when it is an administrator account; elevating as another account would give that
+    # account the camera (CurrentUser access) and this folder.
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     & icacls $cfg /grant "*$($me):(OI)(CI)M" "*S-1-5-19:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls $cfg failed ($LASTEXITCODE)" }
     $p = Start-Process regsvr32 -ArgumentList "/s", "`"$dll`"" -Wait -PassThru
