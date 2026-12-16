@@ -1,4 +1,4 @@
-//! `~/.config/clearvideo/look.toml`: the user's live tunables, written by clearvideo-tray, and their mapping to the
+//! `look.toml`: the user's live tunables, written by clearvideo-tray, and their mapping to the
 //! post-chain's and the pre-chain's parameters, plus the background settings and the `.cvbg` picture loader.
 //!
 //! ```toml
@@ -23,7 +23,6 @@
 //! `background_image` that is neither empty nor an absolute path makes the file invalid: [`LookFile::reload`] then
 //! logs one line and keeps the look it had. The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
 
-use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_post::{Edge, LookParams, srgb_to_linear};
@@ -270,11 +269,6 @@ fn edge(step: i8) -> Edge {
 }
 
 impl Look {
-    /// `$XDG_CONFIG_HOME/clearvideo/look.toml`, else `~/.config/clearvideo/look.toml`.
-    pub fn default_path() -> Option<PathBuf> {
-        xdg_dir("XDG_CONFIG_HOME", ".config").map(|base| base.join("clearvideo/look.toml"))
-    }
-
     /// Parses the file's text.
     pub fn parse(text: &str) -> Result<Look> {
         toml::from_str(text).map_err(Into::into)
@@ -391,7 +385,7 @@ pub fn load_cvbg(gpu: &Gpu, path: &Path) -> Result<Image> {
     Ok(img)
 }
 
-/// The engine's look source: the file it re-reads on SIGHUP and the look in force.
+/// The engine's look source: the file it re-reads on request and the look in force.
 pub struct LookFile {
     path: Option<PathBuf>,
     current: Look,

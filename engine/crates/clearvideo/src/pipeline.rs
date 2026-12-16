@@ -1,4 +1,4 @@
-//! The per-frame image path shared by `run` and `offline`: camera JPEG in, final working image out.
+//! The per-frame image path: camera JPEG in, final working image out.
 //!
 //! decode → `PreChain::submit` (one GPU submission: the pre-chain and every net input of the frame) → the nets due on
 //! the frame in one `Nets::run` (one NPU wait): the backbone on the 224² input → `Svdlut` (heads, EMA 0.8, tables);
@@ -17,7 +17,6 @@ mod hands;
 
 use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Reactions, Segmentation, SegmentationTiming, load_cvbg};
-use crate::signals;
 use crate::state::BackgroundState;
 use anyhow::{Context, Result, anyhow};
 use cv_gpu::{Buffer, DecodeTimings, Decoder, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
@@ -30,8 +29,9 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const WIDTH: u32 = cv_camera::WIDTH;
-pub const HEIGHT: u32 = cv_camera::HEIGHT;
+/// The camera frame size (1080p).
+pub const WIDTH: u32 = 1920;
+pub const HEIGHT: u32 = 1080;
 /// EMA of the six SVDLUT parameter tensors (`Enhancer._smooth`).
 pub const SVDLUT_EMA: f32 = 0.8;
 /// After an NPU error the nets are compiled afresh after this long, doubling up to `NPU_RETRY_MAX` until a run on
@@ -231,7 +231,7 @@ impl Pipeline {
     }
 
     /// Waits until the look's background picture is loaded (or failed). `offline` calls it after `set_look`, so that
-    /// a replay does not depend on how fast that was; `run` never waits for it.
+    /// a replay does not depend on how fast that was; a live caller never waits for it.
     pub fn settle(&mut self) {
         if let Some(e) = &mut self.enhance {
             e.bg.take_loaded(true);
@@ -668,8 +668,9 @@ impl BgState {
             Err(anyhow!("background_image is not set"))
         } else {
             let (gpu, file) = (gpu.clone(), path.to_path_buf());
-            // The loader inherits the blocked signals, as do the threads the GPU driver starts on it.
-            signals::blocked(|| std::thread::Builder::new().name("cv-bg".into()).spawn(move || load_cvbg(&gpu, &file)))
+            std::thread::Builder::new()
+                .name("cv-bg".into())
+                .spawn(move || load_cvbg(&gpu, &file))
                 .context("could not start the background picture loader")
         };
         match started {
@@ -764,9 +765,8 @@ impl NpuLink {
     /// Compiles the nets of `models`, loads the SVDLUT heads beside them and runs the backbone and YuNet once.
     fn open(models: PathBuf) -> Result<(NpuLink, Svdlut)> {
         let fix = || format!("{}; {NPU_FIX}", models.display());
-        // OpenVINO starts threads: they must not take the signals the engine thread waits on.
-        let mut nets = signals::blocked(|| Nets::open(&models, NPU_DEVICE))
-            .with_context(|| format!("the nets are not usable from {}", fix()))?;
+        let mut nets =
+            Nets::open(&models, NPU_DEVICE).with_context(|| format!("the nets are not usable from {}", fix()))?;
         let heads = std::fs::read(models.join(cv_npu::HEADS_FILE))
             .with_context(|| format!("reading the SVDLUT heads from {}", fix()))?;
         let svdlut = Svdlut::from_bytes(&heads).with_context(|| format!("the SVDLUT heads in {}", fix()))?;
@@ -786,7 +786,7 @@ impl NpuLink {
             if Instant::now() < self.retry_at {
                 return Ok(None);
             }
-            match signals::blocked(|| Nets::open(&self.models, NPU_DEVICE)) {
+            match Nets::open(&self.models, NPU_DEVICE) {
                 Ok(nets) => self.nets = nets,
                 Err(_) => {
                     self.retry_later();

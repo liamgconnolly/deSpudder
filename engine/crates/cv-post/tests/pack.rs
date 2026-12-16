@@ -1,6 +1,6 @@
 //! The chain's last pass (ShadowToe and Sharpen in one pass, packing the frame) against the passes it replaces: the
 //! toe's own pass, the sharpen of its output and the output converters. Bit for bit on the golden frames, for the
-//! image, the loopback's YUYV and offline's rgb24; each frame with its golden black point and with the toe forced on
+//! image, YUYV and offline's rgb24; each frame with its golden black point and with the toe forced on
 //! and off.
 
 mod common;

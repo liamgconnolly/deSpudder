@@ -1,5 +1,5 @@
-//! Needs the RADV GPU, VA-API (radeonsi JPEG decode), `ffmpeg`, `cjpeg` and `glslc` on the machine, as the engine
-//! and its build do.
+//! Needs a Vulkan GPU, VA-API JPEG decode, `ffmpeg`, `cjpeg` and `glslc` on the machine, as the engine and its build
+//! do.
 
 mod common;
 

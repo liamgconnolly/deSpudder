@@ -1,16 +1,13 @@
 //! The face path: the faces in use (detected on every `FACE_EVERY`-th frame, smoothed, held between detections and
-//! through misses, up to `FACE_SLOTS` of them, one the AE primary) and the UVC ROI driver that steers the camera's
-//! auto exposure to the primary.
+//! through misses, up to `FACE_SLOTS` of them, one the AE primary).
 //!
 //! Detection itself is YuNet in `Nets::run` on the face input the pre-chain writes, called from `Pipeline` on the
-//! frames `FaceTracker::due` names; the ROI driver runs from `run` on the primary's box.
+//! frames `FaceTracker::due` names.
 
 use crate::pipeline::{HEIGHT, WIDTH};
-use cv_camera::Camera;
 use cv_npu::Face;
 use cv_post::{Birth, FACE_SLOTS, FaceSlot};
 use std::f64::consts::PI;
-use std::io::ErrorKind;
 
 /// Face detection runs on every `FACE_EVERY`-th frame (15 Hz at the camera's 30 fps), from the first frame after a
 /// reset: the prototype's frames 0, 2, 4, ... (`chains.run_chain`), which the end-to-end metric reproduces.
@@ -19,14 +16,6 @@ pub const FACE_EVERY: u32 = 2;
 pub fn frame_ns(index: u64) -> u64 {
     index * 1_000_000_000 / 30
 }
-
-/// At most one ROI write per 500 ms (2 Hz).
-pub const ROI_INTERVAL_NS: u64 = 500_000_000;
-/// The ROI follows the face only once the face centre moved by more than this share of the applied rect's width
-/// (x) or height (y)...
-const ROI_DEAD_ZONE_SHIFT: f32 = 0.15;
-/// ... or its width or height changed by more than this share.
-const ROI_DEAD_ZONE_SIZE: f32 = 0.2;
 
 // The box filter: `chains.FaceTrack`'s One Euro filter (Casiez et al., CHI 2012), constants and arithmetic the same
 // so that the boxes match the prototype's. Time is the fixed period between detections at 30 fps.
@@ -434,7 +423,7 @@ impl FaceTracker {
         self.primary
     }
 
-    /// The primary's box: what the ROI driver follows.
+    /// The primary's box.
     pub fn primary_rect(&self) -> Option<[u32; 4]> {
         self.primary.and_then(|p| self.slots[p].as_ref()).map(Slot::rect)
     }
@@ -448,70 +437,6 @@ impl FaceTracker {
     pub fn post_faces(&self) -> [Option<FaceSlot>; FACE_SLOTS] {
         self.slots.each_ref().map(|s| s.as_ref().map(|s| FaceSlot { rect: s.rect(), ramp: s.ramp, birth: s.birth }))
     }
-}
-
-/// Points the camera's ROI auto exposure at the face box (`face_roi`): at most every `ROI_INTERVAL_NS`, and only
-/// when the face left a dead zone around the rect last applied. A missing face keeps the current ROI. One driver
-/// per open camera (a new camera starts with the full frame; cv-camera reapplies the ROI itself after a reopen).
-#[derive(Debug)]
-pub struct RoiDriver {
-    enabled: bool,
-    applied: Option<[u32; 4]>,
-    /// Frame timestamp (CLOCK_MONOTONIC ns) of the last write attempt.
-    last_ns: Option<u64>,
-    failing: bool,
-}
-
-impl RoiDriver {
-    pub fn new(enabled: bool) -> RoiDriver {
-        RoiDriver { enabled, applied: None, last_ns: None, failing: false }
-    }
-
-    /// The rect to write at `now_ns` for the face box in use, if any.
-    pub fn due(&self, face: Option<[u32; 4]>, now_ns: u64) -> Option<[u32; 4]> {
-        let face = face.filter(|_| self.enabled)?;
-        if self.last_ns.is_some_and(|t| now_ns.saturating_sub(t) < ROI_INTERVAL_NS) {
-            return None;
-        }
-        match self.applied {
-            Some(a) if !left_dead_zone(a, face) => None,
-            _ => Some(face),
-        }
-    }
-
-    /// Writes the ROI when [`RoiDriver::due`]. Failures are logged once per run of failures; a camera without ROI
-    /// controls turns the driver off.
-    pub fn update(&mut self, cam: &mut Camera, face: Option<[u32; 4]>, now_ns: u64) {
-        let Some(rect) = self.due(face, now_ns) else { return };
-        self.last_ns = Some(now_ns);
-        match cam.set_roi(Some(rect)) {
-            Ok(()) => {
-                self.applied = Some(rect);
-                self.failing = false;
-            }
-            Err(e) if e.kind() == ErrorKind::Unsupported => {
-                eprintln!("clearvideo: {e}; face_roi has no effect on this camera");
-                self.enabled = false;
-            }
-            Err(e) => {
-                if !self.failing {
-                    eprintln!("clearvideo: setting the camera ROI to {rect:?} failed: {e}");
-                }
-                self.failing = true;
-            }
-        }
-    }
-}
-
-fn left_dead_zone(applied: [u32; 4], face: [u32; 4]) -> bool {
-    let [ax, ay, aw, ah] = applied.map(|v| v as f32);
-    let [fx, fy, fw, fh] = face.map(|v| v as f32);
-    let shift_x = (fx + fw / 2.0 - (ax + aw / 2.0)).abs();
-    let shift_y = (fy + fh / 2.0 - (ay + ah / 2.0)).abs();
-    shift_x > ROI_DEAD_ZONE_SHIFT * aw
-        || shift_y > ROI_DEAD_ZONE_SHIFT * ah
-        || (fw / aw - 1.0).abs() > ROI_DEAD_ZONE_SIZE
-        || (fh / ah - 1.0).abs() > ROI_DEAD_ZONE_SIZE
 }
 
 #[cfg(test)]
@@ -591,21 +516,6 @@ mod tests {
         // 13 px per detection is 0.05 widths per 1/15 s, 0.75 widths/s: the box trails by under a tenth of a width.
         let lag = (800 + 13 * 59 + 130) as i64 - (t.current().unwrap()[0] + 130) as i64;
         assert!((0..26).contains(&lag), "lag {lag} px");
-    }
-
-    #[test]
-    fn roi_follows_the_face_at_most_at_2_hz_outside_the_dead_zone() {
-        let mut d = RoiDriver::new(true);
-        let face = [800, 480, 260, 350];
-        assert_eq!(d.due(None, 0), None);
-        assert_eq!(d.due(Some(face), 0), Some(face));
-        (d.applied, d.last_ns) = (Some(face), Some(0));
-        let moved = [800 + 60, 480, 260, 350];
-        assert_eq!(d.due(Some(moved), ROI_INTERVAL_NS - 1), None, "faster than 2 Hz");
-        assert_eq!(d.due(Some(moved), ROI_INTERVAL_NS), Some(moved));
-        let jitter = [800 + 20, 480 - 20, 280, 330];
-        assert_eq!(d.due(Some(jitter), 10 * ROI_INTERVAL_NS), None, "inside the dead zone");
-        assert_eq!(RoiDriver::new(false).due(Some(face), 0), None, "face_roi off");
     }
 
     fn face(x: u32, w: u32) -> Face {

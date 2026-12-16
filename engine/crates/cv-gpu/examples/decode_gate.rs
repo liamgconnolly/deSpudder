@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<()> {
     let skip = (n / 10).min(5);
     for (name, v) in [
         ("VA submit (CPU: buffers, begin/render/end)", &mut sub),
-        ("VA sync (wait for the VCN job)", &mut sync),
+        ("VA sync (wait for the decode job)", &mut sync),
         ("convert dispatch (GPU timestamps)", &mut conv),
         ("decode() wall total", &mut wall),
     ] {

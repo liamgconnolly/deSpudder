@@ -78,14 +78,15 @@ win/                       Windows tools (mftool, ovbench, vkprobe, vcam) and Py
 plans/                     closed round plans, kept for the record
 ```
 
-Inherited Linux code, being removed:
+Inherited Linux code, kept for now:
 
 ```text
-engine/crates/cv-camera    V4L2 webcam capture
-engine/crates/cv-output    v4l2loopback output
-engine/crates/clearvideo   its Linux front end (main.rs, run.rs and their helpers)
-engine/crates/cv-gpu       its VA-API MJPEG decode (decoder.rs, va.rs)
+engine/crates/cv-gpu       its VA-API MJPEG decode (decoder.rs, va.rs, jpeg.rs)
+engine/crates/clearvideo   the `offline` command (main.rs, offline.rs, tools/e2e.py)
 ```
+
+Together they are the Linux-only replay path of the reference-match harness, kept until a Windows input path replaces
+it.
 
 ## Building and testing
 

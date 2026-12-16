@@ -1,12 +1,11 @@
 //! The whole enhancement pipeline (decode, pre-chain, NPU face detection on its cadence and backbone, SVDLUT,
-//! post-chain with the face box, rgb24 conversion, the scalar record `run --stats` shares, and the `--record` packet
-//! and `--stats` line hand-offs) makes no Rust heap allocation per frame after warm-up, driven by the offline path;
+//! post-chain with the face box, rgb24 conversion, the scalar record `run --stats` shares, and the `--stats` line
+//! hand-off) makes no Rust heap allocation per frame after warm-up, driven by the offline path;
 //! nor does it with the background on, blurred or replaced (the segmentation input pass, the mask upload, the
 //! segmentation calls, the hand-off, the compositor's passes, its scalars and the `background` status). A separate
 //! test binary, so the counting allocator sees only this test's thread and the pipeline's NPU threads; the tests run
 //! one at a time, so each sees its own pipeline's.
 
-use clearvideo::clip;
 use clearvideo::face::FACE_EVERY;
 use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Reactions, Segmentation, SegmentationTiming};
 use clearvideo::offline::Offline;
@@ -89,14 +88,10 @@ fn steady_state_frames_do_not_allocate() {
     // The scalar records land in a buffer reserved up front (a few hundred bytes per frame), so writing them does not
     // allocate, and afterwards they show what the measured frames did.
     let (mut rgb, mut json) = (BufWriter::with_capacity(1 << 20, sink()), Vec::with_capacity(1 << 20));
-    // `run --record`'s and `run --stats`' hand-offs on the frame thread (the writer threads are not counted: the
-    // counter is per thread).
-    let tmp = |ext: &str| std::env::temp_dir().join(format!("cv-alloc-test-{}.{ext}", std::process::id()));
-    let (clip_path, stats_path) = (tmp("mjpeg"), tmp("jsonl"));
-    let clip = clip::create(&clip_path).unwrap();
+    // `run --stats`' hand-off on the frame thread (the writer thread is not counted: the counter is per thread).
+    let stats_path = std::env::temp_dir().join(format!("cv-alloc-test-{}.jsonl", std::process::id()));
     let rec = Recorder::create(&stats_path).unwrap();
     let mut frames = packets.iter().enumerate().map(|(i, p)| {
-        clip.push(p);
         off.frame(&gpu, i, p, &mut rgb, &mut json).unwrap();
         let t = i as u64 * 33_333_333;
         let f = FrameRecord {
@@ -107,7 +102,7 @@ fn steady_state_frames_do_not_allocate() {
             write_ns: t + 20_000_000,
             cpu_ms: 1.0,
             yuyv_ms: 0.5,
-            record_dropped: Some(clip.dropped()),
+            record_dropped: Some(0),
         };
         rec.frame(&f, off.pipeline());
     });
@@ -131,14 +126,10 @@ fn steady_state_frames_do_not_allocate() {
     assert!(detections >= n / FACE_EVERY as usize && with_face == n, "the measured frames must run the face path");
     assert_eq!((with_median, with_calib), (n, n), "every record carries the face-core median and the calibration");
     assert_eq!((allocations, face_allocations), (0, 0));
-    assert_eq!(clip.dropped(), 0);
     assert_eq!(rec.dropped(), 0);
-    drop((clip, rec));
-    let recorded = std::fs::read(&clip_path).unwrap();
+    drop(rec);
     let stats = std::fs::read_to_string(&stats_path).unwrap();
-    std::fs::remove_file(&clip_path).unwrap();
     std::fs::remove_file(&stats_path).unwrap();
-    assert!(recorded == packets.concat(), "the recording must hold every packet, in order");
     let lines: Vec<&str> = stats.lines().collect();
     assert_eq!(lines.len(), packets.len(), "the stats file must hold a line per frame");
     assert!(lines.iter().enumerate().all(|(i, l)| l.starts_with(&format!("{{\"seq\":{i},"))), "in order");

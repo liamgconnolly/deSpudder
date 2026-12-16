@@ -219,7 +219,7 @@ impl Gpu {
         };
         let name = props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
 
-        // A compute queue; prefer a family without graphics (RADV's async compute queue).
+        // A compute queue; prefer a family without graphics (an async compute queue).
         let usable = |q: &vk::QueueFamilyProperties| {
             q.queue_flags.contains(vk::QueueFlags::COMPUTE) && q.timestamp_valid_bits > 0
         };
@@ -257,9 +257,9 @@ impl Gpu {
             }
         }
 
-        // A HIGH global-priority queue when this process may have one: amdgpu maps it to its high-priority compute
-        // ring, whose waves win launch arbitration over desktop apps' work. The kernel grants it only with
-        // CAP_SYS_NICE, and RADV lists HIGH for the family only then; otherwise the default (MEDIUM) queue.
+        // A HIGH global-priority queue when this process may have one, so its work wins over desktop apps' work.
+        // The driver lists HIGH for the family only when the process may use it (on Linux, CAP_SYS_NICE); otherwise
+        // the default (MEDIUM) queue.
         let want_high = has_ext(&exts, ash::khr::global_priority::NAME) && {
             // SAFETY: valid physical device; the extension is supported, so the chained struct is understood.
             let n = unsafe { instance.get_physical_device_queue_family_properties2_len(phys) };
@@ -357,7 +357,7 @@ impl Gpu {
         Ok(Gpu { dev: Arc::new(dev) })
     }
 
-    /// Device name, e.g. "AMD Radeon 890M Graphics (RADV STRIX1)".
+    /// Device name, as the driver reports it.
     pub fn name(&self) -> &str {
         &self.dev.name
     }
@@ -366,11 +366,6 @@ impl Gpu {
     /// (`sudo setcap cap_sys_nice+ep <exe>`); without it the queue has the default priority.
     pub fn high_priority(&self) -> bool {
         self.dev.high_priority
-    }
-
-    /// Whether dma-buf image import (VK_EXT_external_memory_dma_buf + VK_EXT_image_drm_format_modifier) exists.
-    pub fn has_dmabuf_import(&self) -> bool {
-        self.dev.dmabuf.is_some()
     }
 
     /// Command buffers submitted to the queue since the device was created (each is one fence wait or more).

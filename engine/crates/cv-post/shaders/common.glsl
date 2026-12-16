@@ -28,8 +28,8 @@ vec3 to_srgb(vec3 x) {
     return mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, lessThanEqual(x, vec3(0.0031308)));
 }
 
-// The pixel to store in an rgba16f image, rounded to the nearest fp16 value (ties to even): RADV converts on store
-// by truncation, which biases every stage by half an fp16 step. Exact: frexp gives the exponent, ldexp scales.
+// The pixel to store in an rgba16f image, rounded to the nearest fp16 value (ties to even): a driver may convert on
+// store by truncation, which biases every stage by half an fp16 step. Exact: frexp gives the exponent, ldexp scales.
 vec4 px16(vec3 x) {
     ivec3 e;
     frexp(x, e);                          // |x| = m * 2^e, m in [0.5, 1)

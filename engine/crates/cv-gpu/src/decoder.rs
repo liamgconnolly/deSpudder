@@ -1,4 +1,4 @@
-//! MJPEG decode on the VCN engine through VA-API, imported into Vulkan without a copy.
+//! MJPEG decode on the GPU's video engine through VA-API, imported into Vulkan without a copy.
 //!
 //! The VA surface (YUYV 4:2:2) is exported once as a dma-buf and imported once as a Vulkan image; every frame is
 //! decoded into the same surface, so per frame only `vaSyncSurface` and one conversion dispatch remain.
@@ -72,7 +72,7 @@ impl fmt::Display for ExportInfo {
 pub struct DecodeTimings {
     /// CPU time to build the VA buffers and submit the job (vaCreateBuffer .. vaEndPicture).
     pub submit_ms: f32,
-    /// Wall time of `vaSyncSurface`: the VCN decode job still running after the submit.
+    /// Wall time of `vaSyncSurface`: the decode job still running after the submit.
     pub sync_ms: f32,
     /// The conversion dispatch on the compute queue (GPU timestamps).
     pub convert_ms: f32,
@@ -532,7 +532,7 @@ fn import_surface(
     }
 }
 
-/// MJPEG -> Rgba16f. Decodes on the VCN engine with VA-API (`VAProfileJPEGBaseline`, 4:2:2) into a surface shared
+/// MJPEG -> Rgba16f. Decodes on the video engine with VA-API (`VAProfileJPEGBaseline`, 4:2:2) into a surface shared
 /// with Vulkan, then converts to the working image with full-range BT.601.
 pub struct Decoder {
     /// The last conversion, until `finish` (or the next `decode`) collects it. First, so that a drop waits for it

@@ -1,5 +1,5 @@
-//! `clearvideo offline`: run recorded MJPEG packets (a golden take, or a `run --record` clip) through the pipeline
-//! `run` uses and write the final frames plus the per-frame scalars `run --stats` records.
+//! `clearvideo offline`: run recorded MJPEG packets (a golden take, or a recorded clip) through the pipeline and
+//! write the final frames plus the per-frame scalars.
 //!
 //! The input is one continuous take from a fresh state: a packet `run --record` dropped (`record_dropped`), a camera
 //! reopen or a new streaming session inside a clip is just the next frame here, so the replay's frame count is the
@@ -81,7 +81,7 @@ impl Offline {
         Ok(Offline { pipe: Pipeline::new(gpu, enhance)?, rgb: Rgb8Out::new(gpu, WIDTH, HEIGHT)? })
     }
 
-    /// The pipeline, for a `run --stats` record of the last frame.
+    /// The pipeline, for a stats record of the last frame.
     pub fn pipeline(&self) -> &Pipeline {
         &self.pipe
     }

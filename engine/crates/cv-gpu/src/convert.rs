@@ -1,4 +1,4 @@
-//! Working image -> packed output formats (YUYV for the loopback, rgb24 for offline output), and host transfers.
+//! Working image -> packed output formats (YUYV, and rgb24 for offline output), and host transfers.
 //!
 //! A frame's producer can pack it in its own last pass instead (cv-post's sharpen): it writes the converter's buffer
 //! through [`PackOut`] in the converter's layout, which saves this module's pass and a submission.

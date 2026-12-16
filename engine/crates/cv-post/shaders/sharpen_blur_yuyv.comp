@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // ShadowToe + Sharpen composited over the blurred frame (sharpen.glsl, BG_BLUR) writing YUYV words into YuyvOut's
-// buffer (the loopback frame).
+// buffer.
 
 #define OUT_YUYV
 #define BG_BLUR

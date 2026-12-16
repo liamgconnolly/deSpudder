@@ -128,10 +128,8 @@ version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "cv-camera",
  "cv-gpu",
  "cv-npu",
- "cv-output",
  "cv-post",
  "cv-pre",
  "half",
@@ -154,13 +152,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "cv-camera"
-version = "1.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "cv-gpu"
 version = "1.1.0"
 dependencies = [
@@ -177,13 +168,6 @@ dependencies = [
  "openvino",
  "openvino-sys",
  "serde_json",
-]
-
-[[package]]
-name = "cv-output"
-version = "1.1.0"
-dependencies = [
- "libc",
 ]
 
 [[package]]
