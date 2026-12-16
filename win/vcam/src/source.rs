@@ -394,11 +394,12 @@ impl MediaSource {
                 Some(c) => log(&format!("config via {}: suffix {}, session {}, sid {}, force_cpu {}, own_alloc {} (mode {})", c.via, c.suffix, c.session, c.sid, c.force_cpu, c.own_alloc, c.own_mode)),
                 None => log("no usable config from the engine (virtual camera attributes or config file): stream start will fail"),
             }
-            let own_alloc = cfg.as_ref().is_some_and(|c| c.own_alloc);
+            // Without a config yet (the app came before vcamctl run), assume run's default, which Start then checks.
+            let own_alloc = cfg.as_ref().map_or(DEFAULT_OWN_MODE != 0, |c| c.own_alloc);
             if own_alloc {
                 log("own allocator on: GetAllocatorUsage will answer custom if Frame Server asks");
             }
-            let stream = ComObject::new(MediaStream::new(cfg)?);
+            let stream = ComObject::new(MediaStream::new(cfg, own_alloc)?);
             let sd = stream.descriptor.clone();
             let descriptor = MFCreatePresentationDescriptor(Some(&[Some(sd)]))?;
             let src = ComObject::new(MediaSource {
@@ -609,6 +610,8 @@ struct Transport {
     /// gpu_done's event (own allocator only; auto-reset, made on first use) and how many copies it gave up waiting on.
     done_evt: HANDLE,
     done_late: u64,
+    /// Per sample sent: engine stamp to the sample's hand-over to Frame Server (100 ns), for the stop line's tail.
+    sent_lat: Vec<i64>,
     /// The ring could not be opened on the sample's device (another adapter?): use the CPU copy for this stream.
     gpu_off: bool,
 }
@@ -694,7 +697,7 @@ impl Transport {
             // The Transport owns the handles and view from here.
             g.0.clear();
             g.1 = None;
-            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, done_evt: HANDLE::default(), done_late: 0, gpu_off: false };
+            let t = Transport { section, view, frame_evt, start_evt, stop_evt, _dev: dev, ctx, tex, tex_handles, staging: staging.unwrap(), mgr_tex: None, first_logged: false, done_evt: HANDLE::default(), done_late: 0, gpu_off: false, sent_lat: vec![] };
             let h = t.hdr();
             h.version.store(VERSION, Ordering::Relaxed);
             h.width.store(W, Ordering::Relaxed);
@@ -771,6 +774,8 @@ struct Shared {
     st: Mutex<State>,
     queue: IMFMediaEventQueue,
     shut: AtomicBool,
+    /// Own GPU allocator: fixed when the source is made (GetAllocatorUsage's answer), whatever config comes later.
+    own: bool,
 }
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
@@ -784,7 +789,7 @@ pub struct MediaStream {
 }
 
 impl MediaStream {
-    fn new(cfg: Option<Cfg>) -> Result<MediaStream> {
+    fn new(cfg: Option<Cfg>, own: bool) -> Result<MediaStream> {
         unsafe {
             let mut a = None;
             MFCreateAttributes(&mut a, 8)?;
@@ -810,6 +815,7 @@ impl MediaStream {
                 descriptor,
                 source: Mutex::new(None),
                 sh: Arc::new(Shared {
+                    own,
                     st: Mutex::new(State {
                         running: false,
                         cfg,
@@ -838,7 +844,7 @@ impl MediaStream {
 
     fn set_allocator(&self, a: IMFVideoSampleAllocatorEx) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
-        if st.cfg.as_ref().is_some_and(|c| c.own_alloc) {
+        if self.sh.own {
             log("allocator offered by Frame Server: ignored (own GPU allocator)");
             return Ok(());
         }
@@ -852,7 +858,7 @@ impl MediaStream {
 
     fn set_manager(&self, m: Option<IMFDXGIDeviceManager>) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
-        if st.cfg.as_ref().is_some_and(|c| c.own_alloc) {
+        if self.sh.own {
             // Our allocator and manager must stay on the ring's device: another manager would move the samples.
             log(&format!("D3D manager offered by Frame Server ({}): ignored (own GPU allocator)", if m.is_some() { "a manager" } else { "null" }));
             return Ok(());
@@ -891,7 +897,7 @@ impl MediaStream {
     fn start(&self, ty: &IMFMediaType) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
         unsafe {
-            let own = st.cfg.as_ref().is_some_and(|c| c.own_alloc);
+            let own = self.sh.own;
             let alloc = match st.allocator.clone() {
                 Some(a) => Some(a),
                 None if own => None, // made below, on the transport's device
@@ -899,9 +905,9 @@ impl MediaStream {
             };
             if !st.running {
                 // The installed camera's source can outlive one vcamctl run: take this session's names from the file again.
-                // A source made before vcamctl ran (no config then) takes it now too, if it needs no creation-time flags.
+                // A source made before vcamctl ran (no config then) takes it now too, if its flags match run's defaults.
                 if st.cfg.as_ref().is_none_or(|c| c.via == "config file") {
-                    let made = st.cfg.as_ref().map_or((0, false), |c| (c.own_mode, c.d3d_aware));
+                    let made = st.cfg.as_ref().map_or((DEFAULT_OWN_MODE, false), |c| (c.own_mode, c.d3d_aware));
                     match read_cfg(None) {
                         Some(c) if (c.own_mode, c.d3d_aware) != made => {
                             return e(MF_E_NOT_INITIALIZED, "the engine's experiment flags changed since this source was made: close and reopen the app");
@@ -1008,16 +1014,22 @@ impl MediaStream {
             }
         }
         let mut st = self.sh.st.lock().unwrap();
-        let own = st.cfg.as_ref().is_some_and(|c| c.own_alloc);
+        let own = self.sh.own;
         if let Some(t) = st.transport.take() {
             let h = t.hdr();
             log(&format!(
-                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}{}",
+                "stream stopped: {} samples delivered ({} GPU, {} CPU) for {} requests, engine wrote {}; engine stamp to hand-over to Frame Server {}{}",
                 h.read_count.load(Ordering::Relaxed),
                 h.gpu_samples.load(Ordering::Relaxed),
                 h.cpu_samples.load(Ordering::Relaxed),
                 st.requests,
                 h.write_seq.load(Ordering::Relaxed),
+                {
+                    let mut v = t.sent_lat.clone();
+                    v.sort_unstable();
+                    let at = |q: usize| v[(v.len() * q / 100).min(v.len() - 1)] as f64 / 1e4;
+                    if v.is_empty() { "n/a".to_string() } else { format!("median {:.2} ms, p99 {:.2} ms, max {:.2} ms", at(50), at(99), at(100)) }
+                },
                 if own { format!(", sent before the GPU copy was known done {}", t.done_late) } else { String::new() }
             ));
             drop(t);
@@ -1028,7 +1040,7 @@ impl MediaStream {
             }
         }
         // Our own allocator lives on this session's device: the next Start makes a new one.
-        if st.cfg.as_ref().is_some_and(|c| c.own_alloc) {
+        if self.sh.own {
             st.allocator = None;
             if let Some((m, h)) = st.manager.take() {
                 unsafe {
@@ -1284,7 +1296,7 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
         let sample = alloc.AllocateSample()?;
         let buf = sample.GetBufferByIndex(0)?;
         let force_cpu = st.cfg.as_ref().is_some_and(|c| c.force_cpu);
-        let own = st.cfg.as_ref().is_some_and(|c| c.own_alloc);
+        let own = sh.own;
         let dxgi = buf.cast::<IMFDXGIBuffer>().ok();
         if !t.first_logged {
             t.first_logged = true;
@@ -1500,6 +1512,9 @@ unsafe fn deliver(sh: &Shared, st: &mut State, seq: u64, token: Option<IUnknown>
             sample.SetUnknown(&MFSampleExtension_Token, tok)?;
         }
         sh.queue.QueueEventParamUnk(MEMediaSample.0 as u32, &GUID::zeroed(), S_OK, &sample)?;
+        if t.sent_lat.len() < 1_000_000 {
+            t.sent_lat.push(MFGetSystemTime() - time);
+        }
         let h = t.hdr();
         h.read_count.fetch_add(1, Ordering::Release);
         h.last_read_time.store(time, Ordering::Release);

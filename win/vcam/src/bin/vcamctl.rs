@@ -21,8 +21,9 @@
 //!       Opens the probe camera like an app would (Source Reader, NV12 1080p30), reads N frames and checks that the
 //!       sample time the engine stamped arrived unchanged. --gpu hands the reader a D3D11 device and passes only if
 //!       DXGI (GPU) samples arrive. `run --cpu` makes the source use its CPU copy. `run --d3d-aware` makes the source report
-//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). `run --own-allocator [plain|keyed|nt|nt-nomutex]` makes the
-//!       source allocate its own GPU samples on its device instead of Frame Server's system-memory ones (experiment). Saves counts and times only; no pixels are written anywhere.
+//!       MF_SA_D3D11_AWARE (experiment: does Frame Server then call SetD3DManager?). By default the source allocates its own GPU samples (NT handle +
+//!       keyed mutex) on its device; `run --frame-server-allocator` takes Frame Server's system-memory ones instead, and
+//!       `run --own-allocator [plain|keyed|nt|nt-nomutex]` picks the shared-texture kind (experiments). Saves counts and times only; no pixels are written anywhere.
 
 #[cfg(not(windows))]
 fn main() {
@@ -78,13 +79,17 @@ mod win {
         let (json, code) = match args.first().map(String::as_str) {
             Some("run") => {
                 let has = |f: &str| args.iter().any(|a| a == f);
-                if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
-                    return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
+                let fs_alloc = has("--cpu") || has("--d3d-aware") || has("--frame-server-allocator");
+                if has("--own-allocator") && fs_alloc {
+                    return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu, --d3d-aware or --frame-server-allocator".into());
                 }
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
-                // --own-allocator [plain|keyed|nt|nt-nomutex]: which shared textures the source's own samples use (plain if bare)
+                // --own-allocator [plain|keyed|nt|nt-nomutex]: which shared textures the source's own samples use (plain if
+                // bare). Default nt (NT handle + keyed mutex: the mode that delivered GPU frames on the laptop); the
+                // experiments above, or --frame-server-allocator, take Frame Server's system-memory samples instead.
                 let own = match args.iter().position(|a| a == "--own-allocator") {
-                    None => 0,
+                    None if fs_alloc => 0,
+                    None => DEFAULT_OWN_MODE,
                     Some(i) => match args.get(i + 1).map(String::as_str) {
                         Some("keyed") => 2,
                         Some("nt") => 3,
@@ -100,7 +105,7 @@ mod win {
             Some("register") => (camera(true)?, 0),
             Some("unregister") => (camera(false)?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json] | register | unregister (both elevated, by vcam.ps1)".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex] | --frame-server-allocator] [--webcam [--device N] [--clean]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | enum [--out f.json] | register | unregister (both elevated, by vcam.ps1)".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -577,7 +582,7 @@ mod win {
                 ("stale_closes", stale_closes.to_string()),
                 ("force_cpu", cpu.to_string()),
                 ("d3d_aware", d3d_aware.to_string()),
-                ("own_allocator", q(["off", "plain", "keyed", "nt", "nt-nomutex"][own_alloc as usize])),
+                ("own_allocator", q(["frame-server", "plain", "keyed", "nt", "nt-nomutex"][own_alloc as usize])),
                 ("frames_from", q(if webcam.is_some() { "webcam" } else { "dummy" })),
                 ("webcam", q(&cams.name)),
                 ("webcam_clean", webcam.is_some_and(|w| w.1).to_string()),
@@ -1063,9 +1068,11 @@ mod win {
             let mut first_tex = String::new();
             let mut times = vec![];
             let mut arrivals = vec![];
+            let mut calls = vec![]; // when each ReadSample that returned a frame was called
             let mut first_ms = None;
             while got < frames && t0.elapsed() < Duration::from_secs(60 + frames as u64 / 10) {
                 let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                let called = MFGetSystemTime();
                 reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
                 if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
                     gaps += 1;
@@ -1079,6 +1086,7 @@ mod win {
                 PROGRESS.store(got, Ordering::Relaxed);
                 times.push(ts);
                 arrivals.push(MFGetSystemTime());
+                calls.push(called);
                 let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
                 // GPU samples are counted and also read back (MF copies a DXGI buffer to memory on Lock2D), so the
                 // stamp is checked on both paths; a buffer that cannot be locked is counted, not failed.
@@ -1133,6 +1141,14 @@ mod win {
             let lat_med = lat.get(lat.len() / 2).copied().unwrap_or(0.0);
             let lat_p95 = lat.get((lat.len() * 95 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
             let lat_p99 = lat.get((lat.len() * 99 / 100).min(lat.len().saturating_sub(1))).copied().unwrap_or(0.0);
+            // Where a latency tail comes from: time blocked in ReadSample (waiting on the camera stack), and the app's
+            // own time per frame between returning and asking again (a slow app leaves frames queued behind it).
+            let p99 = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v.get((v.len() * 99 / 100).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
+            };
+            let read_wait_p99 = p99(calls.iter().zip(&arrivals).map(|(c, a)| (a - c) as f64 / 1e4).collect());
+            let app_work_p99 = p99(arrivals.iter().zip(calls.iter().skip(1)).map(|(a, c)| (c - a) as f64 / 1e4).collect());
             // --gpu must really get GPU samples; without it the stamp must be read on every frame it could lock.
             let pass = got == frames && stamp_ok == stamp_checked && if gpu { dxgi > 0 } else { stamp_checked > 0 };
             Ok((
@@ -1155,6 +1171,8 @@ mod win {
                     ("engine_to_app_median_ms", format!("{lat_med:.3}")),
                     ("engine_to_app_p95_ms", format!("{lat_p95:.3}")),
                     ("engine_to_app_p99_ms", format!("{lat_p99:.3}")), // R2-PLAN H3's criterion is p99
+                    ("read_wait_p99_ms", format!("{read_wait_p99:.3}")),
+                    ("app_work_p99_ms", format!("{app_work_p99:.3}")),
                     ("pass", pass.to_string()),
                 ],
                 if pass { 0 } else { 2 },
