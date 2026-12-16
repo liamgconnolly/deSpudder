@@ -12,9 +12,9 @@ Third-party code and models
 SVDLUT (https://github.com/WontaeaeKim/SVDLUT), Apache License 2.0
   - bench/enhance_lut.py re-implements its network and its CPU slicing/LUT-transform kernel in PyTorch.
   - bench/parity/svd/ holds a copy of its CPU kernel and an adapted binding (parity tests only).
-  - The engine runs the PPR10K retoucher "c" checkpoint (pretrained/ppr10K_c.pth) as its colour and tone net.
+  - The engine runs the PPR10K retoucher "b" checkpoint (pretrained/ppr10K_b.pth) as its colour and tone net.
     bench/setup.sh and win/export_svdlut.py download it; win/export_svdlut.py exports its ResNet-18 backbone to ONNX
-    (run with OpenVINO) and bench/export_heads.py its heads (svdlut_heads.bin), both derived from that checkpoint.
+    (run with OpenVINO) and bench/export_heads.py its heads (svdlut_ppr10k_b_heads.bin), both derived from that checkpoint.
 
 YuNet face detector (https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), MIT License,
 Copyright (c) 2020 Shiqi Yu

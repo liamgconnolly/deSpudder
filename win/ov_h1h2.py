@@ -32,7 +32,7 @@ from ovsession import CORE, compile_model, execution_devices, port_name
 
 FILES = {
     "yunet": "yunet.onnx",
-    "svdlut": "svdlut_ppr10k_c_backbone.onnx",
+    "svdlut": "svdlut_ppr10k_b_backbone.onnx",
     "longpipe": "medium_matting_landscape.onnx",
     "palm": G.PALM_FILE,
     "landmarks": G.HAND_FILE,

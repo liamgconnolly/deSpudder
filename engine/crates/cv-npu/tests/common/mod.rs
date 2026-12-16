@@ -48,7 +48,7 @@ impl Take {
     }
 }
 
-/// The bytes of `svdlut_heads.bin` from `$CV_NPU_HEADS_DIR`, else [`cv_npu::models_dir`]. None (with a message) when
+/// The bytes of `svdlut_ppr10k_b_heads.bin` from `$CV_NPU_HEADS_DIR`, else [`cv_npu::models_dir`]. None (with a message) when
 /// it is missing.
 pub fn heads() -> Option<Vec<u8>> {
     let dir = std::env::var_os("CV_NPU_HEADS_DIR").map(PathBuf::from).unwrap_or_else(cv_npu::models_dir);

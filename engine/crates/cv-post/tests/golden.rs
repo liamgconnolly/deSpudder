@@ -7,7 +7,7 @@ use common::{DARK, Golden, MULTI, TAKES, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
     Birth, FACE_SLOTS, FaceStat, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain,
-    PostParams, PostState, ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
+    PostParams, PostState, ShadowToe, Sharpen, SvdlutApply, NetMix, WIDTH, face_fade,
 };
 
 const STAGE_DB: f64 = 45.0;
@@ -64,7 +64,7 @@ fn stages_match_golden() {
             let input = |name: &str| upload_rgb(&gpu, &g.spatial(f, name), w, h).unwrap();
 
             let (gtab, ltab, bias) = tables.frame(f);
-            let db_svd = stage(svdlut.run(&gpu, &input("pre"), gtab, ltab, bias).unwrap(), "svdlut");
+            let db_svd = stage(svdlut.run(&gpu, &input("pre"), gtab, ltab, bias, NetMix::default()).unwrap(), "svdlut");
 
             // a face frame is one with a face box (face_present); the golden median exists exactly there
             assert_eq!(median[f].is_nan(), faces[f].is_none(), "{take} f{f}: face_core_median vs face presence");

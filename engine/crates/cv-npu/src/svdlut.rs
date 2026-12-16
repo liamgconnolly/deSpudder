@@ -1,6 +1,6 @@
 //! SVDLUT PPR10K on the CPU: heads, rank-8 LUT reconstruction, EMA and table folding.
 //!
-//! # `svdlut_heads.bin` (written by `bench/export_heads.py` into [`crate::models_dir`])
+//! # `svdlut_ppr10k_b_heads.bin` (written by `bench/export_heads.py` into [`crate::models_dir`])
 //!
 //! All little-endian:
 //!
@@ -38,7 +38,8 @@ use anyhow::{Context, Result, ensure};
 /// Backbone feature count.
 pub const FEATURES: usize = 512;
 /// The heads file, beside the prepared models ([`crate::models_dir`]).
-pub const HEADS_FILE: &str = "svdlut_heads.bin";
+/// Named by retoucher (as the backbone, nets.rs `BACKBONE`), so another checkpoint's heads are never loaded.
+pub const HEADS_FILE: &str = "svdlut_ppr10k_b_heads.bin";
 
 const LUT_V: usize = 33;
 const LUT_SV: usize = 8;
@@ -137,7 +138,7 @@ pub struct Svdlut {
 }
 
 impl Svdlut {
-    /// Parses the bytes of `svdlut_heads.bin` (format above).
+    /// Parses the bytes of `svdlut_ppr10k_b_heads.bin` (format above).
     pub fn from_bytes(heads: &[u8]) -> Result<Svdlut> {
         let heads = parse(heads).context("not a valid SVDLUT heads file")?;
         Ok(Svdlut {

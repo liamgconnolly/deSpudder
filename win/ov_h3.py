@@ -31,7 +31,7 @@ from ovsession import OVSession  # noqa: E402
 PLAN = dict(faces=200, empty=20, flicker=30, hands=40)  # requested counts (plan H3; flicker: this script's choice)
 HAND_FLOOR = 10  # fewer hand frames than this: Palm and Landmarks NOT RUN
 FACE_FLOOR = 100  # face-set frames with a face (fp32), half the plan's 200: fewer and YuNet is NOT RUN
-FILES = dict(yunet="yunet.onnx", longpipe="medium_matting_landscape.onnx", svdlut="svdlut_ppr10k_c_backbone.onnx",
+FILES = dict(yunet="yunet.onnx", longpipe="medium_matting_landscape.onnx", svdlut="svdlut_ppr10k_b_backbone.onnx",
              palm=G.PALM_FILE, hand=G.HAND_FILE)
 
 

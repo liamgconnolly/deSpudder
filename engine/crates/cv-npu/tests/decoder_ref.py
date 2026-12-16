@@ -128,7 +128,7 @@ def main() -> int:
         save(out, "net_luma", luma, "u1")
         rgb224 = rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)
         save(out, "net_rgb224", rgb224, "u1")
-        save(out, "net_features", run("svdlut_ppr10k_c_backbone.u8.onnx", rgb224[None])["features"], "<f4")
+        save(out, "net_features", run("svdlut_ppr10k_b_backbone.u8.onnx", rgb224[None])["features"], "<f4")
         rgbx = rng.integers(0, 256, (320, 512, 4), dtype=np.uint8)
         save(out, "net_rgbx", rgbx, "u1")
         a = run("medium_matting_landscape.u8.onnx", rgbx[None, :, :, :3])["alpha"]

@@ -115,11 +115,13 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
        $env:UV_PROJECT_ENVIRONMENT = "$D\venv-r1"
        uv sync --project win --locked
        uv run --project win python win\fetch_models.py
-       uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_c_backbone.onnx; prints its sha256
+       uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_b_backbone.onnx; prints its sha256
+       $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared   # its heads -> svdlut_ppr10k_b_heads.bin (the engine reads both; the file names carry the retoucher)
 
-`export_svdlut.py` downloads the PPR10K retoucher c checkpoint (sha256-pinned, as bench/setup.sh) into
+`export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
 `$D\models\weights\svdlut`, exports the ResNet-18 backbone (input `x` [1,3,224,224], output `features` [1,512]) and
-checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`.
+checks onnxruntime against torch before printing `OK <sha256>`. Undo: delete `$D\venv-r1`; the heads file:
+`Remove-Item $D\models\prepared\svdlut_ppr10k_b_heads.bin`.
 
 ## Recordings (raw NV12, plan rev 11)
 
@@ -403,7 +405,7 @@ the laptop; delete them with the take unless Liam says keep. Prints numbers only
 
        & $D\bin\mftool.exe record ...                     # a 20 s NV12 1920x1080 take into $D\recordings (as in Recordings)
        uv run --project win python win\export_svdlut.py   # once: the SVDLUT checkpoint (already there after Round 1)
-       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--face N] [--model c|a|b|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
+       uv run --project win python win\beforeafter.py <take name> [--start N --frames N] [--blur] [--no-face] [--no-svdlut] [--face N] [--model b|a|c|fivek] [--strength S] [--neutral] [--variant-only] [--windows START:COUNT,...]
 
 Writes `beforeafter-<take>.mp4` (left raw, right 14_maf, 3840x1080 H.264 at 30 fps, needs ffmpeg as above) and three
 side-by-side PNG stills. A 20 s take is about 10 min; `--frames 300` halves it. The done line says how many frames had a
@@ -415,11 +417,11 @@ of everything that can change skin: the SVDLUT colour stage (trained on PPR10K p
 run on the whole scene. `--no-svdlut` writes a version without SVDLUT; with both flags it writes one
 `beforeafter-<take>-noface-nosvdlut.mp4` with both off. That is 14_maf minus a stage, a diagnostic comparison and not a
 tuned look: denoise, the highlight anchor and saturation (MafTone), the shadow toe and the sharpen still run, and they
-were tuned with SVDLUT in front, so expect it flatter. `--model a|b|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or b,
-or FiveK; c ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
+were tuned with SVDLUT in front, so expect it flatter. `--model a|c|fivek` swaps the colour net's checkpoint (PPR10K retoucher a or c,
+or FiveK; b ships; the others are fetched on first use, sha256-pinned as bench/setup.sh), `--strength S` blends
 raw + S*(net - raw), and `--neutral` evaluates each frame's colour table on a grey ramp and scales the channels (by at
 most 2x either way) so greys stay grey. They join the flags above in the one extra version (suffix e.g.
-`-netb-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
+`-netc-s0.50-neutral`, only what differs from the shipped net) and not with `--no-svdlut`. Every run ends with a Lab
 summary per version against the raw take, numbers only, on every 10th frame: the b* shift of near-neutral pixels, the
 chroma ratio of coloured pixels, and the hue shift of the face (+ is towards yellow), each for the whole chain and for
 up to the colour net (denoise, then the net), with the face's L* change, and one line per version with the face lift's

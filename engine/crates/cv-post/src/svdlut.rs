@@ -3,14 +3,16 @@
 //! stage the golden tests check). The chain has no SVDLUT image: the passes that read its output apply it themselves.
 
 use crate::tone::face_core;
-use crate::{FACE_SLOTS, GTAB_LEN, LTAB_LEN, check_size, groups, put_f32, shaders};
+use crate::{FACE_SLOTS, GTAB_LEN, LTAB_LEN, NetMix, check_size, groups, put_f32, shaders};
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
 const LV2: usize = 33 * 33;
-/// Upload layout (std430 `Tables` in the shaders): bias as a vec4, ltab as `[pair][v][u]` vec4 of the three colours,
-/// then gtab as given.
-const LT_OFFSET: usize = 16;
+/// Upload layout (std430 `Tables` in the shaders): bias as a vec4, the mix as a vec4 (neutral gains r, g, b, then the
+/// strength), ltab as `[pair][v][u]` vec4 of the three colours, then gtab as given.
+const LT_OFFSET: usize = 32;
+const LV: usize = 33;
+const GV: usize = 17;
 const GT_OFFSET: usize = LT_OFFSET + 3 * LV2 * 16;
 const TABLE_BYTES: usize = GT_OFFSET + GTAB_LEN * 4;
 
@@ -25,11 +27,12 @@ impl SvdlutTables {
     }
 
     /// Write the folded tables (the `PostParams` layouts) into the mapped upload buffer.
-    pub(crate) fn set(&mut self, gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> Result<()> {
+    pub(crate) fn set(&mut self, gtab: &[f32], ltab: &[f32], bias: [f32; 3], mix: NetMix) -> Result<()> {
         ensure!(gtab.len() == GTAB_LEN, "gtab has {} floats, expected {GTAB_LEN} ([3][3][17][17])", gtab.len());
         ensure!(ltab.len() == LTAB_LEN, "ltab has {} floats, expected {LTAB_LEN} ([3][3][33][33])", ltab.len());
+        let gains = if mix.neutral { neutral_gains(gtab, ltab, bias) } else { [1.0; 3] };
         let m = self.buf.mapped_mut();
-        for (i, v) in bias.into_iter().chain([0.0]).enumerate() {
+        for (i, v) in bias.into_iter().chain([0.0]).chain(gains).chain([mix.strength]).enumerate() {
             put_f32(m, i, v);
         }
         let lt = &mut m[LT_OFFSET..GT_OFFSET];
@@ -52,6 +55,37 @@ impl SvdlutTables {
     pub(crate) fn buffer(&self) -> &Buffer {
         &self.buf
     }
+}
+
+/// grid_sample's tap (align_corners=True, border): the lower vertex and the weight of the upper (shaders/svdlut.glsl).
+fn tap(v: f32, n: usize) -> (usize, f32) {
+    let p = ((v + 1.0) * 0.5 * (n - 1) as f32).clamp(0.0, (n - 1) as f32);
+    let i = (p as usize).min(n - 2);
+    (i, p - i as f32)
+}
+
+/// The neutral gains of a frame's tables (bench/chains.py `Model`, `neutral`): the tables on a grey ramp of 19 values
+/// 0.05 .. 0.95 at grid vertex (0, 0), where every pixel but the last row and column sits; each output channel clamped
+/// to [0, 1] and summed over the ramp; gain = clip(mean of the three sums / the channel's sum, 0.5, 2).
+pub(crate) fn neutral_gains(gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> [f32; 3] {
+    let mut sum = [0f32; 3];
+    for i in 0..19 {
+        let img = (0.05 + 0.05 * i as f32) * 2.0 - 1.0;
+        let (j, f) = tap(img, GV);
+        let (l, fl) = tap(img, LV);
+        for (c, s) in sum.iter_mut().enumerate() {
+            let g = |k: usize, j: usize| gtab[((c * 3 + k) * GV + j) * GV];
+            let line = |k: usize| g(k, j) * (1.0 - f) + g(k, j + 1) * f;
+            let lut = |pair: usize| {
+                let at = |v: usize, u: usize| ltab[((c * 3 + pair) * LV + v) * LV + u];
+                (at(l, l) * (1.0 - fl) + at(l, l + 1) * fl) * (1.0 - fl) + (at(l + 1, l) * (1.0 - fl) + at(l + 1, l + 1) * fl) * fl
+            };
+            let o = g(0, 0) + (line(1) + line(2)) + (lut(0) + lut(1) + lut(2)) + bias[c];
+            *s += o.clamp(0.0, 1.0);
+        }
+    }
+    let mean = sum.iter().sum::<f32>() / 3.0;
+    sum.map(|s| (mean / s.max(1e-6)).clamp(0.5, 2.0))
 }
 
 /// The SVDLUT as a pass of its own, writing its output image.
@@ -79,9 +113,9 @@ impl SvdlutApply {
     }
 
     /// Apply the tables (`gtab` `[c][k][v][u]`, `ltab` `[c][pair][v][u]`, see `PostParams`) to `input`.
-    pub fn run(&mut self, gpu: &Gpu, input: &Image, gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> Result<&Image> {
+    pub fn run(&mut self, gpu: &Gpu, input: &Image, gtab: &[f32], ltab: &[f32], bias: [f32; 3], mix: NetMix) -> Result<&Image> {
         check_size(input, self.w, self.h)?;
-        self.tables.set(gtab, ltab, bias)?;
+        self.tables.set(gtab, ltab, bias, mix)?;
         let mut cmd = gpu.begin()?;
         cmd.dispatch(
             &self.pipe,
@@ -174,5 +208,45 @@ impl SvdlutStats {
     /// The median of face slot `slot`'s histogram (after the submission completed); resets it.
     pub(crate) fn face_median(&mut self, slot: usize) -> Result<f32> {
         self.face[slot].take_quantile(0.5).context("the face core is empty")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_gains_of_a_flat_table() {
+        // Only the bias: every grey maps to it, so the gains are mean / channel (bounded to 0.5 .. 2).
+        let (g, l) = (vec![0f32; GTAB_LEN], vec![0f32; LTAB_LEN]);
+        let k = neutral_gains(&g, &l, [0.5, 0.25, 0.5]);
+        let mean = (0.5 + 0.25 + 0.5) / 3.0;
+        for (got, want) in k.iter().zip([mean / 0.5, mean / 0.25, mean / 0.5]) {
+            assert!((got - want).abs() < 1e-5, "{k:?}");
+        }
+        assert_eq!(neutral_gains(&g, &l, [0.9, 0.1, 0.9])[1], 2.0); // bounded
+        // The identity in the r-g pair table's red channel (ltab[0][0][v][u] = (u / 32)): grey in, grey out for red.
+        let mut l = vec![0f32; LTAB_LEN];
+        for v in 0..LV {
+            for u in 0..LV {
+                l[v * LV + u] = u as f32 / 32.0;
+                l[((3 + 1) * LV + v) * LV + u] = u as f32 / 32.0; // green, pair rb
+                l[((6 + 2) * LV + v) * LV + u] = u as f32 / 32.0; // blue, pair gb
+            }
+        }
+        let k = neutral_gains(&g, &l, [0.0; 3]);
+        assert!(k.iter().all(|v| (v - 1.0).abs() < 1e-5), "{k:?}");
+        // The grid's x-line (k = 1) at vertex u = 0 only: channel c reads 0.1 (c + 1) whatever the grey; any other u
+        // or k would read zeros and pin the gain to 2.
+        let mut g = vec![0f32; GTAB_LEN];
+        for c in 0..3 {
+            for v in 0..GV {
+                g[((c * 3 + 1) * GV + v) * GV] = 0.1 * (c + 1) as f32;
+            }
+        }
+        let k = neutral_gains(&g, &vec![0f32; LTAB_LEN], [0.0; 3]);
+        for (c, got) in k.iter().enumerate() {
+            assert!((got - 0.2 / (0.1 * (c + 1) as f32)).abs() < 1e-5, "{k:?}");
+        }
     }
 }

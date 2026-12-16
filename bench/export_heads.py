@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Export the heads of the shipped SVDLUT PPR10K retoucher (`bench/enhance_lut.SVDLUT_SHIPPED`: every non-backbone
-tensor of the checkpoint, the ones `bench/enhance_lut.SVDLUT.heads` holds) to `<out>/svdlut_heads.bin` for the Rust
+tensor of the checkpoint, the ones `bench/enhance_lut.SVDLUT.heads` holds) to `<out>/<SVDLUT_SHIPPED>_heads.bin`
+(svdlut_ppr10k_b_heads.bin) for the Rust
 `cv_npu::Svdlut`.
 
     python bench/export_heads.py --out <dir> [--ckpt <checkpoint.pth>]
 
-Format of `svdlut_heads.bin` (all little-endian):
+Format of `svdlut_ppr10k_b_heads.bin` (all little-endian):
     offset 0   8 bytes   magic  b"CVSVDLUT"
     offset 8   u32       format version, 1
     offset 12  u32       n = number of f32 values that follow (118698)
@@ -39,12 +40,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from enhance_lut import SVDLUT_SHIPPED_CKPT  # noqa: E402
+from enhance_lut import SVDLUT_SHIPPED, SVDLUT_SHIPPED_CKPT  # noqa: E402
 
 MAGIC = b"CVSVDLUT"
 VERSION = 1
 CKPT = SVDLUT_SHIPPED_CKPT
-NAME = "svdlut_heads.bin"
+NAME = f"{SVDLUT_SHIPPED}_heads.bin"  # named by retoucher, so the engine never pairs a backbone with another's heads
 
 # (head prefix, bank name, generator rows, bank rows); generator input is the 512 backbone features.
 HEADS = (
