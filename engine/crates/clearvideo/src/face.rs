@@ -10,7 +10,7 @@ use cv_post::{Birth, FACE_SLOTS, FaceSlot};
 use std::f64::consts::PI;
 
 /// Face detection runs on every `FACE_EVERY`-th frame (15 Hz at the camera's 30 fps), from the first frame after a
-/// reset: the prototype's frames 0, 2, 4, ... (`chains.run_chain`), which the end-to-end metric reproduces.
+/// reset: the prototype's frames 0, 2, 4, ... (`chains.run_chain`), the frames it detects on.
 pub const FACE_EVERY: u32 = 2;
 /// The source time (ns) of frame `index` of a replay: the recording's frames are at 30 fps.
 pub fn frame_ns(index: u64) -> u64 {

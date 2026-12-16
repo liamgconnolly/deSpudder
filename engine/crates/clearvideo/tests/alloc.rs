@@ -1,12 +1,15 @@
 //! The whole enhancement pipeline (pre-chain, NPU face detection on its cadence and backbone, SVDLUT, post-chain,
-//! rgb24 conversion and the scalar record) with the background on, blurred or replaced (the segmentation input pass,
-//! the mask upload, the segmentation calls, the hand-off, the compositor's passes, its scalars and the `background`
-//! status) makes no Rust heap allocation per frame after warm-up, on synthetic frames. A separate test binary, so the
-//! counting allocator sees only this test's thread and the pipeline's NPU threads.
+//! rgb24 conversion and the scalar record) makes no Rust heap allocation per frame after warm-up, on synthetic frames:
+//! with the background off; with it on, blurred or replaced (the segmentation input pass, the mask upload, the
+//! segmentation calls, the hand-off, the compositor's passes, its scalars and the `background` status); and with
+//! reactions on (the hand sampling schedule and the hands thread). The synthetic frames hold no face or hand, so the
+//! face-box, multi-face and gesture paths are not covered here. A separate test binary, so the counting allocator sees
+//! only this test's thread and the pipeline's NPU threads; the tests run one at a time, so each sees its own pipeline's.
 
 mod common;
 
-use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, SegmentationTiming};
+use clearvideo::face::FACE_EVERY;
+use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Reactions, Segmentation, SegmentationTiming};
 use clearvideo::state::BackgroundState;
 use common::{Replay, frames};
 use cv_gpu::Gpu;
@@ -14,6 +17,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{BufWriter, sink};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
@@ -23,6 +27,14 @@ thread_local! {
 static FACE_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Allocations on the segmentation thread (`cv-seg`), which runs the segmentation calls.
 static SEG_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+/// Allocations on the hands thread (`cv-hands`), which runs the palm and hand-landmark nets.
+static HAND_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Counting;
 
@@ -35,6 +47,8 @@ fn count() {
         FACE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     } else if name.starts_with(b"cv-seg\0") {
         SEG_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    } else if name.starts_with(b"cv-hands\0") {
+        HAND_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -60,6 +74,40 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// The default look (background and reactions off) over 60 synthetic frames: after a 3-frame warm-up, every measured
+/// frame runs face detection on its cadence and carries the calibration, and neither the frame thread nor the face
+/// thread allocates.
+#[test]
+fn background_off_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
+    let gpu = Gpu::new().unwrap();
+    // 60 frames (a golden take's length), from eight distinct synthetic frames uploaded up front.
+    let images = frames(&gpu, 8);
+    let mut off = Replay::new(&gpu);
+    // The scalar records land in a buffer reserved up front (a few hundred bytes per frame), so writing them does not
+    // allocate, and afterwards they show what the measured frames did.
+    let (mut rgb, mut json) = (BufWriter::with_capacity(1 << 20, sink()), Vec::with_capacity(1 << 20));
+    let mut frames = (0..60).map(|i| off.frame(&gpu, i, &images[i % images.len()], &mut rgb, &mut json));
+    // Warm-up: the pre-chain's first frame takes the short path; command slots and their scratch lists are created
+    // on first use.
+    frames.by_ref().take(3).for_each(drop);
+    let (before, face_before) = (ALLOCATIONS.with(Cell::get), FACE_ALLOCATIONS.load(Ordering::Relaxed));
+    let n = frames.count();
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    let face_allocations = FACE_ALLOCATIONS.load(Ordering::Relaxed) - face_before;
+    let records: Vec<&str> = std::str::from_utf8(&json).unwrap().lines().skip(3).collect();
+    let detections = records.iter().filter(|r| r.contains("\"face_detect\":true")).count();
+    let with_calib = records.iter().filter(|r| r.contains("\"nlf\":[") && r.contains("\"rej\":[")).count();
+    println!(
+        "{allocations} heap allocations ({face_allocations} on the face thread) in {n} steady-state synthetic frames \
+         ({detections} face detections)"
+    );
+    assert_eq!(records.len(), n);
+    assert!(detections >= n / FACE_EVERY as usize, "the measured frames must run face detection on its cadence");
+    assert_eq!(with_calib, n, "every record carries the calibration");
+    assert_eq!((allocations, face_allocations), (0, 0));
+}
+
 /// The background on, Blur and then Image, at both rates and both timings, switched live: every measured
 /// frame gets the mask its schedule gives (with "previous" timing the previous segmenting frame's, age 1 at the full
 /// rate and 1 or 2 at the light one; with "current" a segmenting frame's own, age 0, and 0 or 1 at the light rate) and
@@ -68,6 +116,7 @@ static ALLOCATOR: Counting = Counting;
 /// segment.
 #[test]
 fn segmentation_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
     let gpu = Gpu::new().unwrap();
     // 60 frames per setting (a golden take's length), from eight distinct synthetic frames uploaded up front.
     let images = frames(&gpu, 8);
@@ -144,4 +193,49 @@ fn segmentation_frames_do_not_allocate() {
         assert_eq!((allocations, face_allocations, seg_allocations), (0, 0, 0), "{setting}");
     }
     std::fs::remove_file(&picture).unwrap();
+}
+
+/// Reactions on over 60 synthetic frames: after a 3-frame warm-up, both sampled and unsampled hand frames occur (the
+/// sampling schedule, with no hand to find) and neither the frame thread nor the face or hands threads allocate;
+/// switching reactions off drops the hand scalars and leaves the state available.
+#[test]
+fn reactions_on_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
+    let gpu = Gpu::new().unwrap();
+    let images = frames(&gpu, 8);
+    let mut off = Replay::new(&gpu);
+    off.pipe.set_look(&Look { reactions: Reactions::On, ..Look::default() });
+    off.pipe.settle();
+    assert_eq!(off.pipe.reactions_state(), BackgroundState::Available);
+    let mut json = Vec::with_capacity(16384);
+    let mut totals = [0usize; 2];
+    let mut allocations = [0u64; 3];
+    for i in 0..60 {
+        json.clear();
+        let before = [
+            ALLOCATIONS.with(Cell::get),
+            FACE_ALLOCATIONS.load(Ordering::Relaxed),
+            HAND_ALLOCATIONS.load(Ordering::Relaxed),
+        ];
+        off.frame(&gpu, i, &images[i % images.len()], &mut sink(), &mut json);
+        let after = [
+            ALLOCATIONS.with(Cell::get),
+            FACE_ALLOCATIONS.load(Ordering::Relaxed),
+            HAND_ALLOCATIONS.load(Ordering::Relaxed),
+        ];
+        if i < 3 {
+            continue;
+        }
+        for j in 0..3 {
+            allocations[j] += after[j] - before[j];
+        }
+        totals[usize::from(off.pipe.scalars().unwrap().hands.unwrap().sampled)] += 1;
+    }
+    println!("reactions allocations main/face/hands {allocations:?}; unsampled/sampled {totals:?}");
+    assert_eq!(allocations, [0; 3]);
+    assert!(totals.iter().all(|&n| n > 0), "must cover sampled and unsampled hand frames");
+    off.pipe.set_look(&Look::default());
+    assert_eq!(off.pipe.reactions_state(), BackgroundState::Available);
+    off.frame(&gpu, 60, &images[0], &mut sink(), &mut sink());
+    assert!(off.pipe.scalars().unwrap().hands.is_none());
 }
