@@ -42,15 +42,20 @@ fn tones_a_backlit_frame() {
     let x = frame();
     let input = upload_rgb(&gpu, &x, WIDTH, HEIGHT).unwrap();
     let mut tone = LocalTone::new(&gpu, WIDTH, HEIGHT).unwrap();
-    let first = tone.run(&gpu, &input, 0.4).unwrap() as *const _;
+    let first = tone.run(&gpu, &input, 0.4, false).unwrap() as *const _;
     assert_eq!(first, &input as *const _, "a first frame passes through");
-    let y = download_rgb(&gpu, tone.run(&gpu, &input, 0.4).unwrap()).unwrap();
+    let y = download_rgb(&gpu, tone.run(&gpu, &input, 0.4, false).unwrap()).unwrap();
     println!("m {:.4}", tone.m().unwrap());
     assert!(mean(&y, 1400, 1920) < mean(&x, 1400, 1920) - 0.1, "window down");
     assert!(mean(&y, 0, 500) > mean(&x, 0, 500) + 0.02, "room up");
+    let z = download_rgb(&gpu, LocalTone::new(&gpu, WIDTH, HEIGHT).unwrap().run(&gpu, &input, 0.5, true).unwrap()).unwrap();
+    assert!(mean(&z, 1400, 1920) < mean(&x, 1400, 1920) - 0.05, "mid: window down at once");
+    assert!((mean(&z, 800, 1000) - mean(&x, 800, 1000)).abs() < 0.01, "mid: face kept");
     if let Some(dir) = std::env::var_os("CV_TONE_DUMP") {
         let raw = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
         std::fs::write(std::path::Path::new(&dir).join("in.f32"), raw(&x)).unwrap();
         std::fs::write(std::path::Path::new(&dir).join("out.f32"), raw(&y)).unwrap();
+        let z = download_rgb(&gpu, tone.run(&gpu, &input, 0.5, true).unwrap()).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("mid.f32"), raw(&z)).unwrap();
     }
 }

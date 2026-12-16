@@ -33,3 +33,11 @@ def test_compresses_highlights_lifts_shadows_keeps_detail_and_colour():
     # one gain per pixel in linear light: channel ratios kept on the face (no clipping there)
     f = np.s_[400:700, 800:1000]
     assert np.allclose(ly[f][..., 0] / ly[f][..., 1], lx[f][..., 0] / lx[f][..., 1], rtol=2e-3)
+
+
+def test_mid_keeps_midtones():
+    x = frame()
+    y = chains.LocalTone(0.5, mid=True)(x, {})  # no measuring frame
+    assert y[:, 1400:].mean() < x[:, 1400:].mean() - 0.05  # window down
+    f = np.s_[400:700, 800:1000]
+    assert abs(y[f].mean() - x[f].mean()) < 0.01  # face level kept

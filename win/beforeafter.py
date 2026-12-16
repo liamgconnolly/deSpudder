@@ -3,7 +3,7 @@ shows the look of upstream's shipped chain (bench/chains.py SHIPPED_CHAIN, 14_ma
 anchor | face-only lift | shadow toe | sharpen, default look), not its speed or power.
 
     uv run --project win python win\\beforeafter.py <take.nv12 or name in $D\\recordings> [--start N] [--frames N] [--blur] [--no-face] [--no-svdlut] [--face N]
-        [--model b|a|c|fivek] [--strength S] [--neutral] [--tonemap S] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
+        [--model b|a|c|fivek] [--strength S] [--neutral] [--tonemap S [--tone-mid]] [--variant-only] [--windows START:COUNT[,START:COUNT...]]
 
 Writes only to its own folder <data>\\results\\private\\<take>__<tag> (never committed, uploaded or shared; the tag is
 the extra version's suffix or "base", -blur, -only for --variant-only and the frame range, so earlier runs are kept):
@@ -142,6 +142,8 @@ def main():
     ap.add_argument("--neutral", action="store_true", help="divide out the tint the net's colour table gives greys")
     ap.add_argument("--face", type=int, choices=(-2, -1, 1, 2), help="also write a version at look step face N "
                     "(face lift target: -2 0.40, -1 0.425, default 0.45, 1 0.50, 2 0.55; combines with the flags below)")
+    ap.add_argument("--tone-mid", action="store_true", help="with --tonemap: keep midtones, move only bright and "
+                    "dark areas (chains.LocalTone mid=True; suffix -tmidS)")
     ap.add_argument("--tonemap", type=float, default=0.0, help="also write a version with local tone mapping at "
                     "strength S in (0, 1] (chains.LocalTone, before the colour net; suffix -tmS)")
     ap.add_argument("--variant-only", action="store_true", help="skip the base chain (and --blur): raw against the "
@@ -156,6 +158,8 @@ def main():
         sys.exit("--strength must be in [0, 2] with at most 2 decimals (it names the output)")
     if not 0 <= a.tonemap <= 1 or round(a.tonemap, 2) != a.tonemap:
         sys.exit("--tonemap must be in [0, 1] with at most 2 decimals (it names the output)")
+    if a.tone_mid and not a.tonemap:
+        sys.exit("--tone-mid goes with --tonemap S")
     if a.tonemap and a.neutral:
         sys.exit("--tonemap does not combine with --neutral yet")
     if net and a.no_svdlut:
@@ -210,7 +214,7 @@ def main():
     face_step = f"-face{a.face:+d}" if a.face else ""
     look = {"face": a.face} if a.face else None
     plain = ("-noface" * a.no_face + "-nosvdlut" * a.no_svdlut + face_step + f"-net{a.model}" * (a.model != SHIPPED)
-             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral + f"-tm{a.tonemap:.2f}" * (a.tonemap > 0))
+             + f"-s{a.strength:.2f}" * (a.strength != 1) + "-neutral" * a.neutral + f"-tm{'id' * a.tone_mid}{a.tonemap:.2f}" * (a.tonemap > 0))
     variants = {**({} if a.variant_only else {"": (None, True, True, None)}),
                 **({"-blur": ({"background": "blur"}, True, True, None)} if a.blur and not a.variant_only else {}),
                 **({plain: (look, not a.no_face, not a.no_svdlut,
@@ -239,7 +243,7 @@ def main():
                 model, strength, neutral = change
                 stages[at[0]] = chains.Model(NETS[model], strength=strength, neutral=neutral)
             if k == plain and a.tonemap:  # before the net (or where it was)
-                stages.insert(at[0], chains.LocalTone(a.tonemap))
+                stages.insert(at[0], chains.LocalTone(a.tonemap, mid=a.tone_mid))
                 at[0] += 1
             for s in stages:
                 if isinstance(s, chains.MafTone):

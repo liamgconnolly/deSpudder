@@ -23,7 +23,8 @@
 //!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
 //!       session and puts the old value back when the session ends.
 //!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
-//!       bright window down and a dark room up, keeping detail and colour. Off by default.
+//!       bright window down and a dark room up, keeping detail and colour. Off by default. `--tone-mid` keeps the
+//!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -97,9 +98,13 @@ mod win {
             Some("run") | Some("serve") if args.iter().any(|a| a == "--tonemap") && !args.iter().any(|a| a == "--enhance") => {
                 return Err("--tonemap is an engine stage: it needs --enhance".into());
             }
+            Some("run") | Some("serve") if args.iter().any(|a| a == "--tone-mid") && !args.iter().any(|a| a == "--tonemap") => {
+                return Err("--tone-mid goes with --tonemap S".into());
+            }
             Some("run") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -127,13 +132,14 @@ mod win {
             Some("serve") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -640,6 +646,7 @@ mod win {
                 ("enhance", enhance.to_string()),
                 ("enhance_adapter", engine.as_ref().map_or("null".into(), |e| q(e.gpu.name()))),
                 ("enhance_tonemap", format!("{}", f32::from_bits(TONEMAP.load(Ordering::Relaxed)))),
+                ("enhance_tone_mid", TONE_MID.load(Ordering::Relaxed).to_string()),
                 ("enhance_frame_median_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.5)))),
                 ("enhance_frame_p95_ms", engine.as_mut().map_or("null".into(), |e| format!("{:.3}", e.quantile(0.95)))),
                 ("enhance_gpu_submissions_per_frame", engine.as_ref().map_or("null".into(), |e| format!("{:.2}", (e.gpu.submissions() - e.setup_submits.unwrap_or(0)) as f64 / e.ms.len().max(1) as f64))),
@@ -855,7 +862,7 @@ mod win {
             let gpu = cv_gpu::Gpu::on_adapter(luid)?;
             let mut pipe = clearvideo::pipeline::Pipeline::new(&gpu, true)?;
             pipe.set_look(&clearvideo::look::Look::default());
-            pipe.set_tonemap(f32::from_bits(TONEMAP.load(Ordering::Relaxed)));
+            pipe.set_tonemap(f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
             eprintln!("engine on {}", gpu.name());
             Ok(Engine {
                 out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?,
@@ -1077,6 +1084,7 @@ mod win {
     static BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
     /// `--tonemap S` as f32 bits (0: off).
     static TONEMAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static TONE_MID: AtomicBool = AtomicBool::new(false);
 
     /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
     const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);

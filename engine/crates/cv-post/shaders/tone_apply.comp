@@ -1,8 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // LocalTone step 4: (A, B) upsampled as cv2 INTER_LINEAR (half-pixel centres; a coordinate below 0 or at/after the last
-// texel takes that edge texel), base = A L + B, and each pixel's linear RGB times 2^(-s (base - m)), clipped, back to
-// sRGB.
+// texel takes that edge texel), base = A L + B, and each pixel's linear RGB times 2^(-s d), clipped, back to sRGB, with
+// d = max(base - hi, 0) + min(base - lo, 0) (hi = lo = m: d = base - m).
 
 #include "common.glsl"
 
@@ -12,7 +12,7 @@ layout(binding = 0, rgba16f) uniform readonly image2D src;
 layout(binding = 1, rg32f) uniform readonly image2D ab;
 layout(binding = 2, rgba16f) uniform writeonly image2D dst;
 
-layout(push_constant) uniform P { int w; int h; int lw; int lh; float s; float m; } pc;
+layout(push_constant) uniform P { int w; int h; int lw; int lh; float s; float hi; float lo; } pc;
 
 // cv2 INTER_LINEAR's source index and weight along one axis of an 8x upscale.
 void axis(int x, int n, out int x0, out float f) {
@@ -36,6 +36,7 @@ void main() {
     vec2 c = mix(t, u, fy);
     vec3 lin = to_lin(imageLoad(src, p).rgb);
     float L = log2(max(dot(lin, LUMA), 1.0 / 4096.0));
-    float gain = exp2(-pc.s * (c.x * L + c.y - pc.m));
+    float base = c.x * L + c.y;
+    float gain = exp2(-pc.s * (max(base - pc.hi, 0.0) + min(base - pc.lo, 0.0)));
     imageStore(dst, p, px16(to_srgb(lin * gain)));
 }

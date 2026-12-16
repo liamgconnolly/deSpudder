@@ -564,13 +564,18 @@ class LocalTone:
     bilinearly (cv2 INTER_LINEAR: half-pixel centres, clamped) and applied to the full-resolution log luma. `m` is the
     mean low-res log luma, smoothed over frames (EMA `ema`), from the previous frame (a one-frame lag, as the engine):
     a stream's first frame is not toned.
-    Pixels the camera clipped stay at their (lowered) level: a soft bright window, no recovered detail."""
+    Pixels the camera clipped stay at their (lowered) level: a soft bright window, no recovered detail.
+
+    `mid=True` keeps the midtones instead: the base is pulled only where it lies above `MID_HI` (down) or below `MID_LO`
+    (up), by the distance past that knee, so a face and a normally lit room keep their level and no m is needed."""
 
     SCALE = 8
     FLOOR = 2.0 ** -12  # log2 floor of linear luma
+    MID_HI = np.log2(0.45)  # linear luma 0.45 = sRGB ~0.70: brighter local levels come down
+    MID_LO = np.log2(0.05)  # linear 0.05 = sRGB ~0.25: darker local levels come up
 
-    def __init__(self, strength=0.0, radius=4, eps=0.1, ema=0.9):
-        self.s, self.r, self.eps, self.ema, self.m = float(strength), radius, eps, ema, None
+    def __init__(self, strength=0.0, radius=4, eps=0.1, ema=0.9, mid=False):
+        self.s, self.r, self.eps, self.ema, self.m, self.mid = float(strength), radius, eps, ema, None, mid
 
     def box(self, a):
         k = 2 * self.r + 1
@@ -591,6 +596,10 @@ class LocalTone:
         a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
         b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
         base = a * L + b
+        if self.mid:
+            d = np.maximum(base - np.float32(self.MID_HI), 0) + np.minimum(base - np.float32(self.MID_LO), 0)
+            gain = np.exp2(np.float32(-self.s) * d).astype(np.float32)
+            return to_srgb(np.clip(lin * gain[..., None], 0, 1))
         cur = float(lo.mean())
         m = self.m  # the previous frame's EMA, as the engine reads it back
         self.m = cur if m is None else self.ema * m + (1 - self.ema) * cur

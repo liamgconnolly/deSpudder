@@ -190,13 +190,15 @@ impl Pipeline {
     }
 
     /// Local tone mapping strength in [0, 1] (chains.LocalTone; 0, the default, skips the stage). From the next frame;
-    /// switching it on starts from a measuring frame. The bypass ignores it.
-    pub fn set_tonemap(&mut self, strength: f32) {
+    /// switching it on starts from a measuring frame. With `mid` the midtones keep their level (LocalTone mid=True).
+    /// The bypass ignores it.
+    pub fn set_tonemap(&mut self, strength: f32, mid: bool) {
         if let Some(e) = &mut self.enhance {
             if e.tonemap == 0.0 {
                 e.tone.reset();
             }
             e.tonemap = strength.clamp(0.0, 1.0);
+            e.tone_mid = mid;
         }
     }
 
@@ -350,6 +352,7 @@ struct Enhance {
     /// Local tone mapping between the pre- and post-chain (L1), at strength `tonemap` (0: skipped).
     tone: LocalTone,
     tonemap: f32,
+    tone_mid: bool,
     svdlut: Svdlut,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
@@ -404,6 +407,7 @@ impl Enhance {
             post,
             tone: LocalTone::new(gpu, WIDTH, HEIGHT)?,
             tonemap: 0.0,
+            tone_mid: false,
             svdlut,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
@@ -575,7 +579,7 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
-        let image = if self.tonemap > 0.0 { self.tone.run(gpu, pre.image, self.tonemap)? } else { pre.image };
+        let image = if self.tonemap > 0.0 { self.tone.run(gpu, pre.image, self.tonemap, self.tone_mid)? } else { pre.image };
         self.post.submit(gpu, image, &params, out)
     }
 }

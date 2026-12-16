@@ -495,7 +495,9 @@ webcam's backlight compensation (in its range, `mftool controls`) for each captu
 when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
 (with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
-frame only measures. JSON key `enhance_tonemap`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
+frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
+and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. beforeafter takes the same
+`--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 
 ## Q1 before/after look (beforeafter.py; Q1-PLAN rev 1)
