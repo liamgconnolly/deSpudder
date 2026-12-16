@@ -14,7 +14,7 @@ A better-looking webcam for the Framework Laptop 13 Pro, powered by its Intel NP
 ![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-orange)
 [![Windows tools build](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml/badge.svg)](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml)
 
-[Why the name](#why-the-name) · [What it does](#what-it-does) · [Using it](#using-it) · [How it works](#how-it-works) ·
+[What it does](#what-it-does) · [Using it](#using-it) · [How it works](#how-it-works) ·
 [Principles](#principles) · [Layout](#repository-layout) · [Building](#building-and-testing) · [Roadmap](#roadmap) ·
 [Licence](#licence-and-credits)
 
@@ -31,11 +31,6 @@ shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser
 > This page describes how deSpudder is meant to work when it is finished. It is still being built: the parts exist
 > and are being joined and measured on the laptop. The [roadmap](#roadmap) shows what is done. There is no installer
 > yet. deSpudder is non-commercial personal research.
-
-## Why the name
-
-A "potato camera" is a camera so bad its pictures look like they were taken with a potato. Laptop webcams have a
-reputation. deSpudder takes the spud out.
 
 ## What it does
 
@@ -166,7 +161,7 @@ AMD support has been removed. If you want ClearVideo on Linux or an AMD Ryzen AI
 
 ## Licence and credits
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). deSpudder is a modified fork of ClearVideo, Copyright (C) 2026 Lucas Lee
+GPL-3.0-or-later; see [LICENSE](LICENSE). deSpudder is Copyright (C) 2026 Liam G. Connolly, a modified fork of ClearVideo, Copyright (C) 2026 Lucas Lee
 Jing Yi. Third-party code and models (SVDLUT, YuNet, Longpipe, MediaPipe hand models, Noto Color Emoji, VCamSample and
 others) are under their own licences, listed in [NOTICE](NOTICE). The colour net's published weights were trained on
 the PPR10K dataset, which is licensed for non-commercial research only.

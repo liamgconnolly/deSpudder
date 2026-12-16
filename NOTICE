@@ -4,7 +4,10 @@ Copyright (C) 2026 Lucas Lee Jing Yi
 ClearVideo is free software, licensed under the GNU General Public License version 3 or (at your option) any later
 version; see LICENSE.
 
-deSpudder is a modified fork of ClearVideo, by Liam G. Connolly, 2026, under the same licence.
+deSpudder
+Copyright (C) 2026 Liam G. Connolly
+
+deSpudder is a modified fork of ClearVideo. The deSpudder changes are under the same licence.
 
 Third-party code and models
 ---------------------------
