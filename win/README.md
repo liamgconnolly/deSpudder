@@ -195,9 +195,12 @@ N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the com
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --tiles 1   # NPU only
        & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --rate 15   # or 5
 
-`--rate HZ` plays the schedule's frames at a fixed rate (same per-frame net plan). `--tiles N` compiles into its own cache
-folder (`$D\ov-cache-rs\<net>-NPU-tilesN`); the blob hash printed per net shows whether the setting changed the blob.
-`--workload` is set on the compiled model and read back ("SET FAILED" if the plugin refuses). Undo: delete the cache folders.
+`--rate HZ` plays the schedule's frames at a fixed rate (same per-frame net plan), repeating the schedule to fill
+`--seconds`. `--tiles N` empties and compiles into its own cache folder (`$D\ov-cache-rs\<net>-NPU-tilesN`, a cold
+compile before the loop) and prints each blob's FNV-1a hash. For the knob-live gate, compare it with a default run whose
+folder `$D\ov-cache-rs\<net>-NPU` was emptied first. `--workload` is set on the compiled model and read back. A knob that
+does not take (set refused, or read-back differs) prints KNOB NOT APPLIED and the run exits 1. `LOOP START` / `LOOP END`
+(unix seconds, also in the JSON) mark the measured window for lining up the power log. Undo: delete the cache folders.
 
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 

@@ -35,7 +35,7 @@ const NETS: [(&str, &str, f64); 5] = [
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Nets that were requested but did not run (missing model, failed compile): the run exits 1 and lists them.
+/// Nets that were requested but did not run (missing model, failed compile, knob not applied): the run exits 1 and lists them.
 static FAILED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 struct Args {
@@ -91,7 +91,7 @@ fn parse_args() -> Res<Args> {
             "--inputs" => a.inputs = Some(val()?.into()),
             "--seconds" => a.seconds = Some(val()?.parse()?),
             "--hands" => a.hands = true,
-            "--rate" => a.rate = Some(val()?.parse::<f64>().ok().filter(|r| *r > 0.0).ok_or("--rate needs Hz > 0")?),
+            "--rate" => a.rate = Some(val()?.parse::<f64>().ok().filter(|r| r.is_finite() && *r > 0.0).ok_or("--rate needs a finite Hz > 0")?),
             "--workload" => a.workload = Some(val()?),
             "--tiles" => a.tiles = Some(val()?.parse()?),
             "--no-infer" => a.no_infer = true,
@@ -106,6 +106,12 @@ fn parse_args() -> Res<Args> {
     }
     if a.mode == "h1" && (a.rate.is_some() || a.workload.is_some() || a.tiles.is_some() || a.no_infer) {
         return Err("--rate, --workload, --tiles and --no-infer are h2 options".into());
+    }
+    if a.no_infer && (a.workload.is_some() || a.tiles.is_some()) {
+        return Err("--no-infer compiles nothing: --workload and --tiles would be ignored".into());
+    }
+    if a.workload.as_deref().is_some_and(|w| w != "DEFAULT" && w != "EFFICIENT") {
+        return Err("--workload is DEFAULT or EFFICIENT".into());
     }
     if a.tiles.is_some() && a.device != "NPU" {
         return Err("--tiles is an NPU property".into());
@@ -337,8 +343,15 @@ fn load_schedule(path: &Path, seconds: Option<f64>, rate: Option<f64>) -> Res<Ve
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let frames = v["results"]["per_frame"].as_array().ok_or("schedule has no results.per_frame (an ov_h1h2.py h2 JSON)")?;
     let end = seconds.map(|s| (s * 1e9) as i64).unwrap_or(i64::MAX);
+    // With --rate the schedule repeats until --seconds is filled (the per-frame plan is what matters, not its length).
+    let n = match (rate, seconds) {
+        (Some(hz), Some(s)) if frames.len() > 0 => ((s * hz).ceil() as usize).max(frames.len()),
+        _ => frames.len(),
+    };
     Ok(frames
         .iter()
+        .cycle()
+        .take(n)
         .enumerate()
         .map(|(i, f)| Frame {
             t_ns: rate.map_or(f["t_ns"].as_i64().unwrap_or(0), |hz| (i as f64 * 1e9 / hz) as i64),
@@ -349,20 +362,20 @@ fn load_schedule(path: &Path, seconds: Option<f64>, rate: Option<f64>) -> Res<Ve
         .collect())
 }
 
-/// Hash of the compiled blobs in a cache folder (SipHash with fixed keys, names and bytes): changes when the blob does.
+/// FNV-1a 64 of each compiled blob in a cache folder ("<file> <hash>", sorted; stable across builds). The folder is
+/// per setting and emptied before compile when --tiles is given, so it holds only this setting's blob.
 fn blob_hash(dir: &Path) -> String {
-    use std::hash::{Hash, Hasher};
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
     files.retain(|f| f.extension().is_some_and(|x| x == "blob"));
-    if files.is_empty() {
-        return "none".into();
-    }
     files.sort();
-    let mut h = std::hash::DefaultHasher::new();
-    for f in &files {
-        std::fs::read(f).unwrap_or_default().hash(&mut h);
-    }
-    format!("{:016x} ({} blob{})", h.finish(), files.len(), if files.len() > 1 { "s" } else { "" })
+    let each: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let h = std::fs::read(f).unwrap_or_default().iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+            format!("{} {h:016x}", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+        })
+        .collect();
+    if each.is_empty() { "none".into() } else { each.join("; ") }
 }
 
 fn h2(a: &Args, json: &mut String) -> Res<()> {
@@ -388,6 +401,9 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
             continue;
         }
         let cache = cache_root.join(format!("{}-{}{}", n.name, a.device, a.tiles.map_or(String::new(), |t| format!("-tiles{t}"))));
+        if a.tiles.is_some() {
+            let _ = std::fs::remove_dir_all(&cache); // only this setting's blob in the folder (a cold compile, before the loop)
+        }
         configure(&mut core, &a.device, Some(&cache))?;
         if let Some(t) = a.tiles {
             core.set_property(&d, &RwPropertyKey::Other("NPU_TILES".into()), &t.to_string())?;
@@ -400,6 +416,13 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
         };
         let (wl, tl) = (get(&c, "WORKLOAD_TYPE"), get(&c, "NPU_TILES"));
         let hash = blob_hash(&cache);
+        // A knob that was asked for but did not take is a failed run, never a ranked one.
+        let wl_bad = a.workload.as_ref().is_some_and(|w| set_err.is_some() || wl.as_deref().ok() != Some(w.as_str()));
+        let tl_bad = a.tiles.is_some_and(|t| tl.as_deref().ok().and_then(|v| v.trim().parse::<u32>().ok()) != Some(t));
+        if wl_bad || tl_bad {
+            println!("{}: KNOB NOT APPLIED ({}{})", n.name, if wl_bad { "WORKLOAD_TYPE " } else { "" }, if tl_bad { "NPU_TILES" } else { "" });
+            FAILED.lock().unwrap().push(n.name);
+        }
         println!(
             "{}: WORKLOAD_TYPE {} (asked {}){}, NPU_TILES {} (asked {}), blob {hash}",
             n.name,
@@ -434,6 +457,9 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     let mut ms = Vec::with_capacity(schedule.len());
     let mut ran: Vec<Vec<&str>> = Vec::with_capacity(schedule.len());
     let (c0, w0) = (cpu_seconds(), Instant::now());
+    let unix = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let loop_start = unix();
+    println!("LOOP START {loop_start:.3} (unix s): the measured window begins here");
     let start = Instant::now();
     let t_first = schedule.first().map(|f| f.t_ns).unwrap_or(0);
     for f in &schedule {
@@ -458,6 +484,8 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     }
     let wall = w0.elapsed().as_secs_f64();
     let cpu = 100.0 * (cpu_seconds() - c0) / wall;
+    let loop_end = unix();
+    println!("LOOP END {loop_end:.3} (unix s), {wall:.1} s");
     let n = ms.len();
     let over = |x: f64| ms.iter().filter(|&&m| m > x).count();
     let (med, p99) = median_p99(&ms);
@@ -471,7 +499,7 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     );
     let _ = write!(
         json,
-        "{{\"frames\": {n}, \"rate_hz\": {}, \"no_infer\": {}, \"knobs\": {{{knobs}}}, \"all\": {}, \"over_20ms\": {}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
+        "{{\"frames\": {n}, \"rate_hz\": {}, \"no_infer\": {}, \"loop_start_unix\": {loop_start:.3}, \"loop_end_unix\": {loop_end:.3}, \"wall_s\": {wall:.3}, \"knobs\": {{{knobs}}}, \"all\": {}, \"over_20ms\": {}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
         serde_json::json!(a.rate),
         a.no_infer,
         stats(&ms),
@@ -542,7 +570,7 @@ fn main() -> Res<()> {
     println!("wrote {}", out.display());
     let failed = FAILED.lock().unwrap();
     if !failed.is_empty() {
-        println!("FAILED: {} did not run", failed.join(", "));
+        println!("FAILED: {} did not run as asked (missing, failed compile, or a knob not applied)", failed.join(", "));
         std::process::exit(1);
     }
     Ok(())
