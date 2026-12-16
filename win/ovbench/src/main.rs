@@ -2,7 +2,7 @@
 //!
 //!   ovbench --lib <openvino_c.dll> --models <dir> h1 [--device NPU] [--nets a,b]
 //!   ovbench --lib <openvino_c.dll> --models <dir> h2 --schedule <h2-CPU-*.json> --inputs <dir> [--device NPU]
-//!       [--seconds S] [--hands] [--nets a,b]
+//!       [--seconds S] [--hands] [--nets a,b] [--rate HZ] [--workload DEFAULT|EFFICIENT] [--tiles N] [--no-infer]
 //!
 //! H1, per net: cold compile (cache dir deleted first) and its first inference, warm-cache compile and its first
 //! inference, 100 warm-up + 1000 timed runs back to back, 300 paced at the net's cadence: median, p99, max ms,
@@ -12,6 +12,10 @@
 //! timed window is the first submit to the last result. Inputs are one real preprocessed input per net
 //! (`<inputs>/<net>.bin`; random in range if absent): dense nets, so content does not change their latency.
 //! Results (numbers only) go to <out>/<mode>-<device>-<unix time>.json.
+//! Power knobs (N1, h2 only): --rate HZ plays the schedule's frames at a fixed rate (same per-frame net plan, frame i at
+//! i/HZ s); --workload sets WORKLOAD_TYPE on each compiled model and reads it back; --tiles sets NPU_TILES before compile
+//! (own cache folder per setting) and the compiled blob's hash is recorded for every net; --no-infer is the harness-only
+//! control: same loop and sleeps, nothing compiled and no inference (OpenVINO is only loaded, at start-up).
 
 use openvino::{Core, DeviceType, ElementType, InferRequest, PropertyKey, RwPropertyKey, Shape, Tensor};
 use std::collections::BTreeMap;
@@ -45,6 +49,10 @@ struct Args {
     inputs: Option<PathBuf>,
     seconds: Option<f64>,
     hands: bool,
+    rate: Option<f64>,
+    workload: Option<String>,
+    tiles: Option<u32>,
+    no_infer: bool,
 }
 
 fn parse_args() -> Res<Args> {
@@ -65,6 +73,10 @@ fn parse_args() -> Res<Args> {
         inputs: None,
         seconds: None,
         hands: false,
+        rate: None,
+        workload: None,
+        tiles: None,
+        no_infer: false,
     };
     while let Some(s) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{s} needs a value"));
@@ -79,6 +91,10 @@ fn parse_args() -> Res<Args> {
             "--inputs" => a.inputs = Some(val()?.into()),
             "--seconds" => a.seconds = Some(val()?.parse()?),
             "--hands" => a.hands = true,
+            "--rate" => a.rate = Some(val()?.parse::<f64>().ok().filter(|r| *r > 0.0).ok_or("--rate needs Hz > 0")?),
+            "--workload" => a.workload = Some(val()?),
+            "--tiles" => a.tiles = Some(val()?.parse()?),
+            "--no-infer" => a.no_infer = true,
             _ => return Err(format!("unknown argument {s}").into()),
         }
     }
@@ -87,6 +103,12 @@ fn parse_args() -> Res<Args> {
     }
     if let Some(n) = a.nets.iter().find(|n| !NETS.iter().any(|m| m.0 == n.as_str())) {
         return Err(format!("unknown net {n}").into());
+    }
+    if a.mode == "h1" && (a.rate.is_some() || a.workload.is_some() || a.tiles.is_some() || a.no_infer) {
+        return Err("--rate, --workload, --tiles and --no-infer are h2 options".into());
+    }
+    if a.tiles.is_some() && a.device != "NPU" {
+        return Err("--tiles is an NPU property".into());
     }
     if a.mode == "h2" && a.schedule.is_none() {
         return Err("h2 needs --schedule".into());
@@ -311,14 +333,15 @@ struct Frame {
     tracks: i64,
 }
 
-fn load_schedule(path: &Path, seconds: Option<f64>) -> Res<Vec<Frame>> {
+fn load_schedule(path: &Path, seconds: Option<f64>, rate: Option<f64>) -> Res<Vec<Frame>> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let frames = v["results"]["per_frame"].as_array().ok_or("schedule has no results.per_frame (an ov_h1h2.py h2 JSON)")?;
     let end = seconds.map(|s| (s * 1e9) as i64).unwrap_or(i64::MAX);
     Ok(frames
         .iter()
-        .map(|f| Frame {
-            t_ns: f["t_ns"].as_i64().unwrap_or(0),
+        .enumerate()
+        .map(|(i, f)| Frame {
+            t_ns: rate.map_or(f["t_ns"].as_i64().unwrap_or(0), |hz| (i as f64 * 1e9 / hz) as i64),
             nets: f["nets"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
             tracks: f["tracks"].as_i64().unwrap_or(0),
         })
@@ -326,8 +349,30 @@ fn load_schedule(path: &Path, seconds: Option<f64>) -> Res<Vec<Frame>> {
         .collect())
 }
 
+/// Hash of the compiled blobs in a cache folder (SipHash with fixed keys, names and bytes): changes when the blob does.
+fn blob_hash(dir: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+    files.retain(|f| f.extension().is_some_and(|x| x == "blob"));
+    if files.is_empty() {
+        return "none".into();
+    }
+    files.sort();
+    let mut h = std::hash::DefaultHasher::new();
+    for f in &files {
+        std::fs::read(f).unwrap_or_default().hash(&mut h);
+    }
+    format!("{:016x} ({} blob{})", h.finish(), files.len(), if files.len() > 1 { "s" } else { "" })
+}
+
 fn h2(a: &Args, json: &mut String) -> Res<()> {
-    let schedule = load_schedule(a.schedule.as_deref().unwrap(), a.seconds)?;
+    let schedule = load_schedule(a.schedule.as_deref().unwrap(), a.seconds, a.rate)?;
+    if let Some(hz) = a.rate {
+        let need = a.seconds.map_or(0, |s| (s * hz) as usize);
+        if schedule.len() < need {
+            println!("schedule has {} frames, fewer than {need} for {} s at {hz} Hz: the run is shorter", schedule.len(), a.seconds.unwrap_or(0.0));
+        }
+    }
     let list = nets(a);
     let cache_root = a.out.parent().unwrap_or(&a.out).join("ov-cache-rs");
     let mut core = Core::new()?;
@@ -335,14 +380,43 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     let mut reqs: BTreeMap<&str, Vec<InferRequest>> = BTreeMap::new();
     let mut devices = String::new();
     let mut compiled_keep = vec![];
-    for n in &list {
+    let mut knobs = String::new();
+    for n in list.iter().filter(|_| !a.no_infer) {
         if !n.file.exists() {
             println!("{}: NOT RUN (model missing)", n.name);
             FAILED.lock().unwrap().push(n.name);
             continue;
         }
-        configure(&mut core, &a.device, Some(&cache_root.join(format!("{}-{}", n.name, a.device))))?;
-        let c = core.compile_model_from_file(n.file.to_str().ok_or("non-UTF-8 path")?, d.to_owned())?;
+        let cache = cache_root.join(format!("{}-{}{}", n.name, a.device, a.tiles.map_or(String::new(), |t| format!("-tiles{t}"))));
+        configure(&mut core, &a.device, Some(&cache))?;
+        if let Some(t) = a.tiles {
+            core.set_property(&d, &RwPropertyKey::Other("NPU_TILES".into()), &t.to_string())?;
+        }
+        let mut c = core.compile_model_from_file(n.file.to_str().ok_or("non-UTF-8 path")?, d.to_owned())?;
+        let get = |c: &openvino::CompiledModel, k: &str| c.get_property(&PropertyKey::Other(k.to_string().into())).map(|v| v.to_string());
+        let set_err = match &a.workload {
+            Some(w) => c.set_property(&RwPropertyKey::Other("WORKLOAD_TYPE".into()), w).err().map(|e| e.to_string()),
+            None => None,
+        };
+        let (wl, tl) = (get(&c, "WORKLOAD_TYPE"), get(&c, "NPU_TILES"));
+        let hash = blob_hash(&cache);
+        println!(
+            "{}: WORKLOAD_TYPE {} (asked {}){}, NPU_TILES {} (asked {}), blob {hash}",
+            n.name,
+            wl.as_deref().unwrap_or("unreadable"),
+            a.workload.as_deref().unwrap_or("-"),
+            set_err.as_deref().map_or(String::new(), |e| format!(" SET FAILED: {}", e.split_whitespace().collect::<Vec<_>>().join(" "))),
+            tl.as_deref().unwrap_or("unreadable"),
+            a.tiles.map_or("-".to_string(), |t| t.to_string())
+        );
+        let _ = write!(
+            knobs,
+            "{}\"{}\": {}",
+            if knobs.is_empty() { "" } else { ", " },
+            n.name,
+            serde_json::json!({"workload_asked": a.workload, "workload_set_error": set_err, "workload_read_back": wl.ok(),
+                "tiles_asked": a.tiles, "tiles_read_back": tl.ok(), "blob_hash": hash})
+        );
         let ed = c.get_property(&PropertyKey::Other("EXECUTION_DEVICES".into())).map(|s| s.to_string()).unwrap_or_default();
         let _ = write!(devices, "{}\"{}\": {}", if devices.is_empty() { "" } else { ", " }, n.name, serde_json::Value::from(ed.to_string()));
         let copies = if n.name == "landmarks" { 2 } else { 1 }; // two tracked hands at most
@@ -397,7 +471,9 @@ fn h2(a: &Args, json: &mut String) -> Res<()> {
     );
     let _ = write!(
         json,
-        "{{\"frames\": {n}, \"all\": {}, \"over_20ms\": {}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
+        "{{\"frames\": {n}, \"rate_hz\": {}, \"no_infer\": {}, \"knobs\": {{{knobs}}}, \"all\": {}, \"over_20ms\": {}, \"over_33ms\": {}, \"cpu_pct\": {cpu:.2}, \"execution_devices\": {{{devices}}}",
+        serde_json::json!(a.rate),
+        a.no_infer,
         stats(&ms),
         over(20.0),
         over(33.0)

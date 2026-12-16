@@ -188,6 +188,17 @@ per net. Make it once per recording with the Python harness on the CPU, then rep
 Results go to `$D\results\h1-NPU-rs-<unix time>.json` / `h2-...`. `$D\inputs` holds preprocessed frames: delete it when
 the round closes, with the recordings.
 
+N1 power knobs (h2 only; plans N1-PLAN.md). Each prints and records what the compiled model reads back:
+
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --no-infer          # harness only, 30 Hz
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --workload EFFICIENT
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --tiles 1   # NPU only
+       & $D\bin\ovbench.exe --lib $ov h2 --schedule <a> --inputs $D\inputs\a --nets yunet,svdlut --seconds 180 --rate 15   # or 5
+
+`--rate HZ` plays the schedule's frames at a fixed rate (same per-frame net plan). `--tiles N` compiles into its own cache
+folder (`$D\ov-cache-rs\<net>-NPU-tilesN`); the blob hash printed per net shows whether the setting changed the blob.
+`--workload` is set on the compiled model and read back ("SET FAILED" if the plugin refuses). Undo: delete the cache folders.
+
 ## H1 and H2, Python cross-check (ov_h1h2.py)
 
 Python cross-check and fallback (the Rust harness is the run of record), with `UV_PROJECT_ENVIRONMENT` as above:
