@@ -296,11 +296,15 @@ config reached the source and every attribute it was given. On every open it als
 LUID ("transport created ..."), the first sample's kind ("first sample: DXGI buffer ..., D3D manager ..."), whether
 Frame Server called `SetD3DManager`, and on the GPU path which device it copies on and both adapter LUIDs ("GPU path
 ..."). With `run --cpu` the app may still get DXGI samples, filled by the CPU copy: the proof is the engine's CPU
-sample count, not the buffer kind. Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager;
-`run --own-allocator` makes the source report a custom allocator and allocate shared NV12 GPU samples on its own device
-(log: "GetAllocatorUsage: custom", "own GPU allocator", then "first sample: DXGI buffer true, D3D manager true" and
-"GPU path"). If Frame Server refuses that, the stream fails to start: the log says why; drop the flag. Without a D3D manager the GPU copy needs Frame Server's device to be
+sample count, not the buffer kind. Without a D3D manager the GPU copy needs Frame Server's device to be
 multithread-protected; if it is not, the log says "not multithread-protected" and every sample is a CPU copy by design.
+
+Stage 0c showed Frame Server's allocator gives system-memory samples and never a D3D manager. `run --own-allocator`
+(not with `--cpu` or `--d3d-aware`) makes the source report a custom allocator and allocate shared NV12 GPU samples on
+its own device (log: "GetAllocatorUsage will answer: custom", "own GPU allocator", then "first sample: DXGI buffer
+true, D3D manager true" and "GPU path"). If Frame Server refuses that, the stream fails to start and the log says why:
+drop the flag. Pair it with `consume --gpu`, whose JSON gives the app's adapter LUID and how its first GPU texture was
+made (`first_dxgi_texture`).
 The DLL builds reproducibly (pinned toolchain, `/Brepro`): the CI log prints each
 file's SHA-256 (also in the artifact as SHA256.txt), and the same commit should give the same hash on the same runner image (an image update can change it).
 

@@ -71,6 +71,9 @@ mod win {
         let (json, code) = match args.first().map(String::as_str) {
             Some("run") => {
                 let has = |f: &str| args.iter().any(|a| a == f);
+                if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
+                    return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
+                }
                 let webcam = has("--webcam").then(|| arg(&args, "--device").map(|d| (d.unwrap_or(0), has("--clean")))).transpose()?;
                 (run(arg(&args, "--seconds")?, has("--cpu"), (has("--d3d-aware"), has("--own-allocator")), webcam)?, 0)
             }
@@ -246,7 +249,9 @@ mod win {
             cam.SetUINT32(&GUID::from_u128(ATTR_SESSION), session).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_FORCE_CPU), cpu as u32).map_err(|e| e.to_string())?;
             cam.SetUINT32(&GUID::from_u128(ATTR_D3D_AWARE), d3d_aware as u32).map_err(|e| e.to_string())?;
-            cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), own_alloc as u32).map_err(|e| e.to_string())?;
+            if own_alloc {
+                cam.SetUINT32(&GUID::from_u128(ATTR_OWN_ALLOC), 1).map_err(|e| e.to_string())?;
+            }
             // No AddProperty route: it needs an administrator caller (Microsoft docs), so it was refused (Access denied) on the laptop.
             cam.Start(None).map_err(|e| format!("IMFVirtualCamera::Start: {e}"))?;
             eprintln!("camera \"{FRIENDLY_NAME}\" registered (suffix {suffix}); waiting for an app to open it. Ctrl+C ends.");
