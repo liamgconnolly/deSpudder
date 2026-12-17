@@ -50,6 +50,8 @@ pub struct LowBand {
     pub auto: f32,
     noise: Option<f32>,
     idle: bool,
+    /// Idle on/off changes since the last report.
+    switches: u32,
     /// The face box (`[x, y, w, h]`, 1080p pixels) and the correction's weight on it (1: as everywhere else), so the
     /// face keeps more of its texture than the rest of the frame.
     pub face: Option<[u32; 4]>,
@@ -97,7 +99,7 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, switches: 0, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -132,6 +134,7 @@ impl LowBand {
         let was_idle = self.idle;
         // idle only while the noise is small after the lift too
         self.idle = self.auto > 0.0 && sigma * lift < if self.idle { 1.5 } else { 1.0 };
+        self.switches += (self.idle != was_idle) as u32;
         // kept: the net's lookahead (2, causal 0), the frame it is working on, and this one
         let keep = if self.causal { 2 } else { 4 };
         let mut slot = if self.frames.len() == keep { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
@@ -167,17 +170,20 @@ impl LowBand {
         if self.times.len() < 300 {
             return None;
         }
+        // the net's own times over the frames it ran (an idle frame has none)
         let med = |k: usize| {
-            let mut v: Vec<f32> = self.times.iter().map(|t| t[k]).collect();
+            let mut v: Vec<f32> = self.times.iter().filter(|t| !(3..6).contains(&k) || t[7] > 0.0).map(|t| t[k]).collect();
             let m = v.len() / 2;
-            *v.select_nth_unstable_by(m, f32::total_cmp).1
+            if v.is_empty() { 0.0 } else { *v.select_nth_unstable_by(m, f32::total_cmp).1 }
         };
         let line = format!(
-            "dn ms (median of {}): low band {:.2}, wait for net {:.2}, correction {:.2}; net thread: copy in {:.2}, infer {:.2}, copy out {:.2}; restarts {}; noise {:.2}, sigma {:.2} (median, codes), idle {:.0}%",
+            "dn ms (median of {}): low band {:.2}, wait for net {:.2}, correction {:.2}; net thread (frames it ran): copy in {:.2}, infer {:.2}, copy out {:.2}; restarts {}; noise {:.2}, sigma {:.2} (median, codes), idle {:.0}%, on/off switches {}",
             self.times.len(), med(0), med(1), med(2), med(3), med(4), med(5), self.resets, med(6), med(7),
-            100.0 * self.times.iter().filter(|t| t[7] == 0.0).count() as f32 / self.times.len() as f32
+            100.0 * self.times.iter().filter(|t| t[7] == 0.0).count() as f32 / self.times.len() as f32,
+            self.switches
         );
         self.times.clear();
+        self.switches = 0;
         Some(line)
     }
 }

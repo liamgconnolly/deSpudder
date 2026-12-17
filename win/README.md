@@ -519,7 +519,8 @@ are mirrored from the past, so the video lags one frame instead of three, for th
 frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
 light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
 `net_level = true` (the colour net keeps the frame's overall brightness: its tables are scaled so a grey ramp comes
-out as bright as it went in, keeping its colour and contrast changes; default false), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+out as bright as it went in, keeping its colour and contrast changes; default false), `net_chroma = 1` (0..1, default 0: how much of the camera's
+colour the colour net's output keeps; 1 scales the input's RGB to the net's luma, so the net changes brightness only), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
 `dn_gain = true` (default false: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
 `tone_auto = 0.6,0.9` (default `off`: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95

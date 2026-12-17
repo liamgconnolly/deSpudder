@@ -32,7 +32,7 @@ impl SvdlutTables {
         ensure!(ltab.len() == LTAB_LEN, "ltab has {} floats, expected {LTAB_LEN} ([3][3][33][33])", ltab.len());
         let gains = if mix.neutral || mix.level { net_gains(gtab, ltab, bias, mix) } else { [1.0; 3] };
         let m = self.buf.mapped_mut();
-        for (i, v) in bias.into_iter().chain([0.0]).chain(gains).chain([mix.strength]).enumerate() {
+        for (i, v) in bias.into_iter().chain([mix.chroma]).chain(gains).chain([mix.strength]).enumerate() {
             put_f32(m, i, v);
         }
         let lt = &mut m[LT_OFFSET..GT_OFFSET];
@@ -69,7 +69,7 @@ fn tap(v: f32, n: usize) -> (usize, f32) {
 /// to [0, 1] and summed over the ramp; gain = clip(mean of the three sums / the channel's sum, 0.5, 2).
 #[cfg(test)]
 pub(crate) fn neutral_gains(gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> [f32; 3] {
-    net_gains(gtab, ltab, bias, NetMix { strength: 1.0, neutral: true, level: false })
+    net_gains(gtab, ltab, bias, NetMix { strength: 1.0, neutral: true, level: false, chroma: 0.0 })
 }
 
 /// The channel gains of `mix`: `neutral_gains` (with `neutral`), then times clip(9.5 / the ramp's mean gained output
@@ -241,7 +241,7 @@ mod tests {
     fn level_gain_undoes_a_uniform_brightening() {
         // every grey maps to 0.6: the ramp's mean output 0.6 x 19 = 11.4 against 9.5 in
         let (g, l) = (vec![0f32; GTAB_LEN], vec![0f32; LTAB_LEN]);
-        let k = net_gains(&g, &l, [0.6; 3], NetMix { strength: 1.0, neutral: false, level: true });
+        let k = net_gains(&g, &l, [0.6; 3], NetMix { strength: 1.0, neutral: false, level: true, chroma: 0.0 });
         assert!(k.iter().all(|v| (v - 9.5 / 11.4).abs() < 1e-5), "{k:?}");
     }
 

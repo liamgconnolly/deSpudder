@@ -154,6 +154,8 @@ fn main() -> Result<()> {
     // [face or box, frame][input, output]: summed CIELAB L*, a*, b*, C* means, and frames counted
     let mut colour = [[[0f64; 4]; 2]; 2];
     let mut colour_n = [0usize; 2];
+    // [face or box, frame]: summed (mean CIEDE2000, mean squared luma error) of the output against the input
+    let mut dist = [(0f64, 0f64); 2];
     // The swirl measure's box (--box, else the first face box, then held still) and its 32x32 block means per frame,
     // input and output.
     let mut still: Option<[usize; 4]> = fixed_box;
@@ -213,6 +215,8 @@ fn main() -> Result<()> {
                     (0..4).for_each(|c| colour[j][k][c] += m[c]);
                 }
                 colour_n[j] += 1;
+                let d = distance(&left, right, w, h, *b);
+                dist[j] = (dist[j].0 + d.0, dist[j].1 + d.1);
             }
         }
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
@@ -275,6 +279,12 @@ fn main() -> Result<()> {
             "colour {name}: L* in {:.1} out {:.1}, a* in {:.2} out {:.2}, b* in {:.2} out {:.2}, C* in {:.2} out {:.2}, C*/L* in {:.3} out {:.3} ({} frames)",
             m(0, 0), m(1, 0), m(0, 1), m(1, 1), m(0, 2), m(1, 2), m(0, 3), m(1, 3), m(0, 3) / m(0, 0).max(1e-6), m(1, 3) / m(1, 0).max(1e-6), colour_n[j]
         );
+        let n = colour_n[j].max(1) as f64;
+        println!(
+            "distance {name}, output from input: CIEDE2000 mean {:.2}, luma PSNR {:.2} dB",
+            dist[j].0 / n,
+            10.0 * (255f64.powi(2) / (dist[j].1 / n).max(1e-12)).log10()
+        );
     }
     println!("clipped (luma >= 254, whole frame): in {:.2}% out {:.2}%", 100.0 * clipped[0] / i.max(1) as f64, 100.0 * clipped[1] / i.max(1) as f64);
     Ok(())
@@ -303,34 +313,112 @@ fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) ->
 }
 
 /// The 32x32 block means of box [x, y, w, h] of a luma plane (whole blocks only; at least one).
-/// Over box [x, y, w, h] of a BT.709 full-range NV12 frame (`w0` x `h0`), every 4th pixel: the means of CIELAB L*, a*,
-/// b* (D65) and of the chroma C*.
-fn lab_means(f: &[u8], w0: usize, h0: usize, [x, y, w, h]: [usize; 4]) -> [f64; 4] {
+/// CIELAB (D65) of pixel (`xx`, `yy`) of a BT.709 full-range NV12 frame `w0` pixels wide and `h0` high.
+fn lab_px(f: &[u8], w0: usize, h0: usize, xx: usize, yy: usize) -> [f64; 3] {
     let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     let ft = |t: f64| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
+    let luma = f[yy * w0 + xx] as f64 / 255.0;
+    let c = w0 * h0 + (yy / 2) * w0 + (xx / 2) * 2;
+    let (cb, cr) = ((f[c] as f64 - 128.0) / 255.0, (f[c + 1] as f64 - 128.0) / 255.0);
+    let r = lin((luma + 1.5748 * cr).clamp(0.0, 1.0));
+    let g = lin((luma - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0));
+    let b = lin((luma + 1.8556 * cb).clamp(0.0, 1.0));
+    let (fx, fy, fz) = (
+        ft((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047),
+        ft(0.2126 * r + 0.7152 * g + 0.0722 * b),
+        ft((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883),
+    );
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// The box's pixels at stride 4 (x, y).
+fn samples([x, y, w, h]: [usize; 4], w0: usize, h0: usize) -> impl Iterator<Item = (usize, usize)> {
+    (y..(y + h).min(h0)).step_by(4).flat_map(move |yy| (x..(x + w).min(w0)).step_by(4).map(move |xx| (xx, yy)))
+}
+
+/// Over box [x, y, w, h] of a BT.709 full-range NV12 frame (`w0` x `h0`), every 4th pixel: the means of CIELAB L*, a*,
+/// b* (D65) and of the chroma C*.
+fn lab_means(f: &[u8], w0: usize, h0: usize, b: [usize; 4]) -> [f64; 4] {
     let (mut acc, mut n) = ([0f64; 4], 0usize);
-    for yy in (y..(y + h).min(h0)).step_by(4) {
-        for xx in (x..(x + w).min(w0)).step_by(4) {
-            let luma = f[yy * w0 + xx] as f64 / 255.0;
-            let c = w0 * h0 + (yy / 2) * w0 + (xx / 2) * 2;
-            let (cb, cr) = ((f[c] as f64 - 128.0) / 255.0, (f[c + 1] as f64 - 128.0) / 255.0);
-            let r = lin((luma + 1.5748 * cr).clamp(0.0, 1.0));
-            let g = lin((luma - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0));
-            let b = lin((luma + 1.8556 * cb).clamp(0.0, 1.0));
-            let (fx, fy, fz) = (
-                ft((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047),
-                ft(0.2126 * r + 0.7152 * g + 0.0722 * b),
-                ft((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883),
-            );
-            let (l, a, bb) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
-            acc[0] += l;
-            acc[1] += a;
-            acc[2] += bb;
-            acc[3] += a.hypot(bb);
-            n += 1;
-        }
+    for (xx, yy) in samples(b, w0, h0) {
+        let [l, a, bb] = lab_px(f, w0, h0, xx, yy);
+        acc[0] += l;
+        acc[1] += a;
+        acc[2] += bb;
+        acc[3] += a.hypot(bb);
+        n += 1;
     }
     acc.map(|v| v / n.max(1) as f64)
+}
+
+/// Over the box, every 4th pixel, of two NV12 frames: (the mean CIEDE2000 between them, the mean squared luma
+/// difference in code values).
+fn distance(p: &[u8], q: &[u8], w0: usize, h0: usize, b: [usize; 4]) -> (f64, f64) {
+    let (mut de, mut se, mut n) = (0f64, 0f64, 0usize);
+    for (xx, yy) in samples(b, w0, h0) {
+        de += de2000(lab_px(p, w0, h0, xx, yy), lab_px(q, w0, h0, xx, yy));
+        se += (p[yy * w0 + xx] as f64 - q[yy * w0 + xx] as f64).powi(2);
+        n += 1;
+    }
+    (de / n.max(1) as f64, se / n.max(1) as f64)
+}
+
+/// CIEDE2000 (Sharma, Wu and Dalal 2005), kL = kC = kH = 1.
+fn de2000([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
+    use std::f64::consts::PI;
+    let deg = |r: f64| r * 180.0 / PI;
+    let rad = |d: f64| d * PI / 180.0;
+    let cbar = (a1.hypot(b1) + a2.hypot(b2)) / 2.0;
+    let g = 0.5 * (1.0 - (cbar.powi(7) / (cbar.powi(7) + 25f64.powi(7))).sqrt());
+    let (a1p, a2p) = ((1.0 + g) * a1, (1.0 + g) * a2);
+    let (c1p, c2p) = (a1p.hypot(b1), a2p.hypot(b2));
+    let hp = |b: f64, a: f64| if b == 0.0 && a == 0.0 { 0.0 } else { deg(b.atan2(a)).rem_euclid(360.0) };
+    let (h1p, h2p) = (hp(b1, a1p), hp(b2, a2p));
+    let dlp = l2 - l1;
+    let dcp = c2p - c1p;
+    let dhp = if c1p * c2p == 0.0 {
+        0.0
+    } else if (h2p - h1p).abs() <= 180.0 {
+        h2p - h1p
+    } else if h2p - h1p > 180.0 {
+        h2p - h1p - 360.0
+    } else {
+        h2p - h1p + 360.0
+    };
+    let dhh = 2.0 * (c1p * c2p).sqrt() * rad(dhp / 2.0).sin();
+    let lbp = (l1 + l2) / 2.0;
+    let cbp = (c1p + c2p) / 2.0;
+    let hbp = if c1p * c2p == 0.0 {
+        h1p + h2p
+    } else if (h1p - h2p).abs() <= 180.0 {
+        (h1p + h2p) / 2.0
+    } else if h1p + h2p < 360.0 {
+        (h1p + h2p + 360.0) / 2.0
+    } else {
+        (h1p + h2p - 360.0) / 2.0
+    };
+    let t = 1.0 - 0.17 * rad(hbp - 30.0).cos() + 0.24 * rad(2.0 * hbp).cos() + 0.32 * rad(3.0 * hbp + 6.0).cos()
+        - 0.20 * rad(4.0 * hbp - 63.0).cos();
+    let dth = 30.0 * (-((hbp - 275.0) / 25.0).powi(2)).exp();
+    let rc = 2.0 * (cbp.powi(7) / (cbp.powi(7) + 25f64.powi(7))).sqrt();
+    let sl = 1.0 + 0.015 * (lbp - 50.0).powi(2) / (20.0 + (lbp - 50.0).powi(2)).sqrt();
+    let sc = 1.0 + 0.045 * cbp;
+    let sh = 1.0 + 0.015 * cbp * t;
+    let rt = -rad(2.0 * dth).sin() * rc;
+    ((dlp / sl).powi(2) + (dcp / sc).powi(2) + (dhh / sh).powi(2) + rt * (dcp / sc) * (dhh / sh)).sqrt()
+}
+
+#[test]
+fn de2000_matches_sharma_pairs() {
+    // Sharma, Wu and Dalal's test data, pairs 1, 7 and 17
+    for (p, q, want) in [
+        ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
+        ([50.0, 0.0, 0.0], [50.0, -1.0, 2.0], 2.3669),
+        ([50.0, 2.5, 0.0], [56.0, -27.0, -3.0], 31.9030),
+    ] {
+        let d = de2000(p, q);
+        assert!((d - want).abs() < 1e-3, "{p:?} {q:?}: {d}");
+    }
 }
 
 #[test]
