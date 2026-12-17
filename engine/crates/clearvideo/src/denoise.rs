@@ -58,6 +58,11 @@ impl LowBand {
         Ok(self.frames[0].0)
     }
 
+    /// The frame the last `process` handed on, as it came in (for a side-by-side with matching frames).
+    pub fn raw(&self) -> Option<&[u8]> {
+        self.frames.front().map(|f| f.1.as_slice())
+    }
+
     pub fn reset(&mut self) {
         self.net.reset();
         self.frames.clear();
@@ -171,7 +176,8 @@ fn scales(fmt: Nv12Format) -> (f32, f32, f32) {
     if fmt.full_range { (255.0, 255.0, 0.0) } else { (219.0, 224.0, 16.0) }
 }
 
-/// The low band of `nv12` as planar RGB `[3][DN_H][DN_W]` in [0, 1] (not clipped).
+/// The low band of `nv12` as planar RGB `[3][DN_H][DN_W]`, clipped to [0, 1] (the net's range: unclipped, its
+/// output clips a bright window and the change there is a large false darkening).
 fn low_rgb(nv12: &[u8], fmt: Nv12Format, out: &mut [f32]) {
     let (ys, cs, yo) = scales(fmt);
     let (kr, kb) = (fmt.kr as f32, fmt.kb as f32);
@@ -196,16 +202,17 @@ fn low_rgb(nv12: &[u8], fmt: Nv12Format, out: &mut [f32]) {
             let (u, v) = ((su as f32 / 4.0 - 128.0) / cs, (sv as f32 / 4.0 - 128.0) / cs);
             let (rr, bb) = (y + 2.0 * (1.0 - kr) * v, y + 2.0 * (1.0 - kb) * u);
             let i = ly * DN_W + lx;
-            out[i] = rr;
-            out[p + i] = (y - kr * rr - kb * bb) / kg;
-            out[2 * p + i] = bb;
+            out[i] = rr.clamp(0.0, 1.0);
+            out[p + i] = ((y - kr * rr - kb * bb) / kg).clamp(0.0, 1.0);
+            out[2 * p + i] = bb.clamp(0.0, 1.0);
         }
     }
 }
 
 /// Adds the net's change (`den - inp`, planar RGB low band) to `nv12`, as Y'CbCr code values upsampled bilinearly
-/// (pixel centres aligned: the low pixel x covers full pixels 4x..4x+3, chroma 2x..2x+1). Each plane's mean change is
-/// taken out first: noise is zero-mean, and the net lifts dark frames (it clips at 0) without it.
+/// (pixel centres aligned: the low pixel x covers full pixels 4x..4x+3, chroma 2x..2x+1). Each plane's median change
+/// is taken out first: noise is zero-mean, and the net shifts whole frames a little; a median, not a mean, so a large
+/// change in a small area (a clipped window) does not shift everything else.
 fn add_delta(nv12: &mut [u8], fmt: Nv12Format, inp: &[f32], den: &[f32]) {
     let (ys, cs, _) = scales(fmt);
     let (kr, kb) = (fmt.kr as f32, fmt.kb as f32);
@@ -222,7 +229,7 @@ fn add_delta(nv12: &mut [u8], fmt: Nv12Format, inp: &[f32], den: &[f32]) {
         dv[i] = (r - y) / (2.0 * (1.0 - kr)) * cs;
     }
     for plane in [&mut dy, &mut du, &mut dv] {
-        let m = plane.iter().sum::<f32>() / n as f32;
+        let m = *plane.clone().select_nth_unstable_by(n / 2, f32::total_cmp).1;
         plane.iter_mut().for_each(|v| *v -= m);
     }
     let (luma, uv) = nv12.split_at_mut(W * H);
@@ -282,17 +289,17 @@ mod tests {
             let mut g = f.clone();
             add_delta(&mut g, fmt, &out, &out);
             assert_eq!(g, f, "{fmt:?}");
-            // a uniform lift is all mean: taken out
+            // a uniform lift is all median: taken out
             let lifted: Vec<f32> = out.iter().map(|v| v + 10.0 / 255.0).collect();
             add_delta(&mut g, fmt, &out, &lifted);
             assert_eq!(g, f, "{fmt:?}");
-            // the left half lifted by 10 (grey): +5 there, -5 on the right, after the mean comes out; chroma kept
-            let left: Vec<f32> = out.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 2 { 10.0 / 255.0 } else { 0.0 }).collect();
+            // the left quarter lifted by 10 (grey): +10 there, the rest untouched (a median, not a mean); chroma kept
+            let left: Vec<f32> = out.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 4 { 10.0 / 255.0 } else { 0.0 }).collect();
             add_delta(&mut g, fmt, &out, &left);
-            let ys = if fmt.full_range { 5.0 } else { 5.0 * 219.0 / 255.0 };
+            let ys = if fmt.full_range { 10.0 } else { 10.0 * 219.0 / 255.0 };
             let mid = H / 2 * W;
-            assert_eq!(g[mid + W / 4], (90.0 + ys as f32).round() as u8, "{fmt:?}");
-            assert_eq!(g[mid + 3 * W / 4], (90.0 - ys as f32).round() as u8, "{fmt:?}");
+            assert_eq!(g[mid + W / 8], (90.0 + ys as f32).round() as u8, "{fmt:?}");
+            assert_eq!(g[mid + 3 * W / 4], 90, "{fmt:?}");
             assert_eq!(&g[W * H + W / 2..W * H + W / 2 + 2], &f[W * H..W * H + 2], "grey change leaves chroma: {fmt:?}");
         }
     }

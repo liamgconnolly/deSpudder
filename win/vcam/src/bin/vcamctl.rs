@@ -1521,12 +1521,13 @@ mod win {
 
     unsafe fn consume_inner(gpu: bool, frames: usize) -> std::result::Result<(Vec<(&'static str, String)>, i32), String> {
         unsafe {
-            // The camera can take a moment to appear after vcamctl registers it: look for up to 10 s.
+            // The camera appears only once vcamctl registers it, which with --webcam waits for the webcam to open (over
+            // 10 s): look for up to 25 s.
             let mut tries = 0;
             let src = loop {
                 match find_camera().map_err(|e| e.to_string())? {
                     Ok(s) => break s,
-                    Err(names) if tries >= 10 => {
+                    Err(names) if tries >= 25 => {
                         return Err(format!("no camera named \"{FRIENDLY_NAME}...\" (is vcamctl run going?); cameras seen: {names:?}"));
                     }
                     Err(_) => {
