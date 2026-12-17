@@ -333,6 +333,9 @@ mod app {
                 }
                 _ => {}
             }
+            if self.allow_capture && self.affinity_ok {
+                ui.label("Screen capture is allowed for this run");
+            }
             if !self.affinity_ok {
                 let m = if self.allow_capture { "Could not allow screen capture" } else { "Screen capture is not blocked: this window can be captured" };
                 ui.colored_label(self.err, m);
@@ -426,9 +429,8 @@ mod app {
                 return Err("Use letters, digits, - and _ only (not a Windows device name such as con)".into());
             }
             let body = preset_text(&self.text);
-            if Settings::parse(&body).0 == Settings::default() {
-                return Err("Nothing to save: the settings are the defaults".into());
-            }
+            // a defaults preset is the way back after trying others: a comment, so the file is not empty
+            let body = if body.trim().is_empty() { "# the defaults\n".to_string() } else { body };
             let dir = self.file("presets").ok_or("No APPDATA")?;
             let path = dir.join(format!("{name}.txt"));
             let existed = path.is_file();
@@ -494,7 +496,7 @@ mod app {
                 Kind::Toggle => {
                     let mut on = set.as_deref().and_then(|s| s.parse().ok()).unwrap_or(c.default == "true");
                     let r = ui.checkbox(&mut on, "On");
-                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, c.key));
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, format!("{} On", c.key)));
                     if r.changed() {
                         self.set(c.key, &on.to_string());
                     }

@@ -172,12 +172,12 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                     shared = !shared;
                     continue;
                 }
+                Err(Fail::Unsupported) => {
+                    unsupported(sh, rx, ctx);
+                    break;
+                }
                 Err(f) => {
-                    set(sh, ctx, match f {
-                        Fail::NotFound => State::NotFound,
-                        Fail::Unsupported => State::Unsupported,
-                        Fail::Open => State::Locked,
-                    });
+                    set(sh, ctx, if matches!(f, Fail::NotFound) { State::NotFound } else { State::Locked });
                     shared = SHARED_FIRST;
                     if wait(rx) {
                         break;
@@ -210,7 +210,11 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                 shared = !shared;
                 continue;
             }
-            if got == 0 || why == State::Unsupported {
+            if why == State::Unsupported {
+                unsupported(sh, rx, ctx);
+                break;
+            }
+            if got == 0 {
                 set(sh, ctx, why);
             }
             shared = SHARED_FIRST;
@@ -220,6 +224,13 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
         }
         let _ = MFShutdown();
     }
+}
+
+/// A type that is not ours stays so: no more opens (each normal open briefly takes control of the camera) until
+/// Pause/Resume makes a new reader.
+fn unsupported(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Context) {
+    set(sh, ctx, State::Unsupported);
+    let _ = rx.recv();
 }
 
 /// Finds the camera and opens a source reader on it in NV12 1920x1080, full range.
