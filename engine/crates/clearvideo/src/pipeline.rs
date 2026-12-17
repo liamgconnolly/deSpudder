@@ -247,11 +247,13 @@ impl Pipeline {
     }
 
     /// T1 K1/K2: face detection every `face` frames (default 2) and the colour net's backbone every `net` frames
-    /// (default 1; its tables keep easing toward the last result in between). Fewer NPU runs, less power.
+    /// (default 1; its tables keep easing toward the last result in between). Fewer NPU runs, less power. 0: never
+    /// (a power breakdown's stage switch: no face found, the colour net's tables as they last were).
     pub fn set_net_rates(&mut self, face: u32, net: u32) {
         if let Some(e) = &mut self.enhance {
             e.face.every_n = face.max(1);
-            e.backbone_every = net.max(1);
+            e.face_off = face == 0;
+            e.backbone_every = net;
         }
     }
 
@@ -462,6 +464,8 @@ struct Enhance {
     svdlut_ema: f32,
     /// The backbone runs on every this-many-th frame (`set_net_rates`).
     backbone_every: u32,
+    /// `set_net_rates` with face 0: no face detection.
+    face_off: bool,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
     face_luma: Buffer,
@@ -516,6 +520,7 @@ impl Enhance {
             svdlut,
             svdlut_ema: SVDLUT_EMA,
             backbone_every: 1,
+            face_off: false,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
             seg_input: gpu.buffer(SEG_INPUT_BYTES, Mem::Readback)?,
@@ -588,7 +593,7 @@ impl Enhance {
         self.hand_scalars = HandsScalars::default();
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.link.down);
-        let detect = self.face.due();
+        let detect = self.face.due() && !self.face_off;
         let hand_plan = match &self.hand_bufs {
             Some(_) if self.reactions_on => self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?,
             _ => None,
@@ -634,7 +639,7 @@ impl Enhance {
         }
         let inputs = Inputs {
             face: detect.then(|| self.face_luma.mapped()),
-            backbone: frame.is_multiple_of(self.backbone_every as u64).then_some(pre.rgb224),
+            backbone: (self.backbone_every > 0 && frame.is_multiple_of(self.backbone_every as u64)).then_some(pre.rgb224),
             seg: if self.seg_ran { Some(self.seg_input.mapped()) } else { None },
             palm,
             landmarks,

@@ -539,7 +539,8 @@ code values, so a lifted face is denoised for the noise it ends up with; presets
 `tone_auto = 0.6,0.9` (default; `off` turns it off: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
 of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300
 frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detection every N frames, default 2;
-1..8) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between),
+1..8, 0 never) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between; 0 never: with `face_every = 0`, `dn = off` and `bypass = true` these split the
+engine's power by stage),
 `label_secs = 0.5` (how long a `label` card shows, default 1 s; the file is checked every 200 ms),
 `cam_backlight = 0` / `cam_exposure = -7` (webcam controls set mid-stream by `serve`'s capture session: backlight
 compensation, and exposure in log2 seconds, `auto` for the camera's own; removing the key leaves the camera as it is

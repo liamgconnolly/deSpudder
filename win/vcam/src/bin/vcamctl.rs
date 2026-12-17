@@ -1848,7 +1848,12 @@ mod win {
                         return Err(format!("webcam stream ended (flags {f:#x})"));
                     }
                     let Some(sample) = sample else { continue };
-                    let cap_t = sample.GetUINT64(&MFSampleExtension_DeviceReferenceSystemTime).ok();
+                    // the driver's QPC capture stamp; when the driver sets none, the sample time, which
+                    // capture sources take from the same QPC clock, when it reads as a plausible age (0 to 1 s)
+                    let cap_t = sample
+                        .GetUINT64(&MFSampleExtension_DeviceReferenceSystemTime)
+                        .ok()
+                        .or_else(|| (0..10_000_000).contains(&(arrived - t)).then_some(t as u64));
                     // Check the layout here (no copy): rows may be padded, and chroma must follow the 1080 luma rows.
                     let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
                     let (pitch, len, two_d) = match buf.cast::<IMF2DBuffer2>() {

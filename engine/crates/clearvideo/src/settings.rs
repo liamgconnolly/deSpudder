@@ -39,9 +39,9 @@ pub struct Settings {
     pub flow_gate: Option<f32>,
     /// The colour net's per-frame EMA on its parameters (default 0.8; 0.97 moves its tables about 7x slower).
     pub net_ema: Option<f32>,
-    /// T1 K1: face detection every this many frames (default 2, 15 Hz).
+    /// T1 K1: face detection every this many frames (default 2, 15 Hz; 0: never).
     pub face_every: Option<u32>,
-    /// T1 K2: the colour net's backbone every this many frames (default 1, 30 Hz).
+    /// T1 K2: the colour net's backbone every this many frames (default 1, 30 Hz; 0: never).
     pub net_every: Option<u32>,
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
@@ -281,10 +281,10 @@ impl Settings {
                     _ => warn.push(format!("line {}: sharpen_thr takes 0..20, got {v}", n + 1)),
                 },
                 "face_every" | "net_every" => match v.parse::<u32>() {
-                    Ok(x) if (1..=8).contains(&x) => {
+                    Ok(x) if (0..=8).contains(&x) => {
                         *if k == "face_every" { &mut s.face_every } else { &mut s.net_every } = Some(x);
                     }
-                    _ => warn.push(format!("line {}: {k} takes 1..8 (frames), got {v}", n + 1)),
+                    _ => warn.push(format!("line {}: {k} takes 0..8 (frames; 0: never), got {v}", n + 1)),
                 },
                 "net_ema" => match v.parse::<f32>() {
                     Ok(x) if (0.0..1.0).contains(&x) => s.net_ema = Some(x),
@@ -420,6 +420,8 @@ fn settings_parse_colour_keys() {
     assert_eq!((s.dim_sat, w.len()), (Some(0.2), 1));
     assert_eq!(s.look().1.colour.dim_sat, 0.2);
     assert_eq!(Settings::parse("dn_early = true").0.dn_early, Some(true));
+    let (s, w) = Settings::parse("face_every = 0\nnet_every = 0\nnet_every = 9");
+    assert_eq!((s.face_every, s.net_every, w.len()), (Some(0), Some(0), 1));
 }
 
 #[test]
