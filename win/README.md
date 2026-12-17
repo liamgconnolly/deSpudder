@@ -508,7 +508,7 @@ is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies 
 reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
 sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
 0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
-`sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
+`sharpen = 0.6` (unsharp amount; default 0, off, since RC1), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
 largest gain; 1 is off; default 1.1), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour

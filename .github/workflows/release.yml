@@ -1,10 +1,15 @@
 # Builds the release MSI (R5 step 1; win/README.md, "Release installer (MSI)"): vcamctl.exe and vcamsrc.dll, the
 # OpenVINO runtime the engine loads (NPU and GPU plugins, from the wheel win/uv.lock pins), the VC++ runtime OpenVINO
 # needs (app-local), packed by WiX into one per-machine MSI. Unsigned for now (R5 K1). Models are not in it.
+# A tag v<x.y.z>[-rc.N] also builds the models zip (models.yml) and makes a DRAFT GitHub release with the MSI, the zip,
+# its contents list and SHA256SUMS, its text from docs/release-notes/<tag>.md. Draft: only people with push access see it
+# until it is published by hand.
 name: release
 on:
   push:
+    branches: ["**"]
     paths: ["win/installer/**", ".github/workflows/release.yml"]
+    tags: ["v*"] # path filters do not apply to tag pushes
   workflow_dispatch:
 env:
   # win/uv.lock: openvino==2026.5.1, cp312 win_amd64 wheel, the same sha256 as the lock's.
@@ -57,9 +62,15 @@ jobs:
           dotnet tool install --global wix --version $env:WIX_VERSION
           $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
           wix extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
-          $v = "0.1.${{ github.run_number }}"
+          # A tag v0.1.0-rc.1: ProductVersion 0.1.0 (MSI versions are numeric), file deSpudder-0.1.0-rc.1.msi
+          $v = "0.1.${{ github.run_number }}"; $name = $v
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $name = "${{ github.ref_name }}".TrimStart("v")
+            if ($name -notmatch '^(\d+\.\d+\.\d+)(-rc\.\d+)?$') { throw "tag ${{ github.ref_name }} is not vX.Y.Z or vX.Y.Z-rc.N" }
+            $v = $Matches[1]
+          }
           New-Item -ItemType Directory -Force dist | Out-Null
-          wix build win/installer/despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$v" -d "Stage=$env:RUNNER_TEMP\stage" -o "dist/deSpudder-$v.msi"
+          wix build win/installer/despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$v" -d "Stage=$env:RUNNER_TEMP\stage" -o "dist/deSpudder-$name.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
           Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
           Get-FileHash dist/*.msi | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath dist/SHA256.txt
@@ -67,9 +78,32 @@ jobs:
         with:
           name: msi
           path: dist/*
-  # TODO (R5, separate step): the "models" release asset. A job that runs win/fetch_models.py, export_svdlut.py,
-  # export_fastdvdnet.py, prep_models.py and bench/export_heads.py (uv sync of win/: torch, onnx, openvino; CPU only,
-  # no hardware), zips models/prepared (manifest.json, the five prepared nets, the heads file, the FastDVDnet stages)
-  # with a NOTICE excerpt per model, writes its SHA256 and attaches both to a pinned "models-vN" GitHub release. The
-  # MSI (or vcamctl on first run) then downloads that pinned URL, checks the sha256 and unpacks it into
-  # C:\ProgramData\deSpudder\models. Until then models are copied there by hand (win/README.md).
+  models:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/models.yml
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [msi, models]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes="docs/release-notes/$TAG.md"
+          test -f "$notes" || { echo "no $notes"; exit 1; }
+          v="${TAG#v}"
+          mkdir out
+          cp art/msi/deSpudder-*.msi out/
+          cp art/models/models.zip "out/deSpudder-models-$v.zip"
+          cp art/models/CONTENTS.txt "out/deSpudder-models-$v-contents.txt"
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$TAG" --draft --prerelease --verify-tag --title "deSpudder $TAG" --notes-file "$notes" out/*

@@ -15,6 +15,8 @@ pub const FACE_GAIN: f64 = 1.1;
 pub const TONE_AUTO: (f32, f32) = (0.6, 0.9);
 /// Local contrast on the tone map's base (Liam, 2026-12-17: between B-w7 and B-w7 with 0.3).
 pub const CONTRAST_LOCAL: f32 = 0.15;
+/// The sharpen's amount (RC1, 2026-12-17: off; face grain rose about 1 after the denoiser with it at the look's 0.6).
+pub const SHARPEN: f32 = 0.0;
 /// vcamctl's tone map strength when neither the file nor `--tonemap` sets it.
 pub const TONEMAP: f32 = 0.0;
 
@@ -341,7 +343,7 @@ impl Settings {
             Look::default()
         });
         let mut p = look.params();
-        p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
+        p.sharpen_amount = s.sharpen.unwrap_or(SHARPEN);
         p.net.strength = s.net.unwrap_or(p.net.strength);
         p.net.level = s.net_level.unwrap_or(true);
         p.net.chroma = s.net_chroma.unwrap_or(1.0);
@@ -453,5 +455,6 @@ fn empty_settings_are_b_w7() {
     let (_, p, _) = Settings::parse("").0.look();
     assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, 1.0, 0.5, FACE_GAIN));
     assert_eq!(p.colour.local, CONTRAST_LOCAL);
+    assert_eq!(p.sharpen_amount, SHARPEN);
     assert_eq!(Settings::parse("tone_auto = off").0.tone_auto, Some(None));
 }

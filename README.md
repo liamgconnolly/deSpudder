@@ -69,30 +69,43 @@ shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser
 
 ## Installing
 
-deSpudder installs from one Windows Installer package (MSI) plus a separate models download. Both are built by GitHub
-Actions: the MSI by the `release` workflow and the models by the `models` workflow. The models ship apart because
-the colour net's weights are licensed for non-commercial research only (see [Licence](#licence-and-credits)).
+deSpudder installs from one Windows Installer package (MSI) plus a separate models download, both attached to each
+[release](https://github.com/liamgconnolly/deSpudder/releases) with a `SHA256SUMS` file. GitHub Actions builds them from
+a version tag (the `release` and `models` workflows). The models ship apart because the colour net's weights are
+licensed for non-commercial research only (see [Licence](#licence-and-credits)).
 
-1. Download the `msi` artifact of the latest `release` run and the `models` artifact of the latest `models` run, and
-   check each against the `SHA256.txt` beside it.
-2. Install the MSI (one administrator prompt). It installs the engine, the virtual camera and the OpenVINO runtime
+1. Download `deSpudder-<version>.msi`, `deSpudder-models-<version>.zip` and `SHA256SUMS` from the release, and check
+   both files against `SHA256SUMS` (`Get-FileHash <file>` in PowerShell prints the SHA-256).
+2. If this PC has a development install of the camera made with `win\vcam\vcam.ps1`, undo it first: stop any running
+   `vcamctl`, then in an administrator PowerShell in that folder run
+   `powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo`. The installer checks for one and stops with this
+   instruction if it finds it.
+3. Install the MSI (one administrator prompt). It installs the engine, the virtual camera and the OpenVINO runtime
    into `C:\Program Files\deSpudder`, and adds a task that starts the engine when you sign in.
-3. Unzip the downloaded `models` artifact: it holds `models.zip` with its `SHA256.txt`. From an administrator
-   PowerShell in that folder, extract `models.zip` into place:
+4. From an administrator PowerShell in the download folder, put the models in place and start the engine:
 
    ```powershell
-   Expand-Archive -Force models.zip "$env:ProgramData\deSpudder\models"
+   Expand-Archive -Force deSpudder-models-<version>.zip "$env:ProgramData\deSpudder\models"
    Start-ScheduledTask deSpudder   # or sign out and back in
    ```
 
-4. The "deSpudder probe" camera is then listed in every app.
+5. The "deSpudder probe" camera is then listed in every app. The first start compiles the nets for the NPU, which
+   takes a little while; later starts use the compiled copies.
 
 To uninstall, use **Settings > Apps > Installed apps** or `msiexec /x` with the MSI. This stops the engine, removes
-the camera, the task, the program folder and `C:\ProgramData\deSpudder`. Your own settings in
+the camera, the task, the program folder and `C:\ProgramData\deSpudder` (with the models). Your own settings in
 `%APPDATA%\deSpudder` stay until you delete them.
 
-The installer is unsigned for now, so Windows SmartScreen will warn before it runs, and a laptop with Smart App
-Control switched on may refuse it. It needs Windows 11 and up-to-date Intel NPU and Arc graphics drivers.
+### Known issues
+
+- The installer is unsigned for now: Windows SmartScreen warns before it runs ("More info", then "Run anyway"), and a
+  PC with Smart App Control switched on may refuse it.
+- Intel Core Ultra X7/X9 (Panther Lake) laptops on Windows 11 only, with up-to-date Intel NPU and Arc graphics drivers;
+  tested only on the Framework Laptop 13 Pro.
+- The camera is listed as "deSpudder probe" (its development name) until a later release renames it.
+- The installed engine has no OpenVINO CPU plugin, so `dn = cpu` does not work in it.
+- A developer's models folder (`%USERPROFILE%\Projects\deSpudder\models\prepared` with a `manifest.json`, or
+  `DESPUDDER_DATA`) takes precedence over the installed models.
 
 ## Using it
 

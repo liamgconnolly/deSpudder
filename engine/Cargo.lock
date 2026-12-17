@@ -84,7 +84,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "clearvideo"
-version = "1.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "cv-gpu",
@@ -112,7 +112,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "cv-gpu"
-version = "1.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "cv-npu"
-version = "1.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "openvino",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "cv-post"
-version = "1.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "cv-gpu",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "cv-pre"
-version = "1.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "cv-gpu",

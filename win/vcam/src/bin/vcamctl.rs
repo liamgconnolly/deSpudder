@@ -873,10 +873,11 @@ mod win {
     /// How long a settings label stays on screen by default (`label_secs`).
     const CARD_S: f32 = 1.0;
 
-    /// The settings file watch: its path, the modification time last read, and when it was last checked.
+    /// The settings file watch: its path, the modification time last read (Some(None): read as missing), and when it
+    /// was last checked.
     struct Watch {
         path: Option<std::path::PathBuf>,
-        stamp: Option<std::time::SystemTime>,
+        stamp: Option<Option<std::time::SystemTime>>,
         checked: Option<Instant>,
         /// When the snap request file was last looked for.
         snap_checked: Option<Instant>,
@@ -913,12 +914,16 @@ mod win {
             }
             self.checked = Some(Instant::now());
             let path = self.path.as_ref()?;
-            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            // no file (a fresh install) is the code defaults, applied once; so is a file that is deleted later
+            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             if self.stamp == Some(stamp) {
                 return None;
             }
             self.stamp = Some(stamp);
-            let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
+            let text = match stamp {
+                None => String::new(),
+                Some(_) => std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?,
+            };
             let (s, warn) = Settings::parse(&text);
             Some((s, text, warn))
         }
