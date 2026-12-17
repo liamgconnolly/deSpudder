@@ -20,6 +20,8 @@ fn main() -> eframe::Result {
     use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
     // a crash report then carries no heap (no frame in it); stacks may still go
     let _ = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+    // a GUI program has no console: a panic's message goes to ui.log, so an unexpected close can be told from a normal one
+    std::panic::set_hook(Box::new(|i| log_line(&format!("panic: {i}"))));
     // one copy: two would be two preview clients and two writers of settings.txt
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
@@ -57,6 +59,17 @@ fn main() -> eframe::Result {
         unsafe { MessageBoxW(None, &text, windows::core::w!("deSpudder"), MB_ICONERROR) };
     }
     r
+}
+
+#[cfg(windows)]
+/// Appends one line (time, then `text`) to %LOCALAPPDATA%\deSpudder\ui.log; text only, never a picture.
+fn log_line(text: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("deSpudder")) else { return };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ui.log")))
+        .and_then(|mut f| writeln!(f, "{t} {text}"));
 }
 
 #[cfg(windows)]
@@ -261,7 +274,13 @@ mod app {
         /// settings.txt read again: an outside edit reloads the controls and is checked; one that changes bypass
         /// makes Raw no longer the app's to drop on close.
         fn sync(&mut self) {
-            let text = self.file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            // a read refused for a moment (a rename in flight, antivirus) is not an empty file: keep what we have, or an
+            // edit would be applied to "" and wipe every other line
+            let text = match self.file("settings.txt").map(std::fs::read_to_string) {
+                Some(Ok(t)) => t,
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return,
+                _ => String::new(),
+            };
             if text != self.text {
                 if self.written.last() != Some(&text) {
                     let (s, warn) = Settings::parse(&text);
@@ -322,17 +341,17 @@ mod app {
             ui.horizontal(|ui| {
                 ui.toggle_value(&mut self.paused, "Pause").on_hover_text("Stops the preview; the webcam and engine go off when no other app streams");
                 let mut raw = self.bypass();
-                if ui.add_enabled(self.snapping.is_none(), egui::Button::selectable(raw, "Raw")).clicked() {
+                if ui.add_enabled(self.snapping.is_none(), egui::Button::selectable(raw, "Raw")).on_hover_text("Every app sees the webcam unprocessed (bypass): use it to compare against deSpudder's picture").clicked() {
                     raw = !raw;
                     self.write(|t| if raw { edit(t, &[("bypass", "true")], &[]) } else { edit(t, &[], &["bypass"]) });
                 }
-                if ui.toggle_value(&mut self.one_to_one, "1:1").changed() {
+                if ui.toggle_value(&mut self.one_to_one, "1:1").on_hover_text("Shows the picture pixel for pixel, unscaled; drag to pan").changed() {
                     self.pan = Vec2::ZERO;
                 }
                 // serve snaps only while an app streams the camera: Snap needs a live picture
                 let live = self.camera.is_some() && self.state == State::Live && self.picture;
                 let snap_b = ui.add_enabled(self.snapping.is_none() && self.dir.is_some() && live, egui::Button::new("Snap"));
-                if snap_b.on_disabled_hover_text("Snap needs a live picture").clicked() {
+                if snap_b.on_hover_text("Asks deSpudder to save one picture to your private snaps folder and opens it").on_disabled_hover_text("Snap needs a live picture").clicked() {
                     let (out, dir, ctx) = (Arc::new(Mutex::new(None)), self.dir.clone().unwrap(), ui.ctx().clone());
                     self.snapping = Some(out.clone());
                     std::thread::spawn(move || {
@@ -437,7 +456,7 @@ mod app {
         fn presets_ui(&mut self, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (name, path) in self.presets.clone() {
-                    if ui.button(&name).on_hover_text(path.display().to_string()).clicked() {
+                    if ui.button(&name).on_hover_text(format!("Applies this preset (shows its name on the picture once)\n{}", path.display())).clicked() {
                         // as `vcamctl preset`: the preset's text with its name as the title card; Raw stays as it is
                         // (only the Raw toggle changes bypass)
                         self.sync();
@@ -486,7 +505,7 @@ mod app {
         fn control_ui(&mut self, ui: &mut egui::Ui, c: &Control) {
             let set = value_of(&self.text, c.key);
             let label = ui.horizontal(|ui| {
-                let l = ui.label(c.key);
+                let l = ui.label(c.key).on_hover_text(c.help);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if set.is_some() {
                         let r = ui.button("Reset").on_hover_text(format!("Back to the default, {}", c.default));
@@ -519,7 +538,7 @@ mod app {
                         let x = egui::lerp(r.rect.left() + hr..=r.rect.right() - hr, ((d - a) / (b - a)) as f32);
                         ui.painter().vline(x, r.rect.center().y + 5.0..=r.rect.bottom() + 2.0, Stroke::new(1.5, ui.visuals().weak_text_color()));
                         let t = ui.add(egui::DragValue::new(&mut v).range(a..=b).speed((b - a) / 200.0).max_decimals(3)).labelled_by(label);
-                        let r = r | t;
+                        let r = (r | t).on_hover_text(c.help);
                         if r.dragged() {
                             if r.changed() {
                                 self.drag = Some((c.key, v));
@@ -539,7 +558,7 @@ mod app {
                 }
                 Kind::Toggle => {
                     let mut on = set.as_deref().and_then(|s| s.parse().ok()).unwrap_or(c.default == "true");
-                    let r = ui.checkbox(&mut on, "On");
+                    let r = ui.checkbox(&mut on, "On").on_hover_text(c.help);
                     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, format!("{} On", c.key)));
                     if r.changed() {
                         self.set(c.key, &on.to_string());
@@ -549,7 +568,7 @@ mod app {
                     let cur = set.unwrap_or(c.default.clone());
                     ui.horizontal(|ui| {
                         for o in options {
-                            let r = ui.selectable_label(cur == *o, *o);
+                            let r = ui.selectable_label(cur == *o, *o).on_hover_text(c.help);
                             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), cur == *o, format!("{} {o}", c.key)));
                             if r.clicked() && cur != *o {
                                 self.set(c.key, o);
@@ -708,6 +727,7 @@ mod app {
         }
 
         fn on_exit(&mut self) {
+            crate::log_line("exit: window closed");
             self.camera = None;
             // a pending snap nobody will wait for: serve must not take it in a later call
             if self.snapping.is_some()

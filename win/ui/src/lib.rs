@@ -19,6 +19,8 @@ pub struct Control {
     pub kind: Kind,
     /// The value serve uses when the file does not set the key, as the file would spell it.
     pub default: String,
+    /// The hover text: what the setting is and how changing it changes the picture.
+    pub help: &'static str,
 }
 
 /// The four groups, in the order shown.
@@ -28,19 +30,19 @@ pub const GROUPS: [&str; 4] = ["Light", "Colour", "Denoise", "Face"];
 pub fn controls() -> Vec<Control> {
     let (_, p, _) = Settings::parse("").0.look();
     let dn = Settings::default().dn_device().map_or("off".to_string(), str::to_lowercase);
-    let c = |group, key, kind, default: String| Control { group, key, kind, default };
+    let c = |group, key, kind, default: String, help| Control { group, key, kind, default, help };
     vec![
-        c("Light", "tonemap", Kind::Slider(0.0, 1.0), fmt(settings::TONEMAP as f64)),
-        c("Light", "tone_mid", Kind::Toggle, settings::TONE_MID.to_string()),
-        c("Light", "contrast_local", Kind::Slider(0.0, 1.0), fmt(settings::CONTRAST_LOCAL as f64)),
-        c("Colour", "net", Kind::Slider(0.0, 2.0), fmt(p.net.strength as f64)),
-        c("Colour", "net_chroma", Kind::Slider(0.0, 1.0), fmt(settings::NET_CHROMA as f64)),
-        c("Colour", "net_chroma_exp", Kind::Slider(0.0, 1.0), fmt(settings::NET_CHROMA_EXP as f64)),
-        c("Colour", "saturation", Kind::Slider(0.0, 2.0), fmt(p.saturation as f64)),
-        c("Denoise", "dn", Kind::Choice(&["npu", "gpu", "cpu", "off"]), dn),
-        c("Denoise", "dn_sigma", Kind::Slider(0.0, 30.0), fmt(settings::DN_SIGMA as f64)),
-        c("Denoise", "dn_reset", Kind::Slider(0.0, 20.0), fmt(settings::DN_RESET as f64)),
-        c("Face", "face_gain", Kind::Slider(1.0, 2.0), fmt(settings::FACE_GAIN)),
+        c("Light", "tonemap", Kind::Slider(0.0, 1.0), fmt(settings::TONEMAP as f64), "Local tone mapping strength (0 = off). Brings bright areas such as a window down and a dark room up, keeping detail and colour. Higher: more even light across the scene; too high looks flat."),
+        c("Light", "tone_mid", Kind::Toggle, settings::TONE_MID.to_string(), "With tone mapping on: keeps the midtones (a face, a normally lit room) at their level and moves only the bright and dark areas. Off: the tone map may also shift the midtones."),
+        c("Light", "contrast_local", Kind::Slider(0.0, 1.0), fmt(settings::CONTRAST_LOCAL as f64), "Local contrast on the tone map's base, which leaves grain alone. Higher: more depth in shapes and textures; too high looks harsh. 0 = off."),
+        c("Colour", "net", Kind::Slider(0.0, 2.0), fmt(p.net.strength as f64), "Strength of the colour net, a learned correction of colour and contrast. 0 = off, 1 = as trained, 2 = twice as strong. Higher: a stronger correction of colour casts."),
+        c("Colour", "net_chroma", Kind::Slider(0.0, 1.0), fmt(settings::NET_CHROMA as f64), "How much of the camera's own colour the colour net keeps. 1: the net changes brightness only and colours stay the camera's; 0: the net's own colours."),
+        c("Colour", "net_chroma_exp", Kind::Slider(0.0, 1.0), fmt(settings::NET_CHROMA_EXP as f64), "How the kept colour follows the net's brightening. 1: colour grows with brightness, so lifted areas keep their colourfulness; 0: colour stays as the camera had it, so lifted areas look paler."),
+        c("Colour", "saturation", Kind::Slider(0.0, 2.0), fmt(p.saturation as f64), "Colour intensity. 1 = unchanged, 0 = black and white, 2 = twice as colourful."),
+        c("Denoise", "dn", Kind::Choice(&["npu", "gpu", "cpu", "off"]), dn, "Where the video denoiser (FastDVDnet) runs: npu (the default, lowest power), gpu, cpu, or off. Off: more grain, but less delay and power."),
+        c("Denoise", "dn_sigma", Kind::Slider(0.0, 30.0), fmt(settings::DN_SIGMA as f64), "How much noise the denoiser removes (the noise level it expects, in 8-bit steps). Higher: a smoother picture, but fine detail and texture go soft; lower: more grain kept."),
+        c("Denoise", "dn_reset", Kind::Slider(0.0, 20.0), fmt(settings::DN_RESET as f64), "The denoiser restarts when the picture's average brightness jumps by more than this many steps between frames (a light change). Lower: restarts more readily, so fewer smears after a light change but brief bursts of grain; higher: fewer restarts. 0 = never."),
+        c("Face", "face_gain", Kind::Slider(1.0, 2.0), fmt(settings::FACE_GAIN), "How much a face in dim light may be brightened (lighting only, no smoothing). 1 = off. Higher: a dark face is lifted more."),
     ]
 }
 
@@ -228,6 +230,11 @@ mod tests {
                 assert!(w.is_empty() && s.look.is_empty() && s.look_error().is_none(), "{} = {v}: {w:?}", c.key);
             }
         }
+    }
+
+    #[test]
+    fn every_control_has_hover_help() {
+        assert!(controls().iter().all(|c| c.help.len() > 40 && !c.help.contains('"')), "a control lacks its tooltip");
     }
 
     #[test]

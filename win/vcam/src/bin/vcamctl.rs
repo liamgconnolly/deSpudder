@@ -929,15 +929,21 @@ mod win {
             self.checked = Some(Instant::now());
             let path = self.path.as_ref()?;
             // no file (a fresh install) is the code defaults, applied once; so is a file that is deleted later
-            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            // only a missing file is "no file": a refused look (a rename in flight) is retried at the next poll, so a
+            // writer's change is never taken for a deleted file (defaults) or skipped
+            let stamp = match std::fs::metadata(path).and_then(|m| m.modified()) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            };
             if self.stamp == Some(stamp) {
                 return None;
             }
-            self.stamp = Some(stamp);
             let text = match stamp {
                 None => String::new(),
                 Some(_) => std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?,
             };
+            self.stamp = Some(stamp);
             let (s, warn) = Settings::parse(&text);
             Some((s, text, warn))
         }
