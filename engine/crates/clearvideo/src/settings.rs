@@ -45,6 +45,8 @@ pub struct Settings {
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
     pub dn_causal: Option<bool>,
+    /// The colour net keeps the frame's brightness (`NetMix::level`; default false).
+    pub net_level: Option<bool>,
     /// Adaptive denoise (`LowBand::auto`; default 0, off): sigma = this x the measured noise, at most `dn_sigma`.
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
@@ -132,6 +134,10 @@ impl Settings {
                             .push(format!("line {}: tone_auto takes off or lo,hi (0 <= lo < hi <= 1), got {v}", n + 1)),
                     }
                 }
+                "net_level" => match v.parse::<bool>() {
+                    Ok(b) => s.net_level = Some(b),
+                    _ => warn.push(format!("line {}: net_level takes true or false, got {v}", n + 1)),
+                },
                 "dn_causal" => match v {
                     "true" | "false" => s.dn_causal = Some(v == "true"),
                     _ => warn.push(format!("line {}: dn_causal takes true or false, got {v}", n + 1)),
@@ -182,6 +188,7 @@ impl Settings {
         let mut p = look.params();
         p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
         p.net.strength = s.net.unwrap_or(p.net.strength);
+        p.net.level = s.net_level.unwrap_or(false);
         p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
         p.saturation = s.saturation.unwrap_or(p.saturation);
         let mut d = look.denoise_params();

@@ -112,8 +112,9 @@ impl LowBand {
         let restart = self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
         self.resets += restart as u32;
         if !restart && self.prev.len() == DN_LEN {
-            let n = temporal_noise(&self.prev, &self.low);
-            self.noise = Some(self.noise.map_or(n, |m| m + 0.05 * (n - m)));
+            if let Some(n) = temporal_noise(&self.prev, &self.low) {
+                self.noise = Some(self.noise.map_or(n, |m| m + 0.05 * (n - m)));
+            }
         }
         self.prev.clone_from(&self.low);
         let sigma = match self.noise {
@@ -180,13 +181,16 @@ fn light_change(a: &[f32], b: &[f32], codes: f32) -> bool {
     (a[p..2 * p].iter().zip(&b[p..2 * p]).map(|(x, y)| x - y).sum::<f32>() / p as f32).abs() > codes / 255.0
 }
 
-/// The frame-to-frame noise SD of a low band, in code values: green's median absolute change between two frames
-/// (every 5th value) over 0.6745 sqrt 2, a Gaussian's. A median, so motion in under half the frame does not count.
-fn temporal_noise(a: &[f32], b: &[f32]) -> f32 {
+/// The frame-to-frame noise SD of a low band, in code values: the lower quartile of green's absolute change between
+/// two frames (every 5th value) over 0.3186 sqrt 2, a Gaussian's. None when the frame moved: motion adds large changes,
+/// so the median runs more than 2.3 times the quartile (2.12 for noise alone), and the last estimate is kept.
+fn temporal_noise(a: &[f32], b: &[f32]) -> Option<f32> {
     let p = DN_W * DN_H;
     let mut d: Vec<f32> = a[p..2 * p].iter().zip(&b[p..2 * p]).step_by(5).map(|(x, y)| (x - y).abs()).collect();
-    let mid = d.len() / 2;
-    *d.select_nth_unstable_by(mid, f32::total_cmp).1 * 255.0 / (0.6745 * std::f32::consts::SQRT_2)
+    let (q, mid) = (d.len() / 4, d.len() / 2);
+    let med = *d.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let quart = *d[..mid].select_nth_unstable_by(q, f32::total_cmp).1;
+    (med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
 }
 
 /// Scales the correction by `w` over the face box (1080p pixels): fully inside the ellipse the box bounds, back to 1
@@ -302,10 +306,23 @@ mod tests {
     #[test]
     fn noise_and_face_weight() {
         let p = DN_W * DN_H;
-        // green 4 codes up: median abs change 4 codes -> SD 4 / 0.954
-        let a = vec![0.5f32; DN_LEN];
-        let b: Vec<f32> = a.iter().enumerate().map(|(i, v)| v + if i >= p && i < 2 * p { 4.0 / 255.0 } else { 0.0 }).collect();
-        assert!((temporal_noise(&a, &b) - 4.0 / 0.9539).abs() < 1e-2);
+        // Gaussian noise of SD 2 codes on green: about 2
+        let mut seed = 1u64;
+        let mut gauss = || {
+            let mut u = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
+            };
+            ((-2.0 * u().ln()).sqrt() * (std::f64::consts::TAU * u()).cos()) as f32
+        };
+        let a: Vec<f32> = (0..DN_LEN).map(|_| 0.5 + 2.0 / 255.0 * gauss()).collect();
+        let b: Vec<f32> = (0..DN_LEN).map(|_| 0.5 + 2.0 / 255.0 * gauss()).collect();
+        let n = temporal_noise(&a, &b).unwrap();
+        assert!((n - 2.0).abs() < 0.1, "{n}");
+        // a move over a third of the frame: no estimate (the last is kept)
+        let moved: Vec<f32> = b.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 3 { 0.1 } else { 0.0 }).collect();
+        assert_eq!(temporal_noise(&a, &moved), None);
+        let _ = p;
         let n = DN_W * LH;
         let mut d = vec![10.0f32; 3 * n];
         weigh_face(&mut d, [800, 400, 320, 400], 0.5);

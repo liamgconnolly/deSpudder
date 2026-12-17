@@ -1041,7 +1041,7 @@ mod win {
         fn settings(&mut self) -> Option<&str> {
             if let Some(s) = self.watch.poll() {
                 let (p, d) = s.apply(&mut self.pipe);
-                eprintln!("settings: sharpen {} net {} face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.face_max_gain, p.saturation, d.a_max);
+                eprintln!("settings: sharpen {} net {} (level {}) face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.net.level, p.face_max_gain, p.saturation, d.a_max);
                 if let Some(v) = s.tonemap {
                     TONEMAP.store(v.to_bits(), Ordering::Relaxed);
                 }

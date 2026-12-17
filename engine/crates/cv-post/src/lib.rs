@@ -127,16 +127,19 @@ pub struct LookParams {
 /// How the colour net's (SVDLUT's) output is used (`look.toml` `net_strength`, `net_neutral`; bench/chains.py
 /// `Model`): with `neutral`, each channel is scaled (by 0.5 to 2) so the frame's table keeps a grey ramp grey on
 /// average, then clamped; the result is blended as `x + strength (y - x)` with the net's input `x`, and clamped. The default
-/// (strength 1, no neutral) is bit-identical to the plain net.
+/// (strength 1, no neutral) is bit-identical to the plain net. With `level`, all three channels are then scaled by one
+/// more gain (0.5 to 2) so the grey ramp's mean output equals its mean input: the net keeps its colour and contrast
+/// changes but not its overall brightening.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetMix {
     pub strength: f32,
     pub neutral: bool,
+    pub level: bool,
 }
 
 impl Default for NetMix {
     fn default() -> NetMix {
-        NetMix { strength: 1.0, neutral: false }
+        NetMix { strength: 1.0, neutral: false, level: false }
     }
 }
 

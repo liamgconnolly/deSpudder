@@ -328,7 +328,7 @@ impl Look {
             sharpen_amount: at(&SHARPNESS, self.sharpness),
             warmth: warmth_gains(self.warmth),
             edge: edge(self.edge),
-            net: NetMix { strength: at(&NET_STRENGTH, self.net_strength), neutral: self.net_neutral == NetNeutral::On },
+            net: NetMix { strength: at(&NET_STRENGTH, self.net_strength), neutral: self.net_neutral == NetNeutral::On, level: false },
         }
     }
 
@@ -747,7 +747,7 @@ mod tests {
         let net: Vec<f32> = (-2..=2).map(|s| Look { net_strength: s, ..Look::default() }.params().net.strength).collect();
         assert_eq!(net, [0.5, 0.75, 1.0, 1.25, 1.5]);
         let on = Look::parse("net_neutral = \"on\"\nnet_strength = -1\n").unwrap();
-        assert_eq!(on.params().net, NetMix { strength: 0.75, neutral: true });
+        assert_eq!(on.params().net, NetMix { strength: 0.75, neutral: true, level: false });
         assert!(Look::parse("net_neutral = \"yes\"\n").is_err() && Look::parse("net_strength = 3\n").is_err());
         let sharp: Vec<f32> = (-2..=2).map(|s| p(0, 0, 0, s).sharpen_amount).collect();
         assert_eq!(sharp, [0.0, 0.3, 0.6, 0.8, 1.0]);
