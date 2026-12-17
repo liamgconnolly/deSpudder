@@ -31,4 +31,10 @@ fn correction_is_added_and_upsampled() {
     conv.set_delta(&gpu, None).unwrap();
     let off = download_rgb(&gpu, conv.convert(&gpu, &nv12).unwrap()).unwrap();
     assert_eq!(off, base, "no correction: unchanged");
+    // twice the light: 100 is 0.1275 linear, x 2 = 0.2549, back to sRGB 0.5410 = 138; then gain 1 is the base again
+    conv.set_gain(2.0);
+    let lit = download_rgb(&gpu, conv.convert(&gpu, &nv12).unwrap()).unwrap();
+    assert_eq!(at(&lit, 5, 5, 0), 138, "gain 2 in linear light");
+    conv.set_gain(1.0);
+    assert_eq!(download_rgb(&gpu, conv.convert(&gpu, &nv12).unwrap()).unwrap(), base, "gain 1: unchanged");
 }

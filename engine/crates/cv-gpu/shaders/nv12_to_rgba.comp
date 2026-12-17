@@ -8,6 +8,8 @@
 // The constants come in as f32 already rounded as numpy rounds them.
 // Optional (dw > 0): a low-resolution RGB correction (planar [3][dh][dw] floats in code values, the denoiser's) is
 // upsampled bilinearly (pixel centres aligned) and added before the clip. Off, the output is unchanged.
+// Optional (gain != 1): an exposure gain in linear light (sRGB curve), after the correction, before the clip: the
+// engine's auto exposure hides a camera exposure step with it. At 1 the output is unchanged.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -28,7 +30,16 @@ layout(push_constant) uniform P {
     float kg;    // 1 - kr - kb
     uint dw;     // the correction's size; 0: none
     uint dh;
+    float gain;  // linear exposure gain; 1: none
 } pc;
+
+vec3 srgb_gain(vec3 c, float k) {
+    vec3 x = clamp(c / 255.0, 0.0, 1.0);
+    vec3 lin = mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), greaterThan(x, vec3(0.04045)));
+    lin = min(lin * k, vec3(1.0));
+    vec3 s = mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, greaterThan(lin, vec3(0.0031308)));
+    return s * 255.0;
+}
 
 vec3 correction(uvec2 p) {
     vec2 f = clamp((vec2(p) + 0.5) * vec2(pc.dw, pc.dh) / vec2(pc.w, pc.h) - 0.5, vec2(0.0), vec2(pc.dw - 1u, pc.dh - 1u));
@@ -87,6 +98,7 @@ void main() {
     precise float g = (y - t - pc.kb * b) / pc.kg;
     vec3 rgb = vec3(r, g, b);
     if (pc.dw > 0u) rgb += correction(p);
+    if (pc.gain != 1.0) rgb = srgb_gain(rgb, pc.gain);
     vec3 o = floor(clamp(rgb, 0.0, 255.0) + 0.5) / 255.0;
     imageStore(dst, ivec2(p), vec4(o, 1.0));
 }

@@ -524,6 +524,17 @@ out as bright as it went in, keeping its colour and contrast changes; default fa
 of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300
 frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detection every N frames, default 2;
 1..8) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between),
+`label_secs = 0.5` (how long a `label` card shows, default 1 s; the file is checked every 200 ms),
+`cam_backlight = 0` / `cam_exposure = -7` (webcam controls set mid-stream by `serve`'s capture session: backlight
+compensation, and exposure in log2 seconds, `auto` for the camera's own; removing the key leaves the camera as it is
+until the session ends), `ae = engine` (AE1 trial, default `camera`: the engine sets the webcam's exposure itself so
+the highlights sit just under clipping, backlight compensation 0 unless `cam_backlight` says otherwise; each 2x step is
+hidden by an inverse gain in the input pass eased out over 0.5 s, and steps are at least 3 s apart; `ae_clip = 0.5` the clipped share allowed in %,
+`ae_max = -5` the longest exposure (-5 = 31 ms keeps 30 fps), `ae_face = 0.25` no step down that leaves the face under
+this level; `ae = camera` puts the camera's own AE back). Every control a session changes is saved first to
+`%LOCALAPPDATA%\deSpudder\camera-restore.json` and put back when the session ends (any exit of the capture thread);
+after a crash the next capture session restores it first, or run `vcamctl restore-camera [--device N]`. The
+`engine: light:` line adds the AE's exposure, steps and clipped share.
 `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting

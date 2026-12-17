@@ -54,11 +54,41 @@ pub struct Settings {
     /// Light fixes that fade out in a well-lit scene (`PostChain::set_light_auto`): the scene p95 (sRGB) band
     /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none; "off" (the default).
     pub tone_auto: Option<(f32, f32)>,
+    /// AE1: "engine" (vcamctl sets the webcam's exposure itself, `crate::ae`, backlight compensation 0 unless
+    /// `cam_backlight` says otherwise) or "camera" (the default: the camera's own AE; switching back restores it).
+    pub ae_engine: Option<bool>,
+    /// Its knobs: the clipped share allowed (%), the longest exposure (log2 s) and the face floor (sRGB).
+    pub ae_clip: Option<f32>,
+    pub ae_max: Option<i32>,
+    pub ae_face: Option<f32>,
+    /// How long `label`'s card shows, in seconds (vcamctl; default 1).
+    pub label_secs: Option<f32>,
+    /// Webcam controls set mid-stream by vcamctl serve's capture thread and put back when its session ends:
+    /// backlight compensation (IAMVideoProcAmp) and exposure (IAMCameraControl, log2 seconds, e.g. -6 = 1/64 s);
+    /// "auto" gives `CAM_AUTO`. Removing the key leaves the camera as it is until the session ends.
+    pub cam_backlight: Option<i32>,
+    pub cam_exposure: Option<i32>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
     pub look: String,
 }
+
+impl Settings {
+    /// AE1's knobs, the defaults where unset; None with `ae` not "engine".
+    pub fn ae(&self) -> Option<crate::ae::AeParams> {
+        let d = crate::ae::AeParams::default();
+        (self.ae_engine == Some(true)).then(|| crate::ae::AeParams {
+            clip_pct: self.ae_clip.unwrap_or(d.clip_pct),
+            max: self.ae_max.unwrap_or(d.max),
+            face_floor: self.ae_face.unwrap_or(d.face_floor),
+            ..d
+        })
+    }
+}
+
+/// `cam_backlight` / `cam_exposure = auto`.
+pub const CAM_AUTO: i32 = i32::MAX;
 
 impl Settings {
     /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one
@@ -137,6 +167,36 @@ impl Settings {
                 "net_level" => match v.parse::<bool>() {
                     Ok(b) => s.net_level = Some(b),
                     _ => warn.push(format!("line {}: net_level takes true or false, got {v}", n + 1)),
+                },
+                "ae" => match v {
+                    "engine" | "camera" => s.ae_engine = Some(v == "engine"),
+                    _ => warn.push(format!("line {}: ae takes engine or camera, got {v}", n + 1)),
+                },
+                "ae_clip" | "ae_face" => match v.parse::<f32>() {
+                    Ok(x) if k == "ae_clip" && (0.01..=10.0).contains(&x) => s.ae_clip = Some(x),
+                    Ok(x) if k == "ae_face" && (0.0..=1.0).contains(&x) => s.ae_face = Some(x),
+                    _ => warn.push(format!(
+                        "line {}: {k} takes {}, got {v}",
+                        n + 1,
+                        if k == "ae_clip" { "0.01..10" } else { "0..1" }
+                    )),
+                },
+                "ae_max" => match v.parse::<i32>() {
+                    Ok(x) if (-12..=-3).contains(&x) => s.ae_max = Some(x),
+                    _ => warn.push(format!("line {}: ae_max takes -12..-3, got {v}", n + 1)),
+                },
+                "label_secs" => match v.parse::<f32>() {
+                    Ok(x) if (0.1..=10.0).contains(&x) => s.label_secs = Some(x),
+                    _ => warn.push(format!("line {}: label_secs takes 0.1..10, got {v}", n + 1)),
+                },
+                "cam_backlight" | "cam_exposure" => match v.parse::<i32>() {
+                    _ if v == "auto" => {
+                        *if k == "cam_backlight" { &mut s.cam_backlight } else { &mut s.cam_exposure } = Some(CAM_AUTO)
+                    }
+                    Ok(x) if (-20..=1000).contains(&x) => {
+                        *if k == "cam_backlight" { &mut s.cam_backlight } else { &mut s.cam_exposure } = Some(x)
+                    }
+                    _ => warn.push(format!("line {}: {k} takes an integer or auto, got {v}", n + 1)),
                 },
                 "dn_causal" => match v {
                     "true" | "false" => s.dn_causal = Some(v == "true"),
@@ -251,6 +311,11 @@ fn settings_parse() {
 #[cfg(test)]
 #[test]
 fn settings_parse_adaptive_keys() {
+    let (a, w) = Settings::parse("ae = engine\nae_max = -6\nae_max = -2\n");
+    assert_eq!((a.ae().map(|p| (p.max, p.clip_pct)), w.len()), (Some((-6, 0.5)), 1));
+    assert_eq!(Settings::parse("ae = camera\n").0.ae(), None);
+    let (c, w) = Settings::parse("cam_exposure = auto\ncam_backlight = 1\nlabel_secs = 0.5\ncam_backlight = x\n");
+    assert_eq!((c.cam_exposure, c.cam_backlight, c.label_secs, w.len()), (Some(CAM_AUTO), Some(1), Some(0.5), 1));
     let (s, w) =
         Settings::parse("dn_auto = 1.5\ndn_face = 0.5\ntone_auto = 0.6, 0.9\ntone_auto = 0.9,0.6\ndn_face = 2\n");
     assert_eq!((s.dn_auto, s.dn_face, s.tone_auto), (Some(1.5), Some(0.5), Some((0.6, 0.9))));
