@@ -69,6 +69,9 @@ pub struct Settings {
     pub vibrance: Option<f32>,
     /// Local contrast on the tone map's base luma (`ColourStep::local`, 0..1, default 0): grain keeps slope 1.
     pub contrast_local: Option<f32>,
+    /// Extra chroma in a dim scene (`ColourStep::dim_sat`, 0..0.5, default 0): all of it in the dark, fading out over
+    /// `tone_auto`'s band in a lit scene; skin hues mostly spared.
+    pub dim_sat: Option<f32>,
     /// Adaptive denoise (`LowBand::auto`; default 1, B-w7; 0: off): sigma = this x the measured noise, at most `dn_sigma`.
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
@@ -287,6 +290,10 @@ impl Settings {
                     Ok(x) if (0.0..=100.0).contains(&x) => s.flow_gate = Some(x),
                     _ => warn.push(format!("line {}: flow_gate takes 0..100, got {v}", n + 1)),
                 },
+                "dim_sat" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=0.5).contains(&x) => s.dim_sat = Some(x),
+                    _ => warn.push(format!("line {}: dim_sat takes 0..0.5, got {v}", n + 1)),
+                },
                 "face_gain" => match v.parse::<f64>() {
                     Ok(x) if (1.0..=4.0).contains(&x) => s.face_gain = Some(x),
                     _ => warn.push(format!("line {}: face_gain takes 1..4, got {v}", n + 1)),
@@ -318,6 +325,7 @@ impl Settings {
         p.colour.contrast = s.contrast.unwrap_or(p.colour.contrast);
         p.colour.vibrance = s.vibrance.unwrap_or(p.colour.vibrance);
         p.colour.local = s.contrast_local.unwrap_or(p.colour.local);
+        p.colour.dim_sat = s.dim_sat.unwrap_or(p.colour.dim_sat);
         p.face_max_gain = s.face_gain.unwrap_or(FACE_GAIN);
         p.saturation = s.saturation.unwrap_or(p.saturation);
         let mut d = look.denoise_params();
@@ -404,6 +412,9 @@ fn settings_parse_adaptive_keys() {
 fn settings_parse_colour_keys() {
     let (s, w) = Settings::parse("contrast = 0.1\ncontrast_local = 0.4\ncontrast_local = 2\nvibrance = 0.3\n");
     assert_eq!((s.contrast, s.contrast_local, s.vibrance, w.len()), (Some(0.1), Some(0.4), Some(0.3), 1));
+    let (s, w) = Settings::parse("dim_sat = 0.2\ndim_sat = 0.8\n");
+    assert_eq!((s.dim_sat, w.len()), (Some(0.2), 1));
+    assert_eq!(s.look().1.colour.dim_sat, 0.2);
 }
 
 #[test]

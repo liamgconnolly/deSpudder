@@ -72,6 +72,8 @@ layout(push_constant) uniform P {
     // The colour step (0: off): the S-curve's strength on the sRGB luma, and vibrance.
     float contrast;
     float vibrance;
+    // extra chroma, skin hues mostly spared (the colour step's dim_sat times the scene's light weight; 0: off)
+    float dim_sat;
 } pc;
 
 // cv::resize INTER_LINEAR source position: half-pixel centres, clamped to the edge pixels.
@@ -159,11 +161,11 @@ void main() {
     float y = dot(rgb, vec3(0.299, 0.587, 0.114));
     float dr = rgb.r - y;
     float db = rgb.b - y;
-    if (pc.vibrance != 0.0) {
+    if (pc.vibrance != 0.0 || pc.dim_sat != 0.0) {
         // most on dull colours (chroma under 0.25), skin hues (R - Y up, B - Y down, near 131 degrees) mostly spared
         float d = atan(dr, db) - 2.29;
-        float skin = exp(-d * d / 0.16);
-        float f = 1.0 + pc.vibrance * (1.0 - smoothstep(0.0, 0.25, length(vec2(dr, db)))) * (1.0 - 0.7 * skin);
+        float skin = abs(dr) + abs(db) > 1e-6 ? exp(-d * d / 0.16) : 0.0; // atan(0, 0) is undefined
+        float f = 1.0 + (pc.vibrance * (1.0 - smoothstep(0.0, 0.25, length(vec2(dr, db)))) + pc.dim_sat) * (1.0 - 0.7 * skin);
         dr *= f;
         db *= f;
     }

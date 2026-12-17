@@ -84,6 +84,8 @@ pub struct FaceTone {
     /// The colour step (`set_colour`), the auto white balance's sums from the chain's pass (linear r, g, b x 1024 and
     /// the pixels counted; read and cleared after each frame) and its EMA'd gains.
     colour: ColourStep,
+    /// The light weight `dim_sat` is scaled by (`set_dim`).
+    dim: f32,
     wb_sums: Buffer,
     wb: [f32; 3],
 }
@@ -130,6 +132,7 @@ impl FaceTone {
             chroma: chroma_gains(LookParams::default().saturation),
             warmth: LookParams::default().warmth,
             colour: ColourStep::default(),
+            dim: 1.0,
             wb_sums: {
                 let mut b = gpu.buffer(16, Mem::Readback)?;
                 b.mapped_mut().fill(0);
@@ -152,6 +155,11 @@ impl FaceTone {
     /// The colour step (white balance strength, contrast, vibrance); takes effect at once.
     pub fn set_colour(&mut self, c: ColourStep) {
         self.colour = c;
+    }
+
+    /// The scene's light weight (1: dim, 0: lit) that scales the colour step's `dim_sat`; takes effect at once.
+    pub(crate) fn set_dim(&mut self, w: f32) {
+        self.dim = w;
     }
 
     /// After a frame of the chain's pass: the auto white balance's grey-world gains from its sums (green kept, the
@@ -259,6 +267,7 @@ impl FaceTone {
             warm[2].to_bits(),
             self.colour.contrast.to_bits(),
             self.colour.vibrance.to_bits(),
+            (self.colour.dim_sat * self.dim).to_bits(),
         ]
     }
 
@@ -366,7 +375,7 @@ impl FaceTone {
 }
 
 /// The shader's push constants.
-const PUSH_WORDS: usize = 21;
+const PUSH_WORDS: usize = 22;
 
 /// Grey-world gains from the pass's sums (linear r, g, b x 1024, count): green kept, scaled so the gains' luma is 1,
 /// each within 0.67..1.5; None under 500 grey pixels.
