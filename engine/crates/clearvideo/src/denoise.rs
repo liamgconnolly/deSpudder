@@ -22,8 +22,9 @@ const H: usize = HEIGHT as usize;
 /// The low band's real rows (270): the net's 272 repeat the last.
 const LH: usize = H / 4;
 
-/// The net's answer for one pushed frame: (its input, the denoised) of the frame two before, once it is full.
-type NetOut = Result<Option<(Vec<f32>, Vec<f32>)>>;
+/// The net's answer for one pushed frame: (its input, the denoised) of the frame two before, once it is full, and
+/// its wall times (copy in, infer, copy out; ms).
+type NetOut = Result<(Option<(Vec<f32>, Vec<f32>)>, [f32; 3])>;
 
 pub struct LowBand {
     /// The net runs on its own thread, one frame behind: (low band, sigma, restart first) in, its answer out.
@@ -40,6 +41,8 @@ pub struct LowBand {
     pub resets: u32,
     /// The noise map: the noise SD in 8-bit code values (the net's sigma x 255).
     pub sigma: f32,
+    /// Per frame (ms): low band, wait for the net, add back, and the net's copy in, infer, copy out.
+    times: Vec<[f32; 6]>,
 }
 
 impl LowBand {
@@ -51,7 +54,7 @@ impl LowBand {
         std::thread::Builder::new().name("dn-net".into()).spawn(move || {
             let mut net = match VideoDenoiser::open(&dir, &device) {
                 Ok(n) => {
-                    let _ = wtx.send(Ok(None));
+                    let _ = wtx.send(Ok((None, [0.0; 3])));
                     n
                 }
                 Err(e) => {
@@ -64,13 +67,14 @@ impl LowBand {
                     net.reset();
                 }
                 let out = net.push(&low, sigma).map(|o| o.map(|(i, d)| (i.to_vec(), d.to_vec())));
+                let out = out.map(|o| (o, net.ms));
                 if wtx.send(out).is_err() {
                     return;
                 }
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0 })
+        Ok(LowBand { tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0, times: Vec::new() })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -84,7 +88,9 @@ impl LowBand {
     /// frame while the caller goes on: its answer is taken at the next call (hence three frames, not two).
     pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<i64> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
+        let t0 = std::time::Instant::now();
         low_rgb(nv12, fmt, &mut self.low);
+        let t1 = std::time::Instant::now();
         // a light change: the net's 5-frame window would blend across it (ghosts), so it starts again and the next
         // frames pass unfiltered while it refills
         let restart = self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
@@ -94,7 +100,9 @@ impl LowBand {
         slot.copy_from_slice(nv12);
         self.frames.push_back((time, slot));
         // the answer for the last frame pushed (t-1): the denoised t-3, which is frames[0] once four are kept
-        let done = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { None };
+        let t2 = std::time::Instant::now();
+        let (done, net_ms) = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { (None, [0.0; 3]) };
+        let t3 = std::time::Instant::now();
         self.tx.send((self.low.clone(), self.sigma / 255.0, restart)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
         self.pending = true;
         // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
@@ -102,7 +110,27 @@ impl LowBand {
         if let Some((inp, den)) = done {
             add_delta(nv12, fmt, &inp, &den);
         }
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
+        self.times.push([ms(t0, t1), ms(t2, t3), ms(t3, std::time::Instant::now()), net_ms[0], net_ms[1], net_ms[2]]);
         Ok(self.frames[0].0)
+    }
+
+    /// Every 300 frames, a line of median wall times (ms) for the denoiser's steps; None between.
+    pub fn report(&mut self) -> Option<String> {
+        if self.times.len() < 300 {
+            return None;
+        }
+        let med = |k: usize| {
+            let mut v: Vec<f32> = self.times.iter().map(|t| t[k]).collect();
+            let m = v.len() / 2;
+            *v.select_nth_unstable_by(m, f32::total_cmp).1
+        };
+        let line = format!(
+            "dn ms (median of {}): low band {:.2}, wait for net {:.2}, add back {:.2}; net thread: copy in {:.2}, infer {:.2}, copy out {:.2}; restarts {}",
+            self.times.len(), med(0), med(1), med(2), med(3), med(4), med(5), self.resets
+        );
+        self.times.clear();
+        Some(line)
     }
 
     /// The frame the last `process` handed on, as it came in (for a side-by-side with matching frames).

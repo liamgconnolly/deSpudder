@@ -1295,7 +1295,12 @@ mod win {
             let mut time = time;
             if let Some((d, l)) = &mut self.dn {
                 match l.process(&mut self.frame, fmt, time) {
-                    Ok(t) => time = t,
+                    Ok(t) => {
+                        time = t;
+                        if let Some(r) = l.report() {
+                            eprintln!("engine: {r}");
+                        }
+                    }
                     Err(e) => {
                         eprintln!("engine: denoiser on {d}: {e:#} (off)");
                         self.dn = None;

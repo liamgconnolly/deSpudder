@@ -21,14 +21,22 @@ struct Stage {
 
 impl Stage {
     /// Runs on `ins` with a flat noise map `sigma` (in [0, 1] units) into `out`.
-    fn run(&mut self, ins: [&[f32]; 3], sigma: f32, out: &mut [f32]) -> Result<()> {
+    /// `ms` gains the wall time of (copy in, infer, copy out).
+    fn run(&mut self, ins: [&[f32]; 3], sigma: f32, out: &mut [f32], ms: &mut [f32; 3]) -> Result<()> {
+        let t = std::time::Instant::now();
         for (name, x) in ["in0", "in1", "in2"].into_iter().zip(ins) {
             let mut t = self.req.get_tensor(name)?;
             t.get_data_mut::<f32>()?.copy_from_slice(x);
         }
         self.req.get_tensor("noise_map")?.get_data_mut::<f32>()?.fill(sigma);
+        let t1 = std::time::Instant::now();
         self.req.infer()?;
+        let t2 = std::time::Instant::now();
         out.copy_from_slice(&self.req.get_output_tensor_by_index(0)?.get_data::<f32>()?[..DN_LEN]);
+        let s = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
+        ms[0] += s(t, t1);
+        ms[1] += s(t1, t2);
+        ms[2] += s(t2, std::time::Instant::now());
         Ok(())
     }
 }
@@ -41,6 +49,8 @@ pub struct VideoDenoiser {
     ins: VecDeque<Box<[f32]>>,
     mid: VecDeque<Box<[f32]>>,
     out: Box<[f32]>,
+    /// The last push's wall times in ms, both stages: (copy in, infer, copy out).
+    pub ms: [f32; 3],
 }
 
 impl VideoDenoiser {
@@ -62,13 +72,14 @@ impl VideoDenoiser {
             Ok(Stage { _model: model, req })
         };
         let (s1, s2) = (stage(1)?, stage(2)?);
-        Ok(VideoDenoiser { _core: core, s1, s2, ins: VecDeque::new(), mid: VecDeque::new(), out: vec![0.0; DN_LEN].into() })
+        Ok(VideoDenoiser { _core: core, s1, s2, ins: VecDeque::new(), mid: VecDeque::new(), out: vec![0.0; DN_LEN].into(), ms: [0.0; 3] })
     }
 
     /// Takes the newest frame's low band (`[3][DN_H][DN_W]` RGB in [0, 1]) and the noise SD (code values / 255).
     /// Returns (the input, the denoised) of the frame two before it, once five frames are in.
     pub fn push(&mut self, rgb: &[f32], sigma: f32) -> Result<Option<(&[f32], &[f32])>> {
         ensure!(rgb.len() == DN_LEN, "denoiser input: {} floats, expected {DN_LEN}", rgb.len());
+        self.ms = [0.0; 3];
         let mut slot = if self.ins.len() == 3 { self.ins.pop_front().unwrap() } else { vec![0.0; DN_LEN].into() };
         slot.copy_from_slice(rgb);
         self.ins.push_back(slot);
@@ -76,12 +87,12 @@ impl VideoDenoiser {
             return Ok(None);
         }
         let mut m = if self.mid.len() == 3 { self.mid.pop_front().unwrap() } else { vec![0.0; DN_LEN].into() };
-        self.s1.run([&self.ins[0], &self.ins[1], &self.ins[2]], sigma, &mut m)?;
+        self.s1.run([&self.ins[0], &self.ins[1], &self.ins[2]], sigma, &mut m, &mut self.ms)?;
         self.mid.push_back(m);
         if self.mid.len() < 3 {
             return Ok(None);
         }
-        self.s2.run([&self.mid[0], &self.mid[1], &self.mid[2]], sigma, &mut self.out)?;
+        self.s2.run([&self.mid[0], &self.mid[1], &self.mid[2]], sigma, &mut self.out, &mut self.ms)?;
         // the stage-2 centre is the stage-1 output of ins t-2..t centred on t-1, less one: frame t-2 = ins[0]
         Ok(Some((&self.ins[0], &self.out)))
     }

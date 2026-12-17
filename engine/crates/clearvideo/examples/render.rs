@@ -170,6 +170,9 @@ fn main() -> Result<()> {
             (dn, rec) => {
                 if let Some(l) = dn {
                     l.process(&mut frame, fmt, i as i64)?;
+                    if let Some(r) = l.report() {
+                        eprintln!("render: {r}");
+                    }
                     // the left half shows the same (delayed) frame, so in/out pair up
                     let raw = nv12_in.convert(&gpu, l.raw().unwrap())?;
                     left.copy_from_slice(nv12_out.convert(&gpu, raw)?);
