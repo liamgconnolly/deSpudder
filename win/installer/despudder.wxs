@@ -1,0 +1,96 @@
+<!--
+  deSpudder release installer (WiX v5, per-machine, unsigned for now: R5 K1). Built by .github/workflows/release.yml:
+    wix build despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=0.1.N -d Stage=<folder>
+  Stage holds vcamctl.exe, vcamsrc.dll, the OpenVINO runtime, the VC++ runtime, LICENSE, NOTICE, task.xml, msi.ps1.
+  Installs what win/vcam/vcam.ps1 installs by hand, plus vcamctl and the logon task. Models are not in the MSI.
+  Undo: msiexec /x deSpudder-<version>.msi (or Settings > Apps).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="deSpudder" Manufacturer="Liam G. Connolly" Version="$(Version)"
+           UpgradeCode="{4EE7F74E-6403-4523-9031-8EF30E2E8B34}" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer deSpudder is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- MSI's own VersionNT/WindowsBuild are frozen at Windows 8.1 values: read the real build. 22000 = Windows 11,
+         the first with MFCreateVirtualCamera. -->
+    <Property Id="WINBUILD">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR WINBUILD &gt;= 22000"
+            Message="deSpudder needs Windows 11 (build 22000 or later): its camera uses MFCreateVirtualCamera." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="deSpudder" />
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="deSpudder">
+        <Directory Id="LOGSFOLDER" Name="logs" />
+        <Directory Id="MODELSFOLDER" Name="models" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <Files Directory="INSTALLFOLDER" Include="$(Stage)\*">
+        <Exclude Files="$(Stage)\vcamsrc.dll" />
+      </Files>
+
+      <!-- What vcamsrc.dll's DllRegisterServer writes (win/vcam/src/lib.rs; CLSID_VCAM in proto.rs), and on uninstall
+           the whole CLSID key goes, as DllUnregisterServer's RegDeleteTree does. -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="vcamsrc" Source="$(Stage)\vcamsrc.dll" KeyPath="yes" />
+        <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{E6D62A67-C1F2-451B-ABD4-6BDC757E7863}"
+                     ForceDeleteOnUninstall="yes">
+          <RegistryKey Key="InprocServer32">
+            <RegistryValue Type="string" Value="[#vcamsrc]" />
+            <RegistryValue Name="ThreadingModel" Type="string" Value="Both" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+
+      <!-- vcam.ps1's ACLs as protected SDDL: the data folder Administrators (BA) and SYSTEM (SY) only (ProgramData would
+           let any user create files in it); logs also LocalService (LS, runs Frame Server) modify and Users (BU) read;
+           models also Users read (vcamctl runs as the signed-in user). 0x1301bf = icacls M, 0x1200a9 = icacls RX. -->
+      <Component Id="DataFolder" Directory="DATAFOLDER" Guid="{9040C1BD-7319-4B85-91C2-FA4E4C5CAB6F}">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)" />
+        </CreateFolder>
+      </Component>
+      <Component Id="LogsFolder" Directory="LOGSFOLDER" Guid="{6BB5B1DA-DC0E-4410-8AC4-4A24A757D5C1}">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;LS)(A;OICI;0x1200a9;;;BU)" />
+        </CreateFolder>
+      </Component>
+      <Component Id="ModelsFolder" Directory="MODELSFOLDER" Guid="{5A3628A0-08E9-40BF-97FC-CA36C66ACCF0}">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)" />
+        </CreateFolder>
+      </Component>
+    </Feature>
+
+    <!-- msi.ps1 does what WiX has no element for: the logon task, stopping vcamctl, a leftover camera device, and
+         restarting the camera services when they hold vcamsrc.dll. Run hidden, as SYSTEM, from the installed copy. -->
+    <SetProperty Id="DsStart" Sequence="execute" Before="DsStart"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]msi.ps1&quot; start" />
+    <SetProperty Id="DsStop" Sequence="execute" Before="DsStop"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]msi.ps1&quot; stop" />
+    <SetProperty Id="DsPurge" Sequence="execute" Before="DsPurge"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]msi.ps1&quot; uninstall" />
+    <CustomAction Id="DsStart" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="DsStop" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="DsPurge" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <!-- Repair, and the old version's removal during an upgrade: stop, keep the data (models, logs). -->
+      <Custom Action="DsStop" Before="RemoveFiles"
+              Condition="Installed AND NOT (REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE)" />
+      <!-- A real uninstall: stop, then delete C:\ProgramData\deSpudder with whatever was added to it. -->
+      <Custom Action="DsPurge" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <!-- After the COM class is written, so the task's vcamctl can register the camera at once. -->
+      <Custom Action="DsStart" Before="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

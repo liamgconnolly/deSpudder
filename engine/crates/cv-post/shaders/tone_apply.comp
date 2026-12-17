@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 // LocalTone step 4: (A, B) upsampled as cv2 INTER_LINEAR (half-pixel centres; a coordinate below 0 or at/after the last
 // texel takes that edge texel), base = A L + B, and each pixel's linear RGB times 2^(-s d), clipped, back to sRGB, with
-// d = max(base - hi, 0) + min(base - lo, 0) (hi = lo = m: d = base - m).
+// d = max(base - hi, 0) + lift min(base - lo, 0) (hi = lo = m: d = base - m at lift 1), plus local contrast: a bounded S
+// in stops on the base about mid-grey, so detail (and grain) keeps slope 1.
 
 #include "common.glsl"
 
@@ -12,7 +13,7 @@ layout(binding = 0, rgba16f) uniform readonly image2D src;
 layout(binding = 1, rg32f) uniform readonly image2D ab;
 layout(binding = 2, rgba16f) uniform writeonly image2D dst;
 
-layout(push_constant) uniform P { int w; int h; int lw; int lh; float s; float hi; float lo; } pc;
+layout(push_constant) uniform P { int w; int h; int lw; int lh; float s; float hi; float lo; float lift; float contrast; } pc;
 
 // cv2 INTER_LINEAR's source index and weight along one axis of an 8x upscale.
 void axis(int x, int n, out int x0, out float f) {
@@ -37,6 +38,9 @@ void main() {
     vec3 lin = to_lin(imageLoad(src, p).rgb);
     float L = log2(max(dot(lin, LUMA), 1.0 / 4096.0));
     float base = c.x * L + c.y;
-    float gain = exp2(-pc.s * (max(base - pc.hi, 0.0) + min(base - pc.lo, 0.0)));
+    float gain = exp2(-pc.s * (max(base - pc.hi, 0.0) + pc.lift * min(base - pc.lo, 0.0)));
+    // k: stops from mid-grey (log2 0.18) over 3; 3 c (k - k^3 / 3) has slope c at mid-grey, 0 at +-3 stops, +-2c there
+    float k = clamp((base + 2.473931) / 3.0, -1.0, 1.0);
+    gain *= exp2(pc.contrast * 3.0 * (k - k * k * k / 3.0));
     imageStore(dst, p, px16(to_srgb(lin * gain)));
 }

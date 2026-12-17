@@ -1,0 +1,75 @@
+# Builds the release MSI (R5 step 1; win/README.md, "Release installer (MSI)"): vcamctl.exe and vcamsrc.dll, the
+# OpenVINO runtime the engine loads (NPU and GPU plugins, from the wheel win/uv.lock pins), the VC++ runtime OpenVINO
+# needs (app-local), packed by WiX into one per-machine MSI. Unsigned for now (R5 K1). Models are not in it.
+name: release
+on:
+  push:
+    paths: ["win/installer/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+env:
+  # win/uv.lock: openvino==2026.5.1, cp312 win_amd64 wheel, the same sha256 as the lock's.
+  OV_WHEEL: https://files.pythonhosted.org/packages/ae/4f/8f8da7581d2e96dff8f372cc5fc452799a407789e7a0922abf4e702a2896/openvino-2026.5.1-23908-cp312-cp312-win_amd64.whl
+  OV_SHA256: 4820625a8b4e1070738ada559b0007200e6942fd73694102cef897397a1aa969
+  # What openvino_c.dll loads for NPU and GPU with ONNX models (import tables of this wheel, and the plugin and
+  # frontend names openvino.dll looks for beside itself). No CPU plugin: dn_device = cpu fails in the installed build.
+  OV_FILES: >-
+    openvino_c.dll openvino.dll tbb12.dll tbbbind_2_5.dll tbbmalloc.dll
+    openvino_intel_npu_plugin.dll openvino_intel_npu_compiler.dll openvino_intel_npu_compiler_loader.dll
+    openvino_intel_npu_vm_runtime.dll openvino_intel_gpu_plugin.dll cache.json
+    openvino_onnx_frontend.dll openvino_ir_frontend.dll
+  WIX_VERSION: 5.0.2
+jobs:
+  msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # glslc (shaderc) for the engine's shaders, as engine.yml
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: shaderc
+          create-args: shaderc
+          condarc: |
+            channels: [conda-forge]
+      - run: echo "$env:MAMBA_ROOT_PREFIX\envs\shaderc\Library\bin" >> $env:GITHUB_PATH
+        shell: pwsh
+      # win/vcam pins its toolchain and links the C runtime statically (win/vcam/.cargo/config.toml)
+      - run: rustup toolchain install; cargo build --release --locked
+        working-directory: win/vcam
+        shell: pwsh
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          $s = "$env:RUNNER_TEMP\stage"; New-Item -ItemType Directory -Force $s | Out-Null
+          Copy-Item win/vcam/target/release/vcamctl.exe, win/vcam/target/release/vcamsrc.dll, LICENSE, NOTICE, win/installer/task.xml, win/installer/msi.ps1 $s
+          Invoke-WebRequest $env:OV_WHEEL -OutFile "$env:RUNNER_TEMP\ov.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP\ov.zip" -Algorithm SHA256).Hash -ne $env:OV_SHA256) { throw "openvino wheel: sha256 mismatch" }
+          Expand-Archive "$env:RUNNER_TEMP\ov.zip" "$env:RUNNER_TEMP\ov"
+          foreach ($f in $env:OV_FILES -split '\s+') { Copy-Item "$env:RUNNER_TEMP\ov\openvino\libs\$f" $s }
+          # OpenVINO imports msvcp140 and vcruntime140(_1): the newest redistributable on the runner, beside the exe.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\14.*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object { [version]($_.FullName -replace '.*\\MSVC\\([\d.]+)\\.*', '$1') } | Select-Object -Last 1
+          if (-not $crt) { throw "no VC++ redistributable under $vs" }
+          Copy-Item "$crt\msvcp140.dll", "$crt\vcruntime140.dll", "$crt\vcruntime140_1.dll" $s
+          Get-ChildItem $s | ForEach-Object { "$($_.Name) $($_.Length)" }
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          wix extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
+          $v = "0.1.${{ github.run_number }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          wix build win/installer/despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$v" -d "Stage=$env:RUNNER_TEMP\stage" -o "dist/deSpudder-$v.msi"
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          Get-FileHash dist/*.msi | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Tee-Object -FilePath dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msi
+          path: dist/*
+  # TODO (R5, separate step): the "models" release asset. A job that runs win/fetch_models.py, export_svdlut.py,
+  # export_fastdvdnet.py, prep_models.py and bench/export_heads.py (uv sync of win/: torch, onnx, openvino; CPU only,
+  # no hardware), zips models/prepared (manifest.json, the five prepared nets, the heads file, the FastDVDnet stages)
+  # with a NOTICE excerpt per model, writes its SHA256 and attaches both to a pinned "models-vN" GitHub release. The
+  # MSI (or vcamctl on first run) then downloads that pinned URL, checks the sha256 and unpacks it into
+  # C:\ProgramData\deSpudder\models. Until then models are copied there by hand (win/README.md).

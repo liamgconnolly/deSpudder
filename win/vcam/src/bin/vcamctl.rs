@@ -23,7 +23,7 @@
 //!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
 //!       session and puts the old value back when the session ends.
 //!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
-//!       bright window down and a dark room up, keeping detail and colour. Default 0.5 with --tone-mid (look D). `--tone-mid` keeps the
+//!       bright window down and a dark room up, keeping detail and colour. Default off (B-w7, Liam's pick). `--tone-mid` keeps the
 //!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
 //!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
 //!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
@@ -70,7 +70,16 @@ mod win {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::Media::DirectShow::{IAMVideoProcAmp, VideoProcAmp_BacklightCompensation, VideoProcAmp_Flags_Manual};
+    use windows::Win32::Media::DirectShow::{
+        CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual, IAMCameraControl, IAMVideoProcAmp,
+        VideoProcAmp_BacklightCompensation, VideoProcAmp_Flags_Auto, VideoProcAmp_Flags_Manual,
+    };
+    use windows::Win32::Media::KernelStreaming::{
+        IKsControl, KSIDENTIFIER_0_0, KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
+        KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE, KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION,
+        KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL, KSPROPERTY_CAMERACONTROL_S, KSPROPERTY_TYPE_GET,
+        KSPROPERTY_TYPE_SET, PROPSETID_VIDCAP_CAMERACONTROL,
+    };
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Memory::*;
@@ -93,7 +102,8 @@ mod win {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
         }
-        let out: Option<String> = arg(&args, "--out")?;
+        // snap's --out is its picture folder, not the JSON file
+        let out: Option<String> = if args.first().is_some_and(|a| a == "snap") { None } else { arg(&args, "--out")? };
         let (json, code) = match args.first().map(String::as_str).filter(|_| !args.iter().any(|a| a == "--help" || a == "-h")) {
             Some("run") | Some("serve") if arg::<i32>(&args, "--backlight")?.is_some_and(|b| b < 0) => {
                 return Err("--backlight takes a value of 0 or more (the webcam's range: mftool controls)".into());
@@ -109,9 +119,9 @@ mod win {
             }
             Some("run") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
@@ -139,17 +149,22 @@ mod win {
             // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
             Some("serve") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
+            Some("set") => (live_set(&args[1..])?, 0),
+            Some("preset") => (live_preset(args.get(1).ok_or("preset NAME")?)?, 0),
+            Some("cycle") => (live_cycle(args.get(1).ok_or("cycle a,b,c [--secs 6] [--rounds 2]")?, arg(&args, "--secs")?.unwrap_or(6.0), arg(&args, "--rounds")?.unwrap_or(2))?, 0),
+            Some("snap") => (snap(arg(&args, "--presets")?, arg(&args, "--out")?, args.iter().any(|a| a == "--no-live"))?, 0),
+            Some("restore-camera") => (restore_camera(arg(&args, "--device")?.unwrap_or(0))?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json] | restore-camera [--device N] | set key=value ... | preset NAME | cycle a,b,c [--secs 6] [--rounds 2] | snap [--presets a,b,c] [--no-live] [--out DIR]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -755,7 +770,7 @@ mod win {
         let scale = (w * 9 / 10 / (6 * n)).clamp(4, 24);
         let (x0, y0) = ((w.saturating_sub(n * 6 * scale - scale)) / 2, (h - 7 * scale) / 2);
         for (i, &c) in chars.iter().enumerate() {
-            for (r, bits) in glyph(c).iter().enumerate() {
+            for (r, bits) in clearvideo::snap::glyph(c).iter().enumerate() {
                 for col in 0..5 {
                     if bits >> (4 - col) & 1 == 1 {
                         let x = x0 + (i * 6 + col) * scale;
@@ -768,60 +783,6 @@ mod win {
                     }
                 }
             }
-        }
-    }
-
-    /// A 5x7 glyph, one row per byte (bit 4 is the left column); blank for what the font lacks.
-    fn glyph(c: char) -> [u8; 7] {
-        match c {
-            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-            'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-            'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
-            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
-            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-            '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-            '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-            ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-            '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-            ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
-            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-            '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
-            _ => [0; 7],
         }
     }
 
@@ -887,17 +848,13 @@ mod win {
         }
     }
 
-    /// Over a tight luma plane (every 4th pixel of every 4th row): the share at or above `top` (%), and the mean over
-    /// the middle 60% of `face` ([x, y, w, h], as the face lift's core).
-    fn luma_stats(y: &[u8], top: u8, face: Option<[u32; 4]>) -> (f32, Option<f32>) {
+    /// Over a tight luma plane (every 4th pixel of every 4th row): the share at or above `top` (%), the mean over
+    /// the middle 60% of `face` ([x, y, w, h], as the face lift's core), and the histogram (the engine AE's metering).
+    fn luma_stats(y: &[u8], top: u8, face: Option<[u32; 4]>) -> (f32, Option<f32>, [u32; 256]) {
         let (w, h) = (W as usize, H as usize);
-        let (mut n, mut hi) = (0u32, 0u32);
-        for r in (0..h).step_by(4) {
-            for &v in y[r * w..(r + 1) * w].iter().step_by(4) {
-                n += 1;
-                hi += (v >= top) as u32;
-            }
-        }
+        let hist = clearvideo::ae::luma_hist(&y[..w * h], w);
+        let n = hist.iter().sum::<u32>().max(1);
+        let hi: u32 = hist[top as usize..].iter().sum();
         let mean = face.and_then(|[fx, fy, fw, fh]| {
             let (x0, y0) = ((fx + fw / 5) as usize, (fy + fh / 5) as usize);
             let (x1, y1) = (((fx + 4 * fw / 5) as usize).min(w), ((fy + 4 * fh / 5) as usize).min(h));
@@ -910,28 +867,48 @@ mod win {
             }
             (c > 0).then(|| s as f32 / c as f32)
         });
-        (hi as f32 * 100.0 / n as f32, mean)
+        (hi as f32 * 100.0 / n as f32, mean, hist)
     }
 
-    /// How long a settings label stays on screen.
-    const CARD_S: f32 = 3.0;
+    /// How long a settings label stays on screen by default (`label_secs`).
+    const CARD_S: f32 = 1.0;
 
     /// The settings file watch: its path, the modification time last read, and when it was last checked.
     struct Watch {
         path: Option<std::path::PathBuf>,
         stamp: Option<std::time::SystemTime>,
         checked: Option<Instant>,
+        /// When the snap request file was last looked for.
+        snap_checked: Option<Instant>,
     }
 
     impl Watch {
         fn new() -> Watch {
             let path = std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("settings.txt"));
-            Watch { path, stamp: None, checked: None }
+            Watch { path, stamp: None, checked: None, snap_checked: None }
         }
 
-        /// The file's settings when it changed since the last call (checked at most once a second).
-        fn poll(&mut self) -> Option<Settings> {
-            if self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        /// Reads the file again at the next poll (after a snap ran other settings through the engine).
+        fn force(&mut self) {
+            (self.stamp, self.checked) = (None, None);
+        }
+
+        /// A pending `vcamctl snap` request (looked for at most every 200 ms; taken: the file is removed).
+        fn snap_request(&mut self) -> Option<String> {
+            if self.snap_checked.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+                return None;
+            }
+            self.snap_checked = Some(Instant::now());
+            let p = app_file("snap-request.txt")?;
+            let text = std::fs::read_to_string(&p).ok()?;
+            let _ = std::fs::remove_file(&p);
+            Some(text)
+        }
+
+        /// The file's settings when it changed since the last call (checked at most every 200 ms), with its text and
+        /// the lines ignored.
+        fn poll(&mut self) -> Option<(Settings, String, Vec<String>)> {
+            if self.checked.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
                 return None;
             }
             self.checked = Some(Instant::now());
@@ -943,11 +920,167 @@ mod win {
             self.stamp = Some(stamp);
             let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
             let (s, warn) = Settings::parse(&text);
-            for w in warn {
-                eprintln!("settings: {w} (ignored)");
-            }
-            Some(s)
+            Some((s, text, warn))
         }
+    }
+
+    // ------------------------------------------------------------ live tools (M2): set, preset, cycle, snap
+
+    /// A preset's file: `name` itself when it is a path, else NAME.txt in %APPDATA%\deSpudder\presets or in the repo's
+    /// win\presets (found from this program's folder upwards, then from the working folder).
+    fn find_preset(name: &str) -> Res<std::path::PathBuf> {
+        let file = format!("{name}.txt");
+        let mut c: Vec<std::path::PathBuf> = vec![name.into()];
+        c.extend(app_file("presets").map(|d| d.join(&file)));
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            c.extend(start.ancestors().flat_map(|a| [a.join("win").join("presets").join(&file), a.join("presets").join(&file)]));
+        }
+        c.into_iter().find(|p| p.is_file()).ok_or(format!("no preset {name:?} (looked for {file} in %APPDATA%\\deSpudder\\presets and win\\presets)"))
+    }
+
+    /// Writes the live settings file and waits up to 3 s for serve's echo of it (applied.txt).
+    fn write_settings(text: &str) -> Res<String> {
+        let path = app_file("settings.txt").ok_or("no APPDATA")?;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let since = std::time::SystemTime::now();
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let echo = app_file("applied.txt").ok_or("no APPDATA")?;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            if std::fs::metadata(&echo).and_then(|m| m.modified()).is_ok_and(|m| m >= since) {
+                return std::fs::read_to_string(&echo).map_err(|e| e.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok("written; no echo from serve in 3 s (serve applies settings while an app streams the camera)\n".into())
+    }
+
+    /// `vcamctl set key=value ...`: those keys changed in the live settings, the rest kept.
+    fn live_set(kvs: &[String]) -> Res<Vec<(&'static str, String)>> {
+        let pairs: Vec<(&str, &str)> = kvs
+            .iter()
+            .map(|a| a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).ok_or(format!("{a}: expected key=value")))
+            .collect::<Res<_>>()?;
+        let old = app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let echo = write_settings(&clearvideo::snap::set_keys(&old, &pairs))?;
+        eprint!("{echo}");
+        Ok(vec![("echo", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl preset NAME`: the live settings become the preset's, with its name as the title card.
+    fn live_preset(name: &str) -> Res<Vec<(&'static str, String)>> {
+        let path = find_preset(name)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let label = path.file_stem().map_or(name.into(), |s| s.to_string_lossy().to_string());
+        let echo = write_settings(&clearvideo::snap::set_keys(&text, &[("label", &label)]))?;
+        eprint!("{echo}");
+        Ok(vec![("preset", q(&path.display().to_string())), ("echo", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl cycle a,b,c --secs 6 --rounds 2`: each preset live in turn (its title card first), then the settings
+    /// from before put back.
+    fn live_cycle(list: &str, secs: f32, rounds: u32) -> Res<Vec<(&'static str, String)>> {
+        let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+        for n in &names {
+            find_preset(n)?;
+        }
+        let before = app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        for r in 0..rounds {
+            for n in &names {
+                eprintln!("cycle {}/{rounds}: {n}", r + 1);
+                live_preset(n)?;
+                std::thread::sleep(Duration::from_secs_f32(secs.max(1.0)));
+            }
+        }
+        let echo = write_settings(&before)?;
+        Ok(vec![("shown", names.len().to_string()), ("rounds", rounds.to_string()), ("restored", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl snap [--presets a,b,c] [--no-live] [--out DIR]`: serve runs one live moment through the settings in
+    /// force and each preset, writes the labelled picture (raw first) and its numbers to DIR (default the private
+    /// %USERPROFILE%\Projects\deSpudder\recordings\private\snaps) and opens it. Webcam images: they stay there.
+    fn snap(presets: Option<String>, dir: Option<String>, no_live: bool) -> Res<Vec<(&'static str, String)>> {
+        let dir = match dir {
+            Some(d) => std::path::PathBuf::from(d),
+            None => {
+                let home = std::env::var_os("USERPROFILE").ok_or("no USERPROFILE")?;
+                ["Projects", "deSpudder", "recordings", "private", "snaps"].iter().fold(std::path::PathBuf::from(home), |p, c| p.join(c))
+            }
+        };
+        let mut req = format!("dir\t{}\n", dir.display());
+        if !no_live {
+            req += "version\tlive\tlive\n";
+        }
+        for n in presets.iter().flat_map(|p| p.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
+            req += &format!("version\t{n}\t{}\n", find_preset(n)?.display());
+        }
+        let (rq, rs) = (app_file("snap-request.txt").ok_or("no APPDATA")?, app_file("snap-result.txt").ok_or("no APPDATA")?);
+        let _ = std::fs::remove_file(&rs);
+        std::fs::write(&rq, req).map_err(|e| format!("{}: {e}", rq.display()))?;
+        let t = Instant::now();
+        let text = loop {
+            if let Ok(t) = std::fs::read_to_string(&rs) {
+                break t;
+            }
+            if t.elapsed() > Duration::from_secs(15) {
+                let _ = std::fs::remove_file(&rq);
+                return Err("no snap from serve in 15 s (it snaps while an app streams the camera)".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut out = vec![("seconds", format!("{:.2}", t.elapsed().as_secs_f64()))];
+        for l in text.lines() {
+            let f: Vec<&str> = l.splitn(3, '\t').collect();
+            match f[..] {
+                ["error", e] => return Err(format!("snap failed in serve: {e}")),
+                ["image", p] => {
+                    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                    out.push(("image", q(p)));
+                }
+                ["numbers", name, n] => {
+                    eprintln!("{name}: {n}");
+                    out.push(("numbers", q(&format!("{name}: {n}"))));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// `%APPDATA%\deSpudder\<name>`: the live settings and the files the live tools hand over.
+    fn app_file(name: &str) -> Option<std::path::PathBuf> {
+        std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join(name))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn restore_file_round_trips() {
+        let old = [(1, 4, -6, 1), (0, 8, 1, 2), (3, 7, 3, 0)];
+        let rows = old.map(|(c, p, v, f)| format!("[{c}, {p}, {v}, {f}]")).join(", ");
+        let text = format!("{{\"device\": \"Laptop Webcam Module (2nd Gen)\", \"controls\": [{rows}]}}");
+        assert_eq!(parse_restore(&text), ("Laptop Webcam Module (2nd Gen)".to_string(), old.to_vec()));
+        assert!(parse_restore("").1.is_empty());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn roi_offset_finds_the_exposure_entry() {
+        // the webcam's layout (DMFT off): header, a focus entry (0xD) with one ROI, then the exposure entry (0xC)
+        let mut b = vec![0u8; 16 + 2 * 56];
+        let mut put = |o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 128);
+        put(4, 2);
+        put(16, 0xD);
+        put(20, 1);
+        put(72, 0xC);
+        put(76, 1);
+        put(88, 0x1234);
+        assert_eq!(roi_offset(&b, 0xC), Some(88));
+        assert_eq!(roi_offset(&b, 0xD), Some(32));
+        assert_eq!(roi_offset(&b, 0xB), None);
+        assert_eq!(roi_offset(&b[..80], 0xC), None);
     }
 
     #[cfg(test)]
@@ -960,7 +1093,7 @@ mod win {
         for r in 480..720 {
             y[r * w + 880..r * w + 1120].fill(50);
         }
-        let (clip, face) = luma_stats(&y, 250, Some([800, 400, 400, 400]));
+        let (clip, face, _) = luma_stats(&y, 250, Some([800, 400, 400, 400]));
         assert!((clip - 25.0).abs() < 0.5, "{clip}"); // 68 of the 270 sampled rows
         assert_eq!(face, Some(50.0));
         assert_eq!(luma_stats(&y, 250, None).1, None);
@@ -1003,11 +1136,51 @@ mod win {
         watch: Watch,
         /// The settings label on screen and when it went up.
         card: Option<(String, Instant)>,
+        card_s: f32,
         /// `bypass = true`: the webcam through the NV12 passes only (made at the first use).
         raw: Option<clearvideo::pipeline::Pipeline>,
         bypass: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
+        /// settings `dn_gain`: the noise map follows the face lift (`LowBand::face_gain`).
+        dn_gain: bool,
+        /// settings `dn_early` (T1 K3): the denoiser's send in the middle of the frame, with the other nets.
+        dn_early: bool,
+        /// AE1 (settings `ae = engine`): its knobs and backlight compensation, and the controller with the capture
+        /// session it started in (a new session starts it again from the camera's exposure).
+        ae_want: Option<(clearvideo::ae::AeParams, i32)>,
+        ae: Option<(u32, clearvideo::ae::Ae)>,
+        /// A `vcamctl snap` in progress (collecting its two frames) and the passes it reuses.
+        snap: Option<Snap>,
+        snap_io: Option<(cv_gpu::Nv12Format, cv_gpu::Nv12In, cv_gpu::Nv12Out)>,
+    }
+
+    /// A snap request: where the picture goes, the versions (label, settings text), and the two consecutive input
+    /// frames as the live engine had them (after the denoiser's delay) with the denoiser's correction for each.
+    struct Snap {
+        dir: std::path::PathBuf,
+        versions: Vec<(String, String)>,
+        frames: Vec<(Vec<u8>, Option<(Vec<f32>, u32, u32)>)>,
+    }
+
+    impl Snap {
+        /// The request file: "dir\t<folder>" then "version\t<label>\t<settings file>" lines ("live" for the
+        /// settings file in force).
+        fn parse(text: &str) -> Snap {
+            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], frames: vec![] };
+            for l in text.lines() {
+                let f: Vec<&str> = l.split('\t').collect();
+                match f[..] {
+                    ["dir", d] => s.dir = d.into(),
+                    ["version", name, path] => {
+                        let t = if path == "live" { app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()) } else { std::fs::read_to_string(path).ok() };
+                        s.versions.push((name.to_string(), t.unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+            s
+        }
     }
 
     impl Engine {
@@ -1029,9 +1202,16 @@ mod win {
                 face_y: [vec![], vec![]],
                 watch: Watch::new(),
                 card: None,
+                card_s: CARD_S,
                 raw: None,
                 bypass: false,
                 dn: None,
+                dn_gain: false,
+                dn_early: false,
+                ae_want: None,
+                ae: None,
+                snap: None,
+                snap_io: None,
             })
         }
 
@@ -1039,9 +1219,27 @@ mod win {
         /// pipeline into the next ring slot, then published with sample time `time`.
         /// Applies the settings file when it changed; returns the label to show instead of the video, while it is up.
         fn settings(&mut self) -> Option<&str> {
-            if let Some(s) = self.watch.poll() {
+            if self.snap.is_none()
+                && let Some(req) = self.watch.snap_request()
+            {
+                self.snap = Some(Snap::parse(&req));
+            }
+            if let Some((s, text, warn)) = self.watch.poll() {
+                // every line as applied, and what was ignored: the log and applied.txt (`vcamctl set` prints it)
+                let lines: Vec<&str> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect();
+                let mut echo = format!("applied {}\n", lines.join("; "));
+                for w in &warn {
+                    echo += &format!("ignored: {w}\n");
+                }
+                eprint!("settings: {echo}");
+                if let Some(p) = app_file("applied.txt") {
+                    let _ = std::fs::write(p, &echo);
+                }
                 let (p, d) = s.apply(&mut self.pipe);
-                eprintln!("settings: sharpen {} net {} face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.face_max_gain, p.saturation, d.a_max);
+                eprintln!(
+                    "settings: sharpen {} net {} (level {}, neutral {}, chroma {} exp {}) face_gain {} saturation {} warmth {:?} mctf {}",
+                    p.sharpen_amount, p.net.strength, p.net.level, p.net.neutral, p.net.chroma, p.net.chroma_exp, p.face_max_gain, p.saturation, p.warmth, d.a_max
+                );
                 if let Some(v) = s.tonemap {
                     TONEMAP.store(v.to_bits(), Ordering::Relaxed);
                 }
@@ -1052,7 +1250,7 @@ mod win {
                 self.pipe.set_tonemap(v, m);
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
-                eprintln!("settings: bypass {}", self.bypass);
+                eprintln!("settings: bypass {}, light auto {:?}", self.bypass, s.tone_auto);
                 match s.dn_device() {
                     None => self.dn = None,
                     Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
@@ -1065,13 +1263,45 @@ mod win {
                     }
                 }
                 if let Some((d, l)) = &mut self.dn {
-                    l.sigma = s.dn_sigma.unwrap_or(6.0);
+                    l.sigma = s.dn_sigma.unwrap_or(clearvideo::settings::DN_SIGMA);
                     l.reset = s.dn_reset.unwrap_or(3.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}", l.sigma, l.reset, l.causal);
+                    l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
+                    l.face_w = s.dn_face.unwrap_or(1.0);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
                 }
-                self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
+                self.dn_gain = s.dn_gain != Some(false);
+                self.dn_early = s.dn_early == Some(true);
+                self.card_s = s.label_secs.unwrap_or(CARD_S);
+                self.card = s.label.clone().filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
+                // camera controls, set by the capture thread mid-stream (restored when the session ends)
+                if let Some(b) = s.cam_backlight {
+                    CAM_BACKLIGHT.store(b, Ordering::Relaxed);
+                }
+                if let Some(e) = s.cam_exposure {
+                    CAM_EXPOSURE.store(e, Ordering::Relaxed);
+                }
+                if let Some(p) = s.cam_exposure_priority {
+                    CAM_EXP_PRIORITY.store(p, Ordering::Relaxed);
+                }
+                if let Some(f) = s.cam_face_detect {
+                    CAM_FACE_DETECT.store(f, Ordering::Relaxed);
+                }
+                if s.cam_roi.is_some() {
+                    *CAM_ROI.lock().unwrap_or_else(|p| p.into_inner()) = s.cam_roi;
+                }
+                // AE1: off puts the camera's own exposure and backlight compensation back
+                self.ae_want = s.ae().map(|p| (p, s.cam_backlight.unwrap_or(0)));
+                match (&self.ae_want, &mut self.ae) {
+                    (None, Some(_)) => {
+                        self.ae = None;
+                        CAM_RESTORE.store(true, Ordering::Relaxed);
+                    }
+                    (Some((p, _)), Some((_, a))) => a.params = *p,
+                    _ => {}
+                }
+                eprintln!("settings: ae {:?}", self.ae_want);
             }
-            if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
+            if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > self.card_s) {
                 self.card = None;
             }
             self.card.as_ref().map(|(l, _)| l.as_str())
@@ -1092,15 +1322,31 @@ mod win {
             let mut time = time;
             let input = &mut self.input.as_mut().unwrap().1;
             // its correction goes into the input pass (GPU); none when off or while it fills
-            let (mut delta, mut failed) = (None, false);
+            let (mut delta, mut failed, mut out_slot) = (None, false, None);
+            if self.ms.len() % 300 == 299 && let Some(s) = self.pipe.scalars() {
+                let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (changes {}, at white {:.2}%, wanted {:+.2} stops)", a.exp, a.steps, a.clipped, a.want));
+                eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}{}", s.scene_p95, s.light, s.face_fade, ae.unwrap_or_default());
+            }
+            let face = self.pipe.scalars().and_then(|s| s.face);
             if let Some((d, l)) = &mut self.dn {
                 if let Some(r) = l.report() {
                     eprintln!("engine: {r}");
                 }
-                match l.process(&mut self.frame, fmt, time) {
-                    Ok((t, c)) => {
+                l.face = face;
+                l.face_gain = if self.dn_gain { self.pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
+                // an AE step's jump reaches the denoiser (undelayed frames) while the step is still pending
+                l.hold_reset = self.ae.as_ref().is_some_and(|(_, a)| a.stepping());
+                // T1 K6: the frames wait in the input's slots and their low band comes from the GPU, so the CPU
+                // only copies the frame in
+                input.set_slots(&self.gpu, l.slots())?;
+                match l.begin(time) {
+                    Ok((slot_in, slot_out, t, c)) => {
+                        input.load_slot(slot_in, &self.frame)?;
+                        input.use_slot(slot_out);
+                        input.set_low(&self.gpu, Some((slot_in, clearvideo::denoise::LOW_SIZE)))?;
                         time = t;
                         delta = c;
+                        out_slot = Some(slot_out);
                     }
                     Err(e) => {
                         eprintln!("engine: denoiser on {d}: {e:#} (off)");
@@ -1108,35 +1354,171 @@ mod win {
                     }
                 }
             }
+            if out_slot.is_none() {
+                input.set_low(&self.gpu, None)?;
+                input.set_slots(&self.gpu, 1)?;
+                input.load(&self.frame)?;
+            }
+            if let Some(job) = self.snap.as_mut().filter(|j| j.frames.len() < 2) {
+                // the frame that goes out (the denoiser's delayed one), with its correction
+                let f = match out_slot {
+                    Some(i) => input.slot_bytes(i).to_vec(),
+                    None => self.frame.clone(),
+                };
+                job.frames.push((f, delta.map(|(d, w, h)| (d.to_vec(), w, h))));
+            }
             input.set_delta(&self.gpu, delta)?;
             if failed {
                 self.dn = None;
             }
-            input.load(&self.frame)?;
+            // the raw frame's luma statistics (the clip log's input half), and with AE1 its metering, before any gain
+            let face = self.pipe.scalars().and_then(|s| s.face);
+            // every 4th frame for the log (T1 K6: CPU off the frame path); every frame while the engine AE meters
+            let log_stats = self.ms.len() % 4 == 0;
+            let raw_stats = (log_stats || self.ae_want.is_some() || self.ae.is_some())
+                .then(|| luma_stats(&self.frame[..(W * H) as usize], if fmt.full_range { 250 } else { 233 }, face));
+            let session = CAM_SESSION.load(Ordering::Relaxed);
+            if let Some((p, blc)) = self.ae_want
+                && self.ae.as_ref().is_none_or(|(s, _)| *s != session)
+            {
+                let now = CAM_EXPOSURE_NOW.load(Ordering::Relaxed);
+                if now != CAM_NONE {
+                    let (a, first) = clearvideo::ae::Ae::new(now, p);
+                    eprintln!("ae: engine exposure from {now}: {first}, backlight compensation {blc}");
+                    CAM_BACKLIGHT.store(blc, Ordering::Relaxed);
+                    CAM_EXPOSURE.store(first, Ordering::Relaxed);
+                    self.ae = Some((session, a));
+                }
+            }
+            if let Some((_, a)) = &mut self.ae
+                && let Some(e) = a.frame(&raw_stats.as_ref().unwrap().2, fmt.full_range, raw_stats.as_ref().unwrap().1)
+            {
+                eprintln!("ae: exposure {e} (change {}, at white {:.2}%, wanted {:+.2} stops)", a.steps, a.clipped, a.want);
+                CAM_EXPOSURE.store(e, Ordering::Relaxed);
+            }
             let (wseq, slot) = next_slot(o);
             if self.bypass {
                 if self.raw.is_none() {
                     self.raw = Some(clearvideo::pipeline::Pipeline::new(&self.gpu, false)?);
                 }
-                self.raw.as_mut().unwrap().process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
-            } else {
-                self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            }
+            // T1 K3 (dn_early): the newest frame's low band to the net in the middle of the frame; else at its end
+            let mut sent = None;
+            {
+                let dn = &mut self.dn;
+                let mut send = |low: &[f32]| {
+                    if let Some((_, l)) = dn {
+                        sent = Some(l.end(low));
+                    }
+                };
+                let mid: Option<&mut dyn FnMut(&[f32])> = (self.dn_early && out_slot.is_some()).then_some(&mut send);
+                let pipe = if self.bypass { self.raw.as_mut().unwrap() } else { &mut self.pipe };
+                pipe.process_nv12_mid(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot], mid)?;
             }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
+            // the newest frame's low band, computed with this frame's GPU work, to the net
+            if sent.is_none()
+                && out_slot.is_some()
+                && let Some((_, l)) = &mut self.dn
+                && let Some(low) = input.low_band()
+            {
+                sent = Some(l.end(low));
+            }
+            if let Some(Err(e)) = sent
+                && let Some((d, _)) = &self.dn
+            {
+                eprintln!("engine: denoiser on {d}: {e:#} (off)");
+                self.dn = None;
+            }
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
                 // Highlights clip at 250 in full range, 233 in studio (white is 235).
-                let face = self.pipe.scalars().and_then(|s| s.face);
-                let planes: [(&[u8], u8); 2] = [(&self.frame, if fmt.full_range { 250 } else { 233 }), (self.out.last(), 250)];
-                for (k, (y, top)) in planes.into_iter().enumerate() {
-                    let (clip, mean) = luma_stats(&y[..(W * H) as usize], top, face);
+                let out_stats = log_stats.then(|| luma_stats(&self.out.last()[..(W * H) as usize], 250, face));
+                for (k, (clip, mean, _)) in [raw_stats.filter(|_| log_stats), out_stats].into_iter().flatten().enumerate() {
                     self.clip[k].push(clip);
                     if let Some(m) = mean {
                         self.face_y[k].push(m);
                     }
                 }
             }
+            if self.snap.as_ref().is_some_and(|j| j.frames.len() == 2) {
+                let job = self.snap.take().unwrap();
+                let t0 = Instant::now();
+                let result = self.run_snap(fmt, job, time).unwrap_or_else(|e| format!("error\t{e:#}\n"));
+                eprintln!("snap: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+                if let Some(p) = app_file("snap-result.txt") {
+                    let _ = std::fs::write(p, result);
+                }
+                // the live settings again from the next frame
+                self.watch.force();
+            }
             Ok(true)
+        }
+
+        /// The snap's two frames through each version: settings applied, the first frame run until the look's EMAs
+        /// settle, then both frames; writes the labelled picture and the numbers beside it and returns the result
+        /// file's text ("image\t<path>" then one "numbers\t<label>\t..." line per version, raw first). The denoiser's
+        /// correction is the live one (its own keys in a version are not applied).
+        fn run_snap(&mut self, fmt: cv_gpu::Nv12Format, job: Snap, time: i64) -> anyhow::Result<String> {
+            const SETTLE: u64 = 10;
+            if self.snap_io.as_ref().is_none_or(|(f, ..)| *f != fmt) {
+                let i = cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?;
+                let o = cv_gpu::Nv12Out::new(&self.gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?;
+                self.snap_io = Some((fmt, i, o));
+            }
+            let (w, h) = (W as usize, H as usize);
+            let (_, sin, sout) = self.snap_io.as_mut().unwrap();
+            let mut raw = vec![];
+            for (f, _) in &job.frames {
+                sin.set_delta(&self.gpu, None)?;
+                let img = sin.convert(&self.gpu, f)?;
+                raw.push(sout.convert(&self.gpu, img)?.to_vec());
+            }
+            let face0 = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
+            let mut lines = vec![format!("numbers\traw\t{}", clearvideo::snap::numbers(&raw[0], &raw[1], &raw[0], w, h, face0))];
+            let mut outs = vec![];
+            let mut ts = time as u64 * 100;
+            let mut spent = vec![];
+            for (name, text) in &job.versions {
+                let t_v = Instant::now();
+                let (s, warn) = Settings::parse(text);
+                s.apply(&mut self.pipe);
+                let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP.load(Ordering::Relaxed)));
+                self.pipe.set_tonemap(tm, s.tone_mid.unwrap_or(TONE_MID.load(Ordering::Relaxed)));
+                let mut out = [vec![], vec![]];
+                for k in 0..SETTLE + 2 {
+                    let i = k.saturating_sub(SETTLE) as usize;
+                    let (frame, delta) = &job.frames[i];
+                    sin.set_delta(&self.gpu, delta.as_ref().map(|(d, dw, dh)| (&d[..], *dw, *dh)))?;
+                    let img = sin.convert(&self.gpu, frame)?;
+                    ts += 1_000_000; // 1 ms a pass: the live clock stays ahead
+                    let done = self.pipe.process_image(&self.gpu, img, ts)?;
+                    let bytes = sout.convert(&self.gpu, done)?;
+                    if k >= SETTLE {
+                        out[i] = bytes.to_vec();
+                    }
+                }
+                let face = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
+                let mut l = format!("numbers\t{name}\t{}", clearvideo::snap::numbers(&out[0], &out[1], &raw[0], w, h, face));
+                if !warn.is_empty() {
+                    l += &format!(" (ignored: {})", warn.join("; "));
+                }
+                lines.push(l);
+                outs.push((name.clone(), std::mem::take(&mut out[0])));
+                spent.push(format!("{name} {:.0}", t_v.elapsed().as_secs_f64() * 1e3));
+            }
+            // where a slow snap goes (each version is SETTLE + 2 engine passes, sharing the GPU and NPU with the live stream)
+            eprintln!("snap: ms per version: {}; compose and write follow", spent.join(", "));
+            let mut panels = vec![("raw".to_string(), &raw[0][..])];
+            panels.extend(outs.iter().map(|(n, o)| (n.clone(), &o[..])));
+            let (rgb, ow, oh) = clearvideo::snap::compose(&panels, w, h);
+            std::fs::create_dir_all(&job.dir)?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let path = job.dir.join(format!("snap-{stamp}.bmp"));
+            std::fs::write(&path, clearvideo::snap::bmp(&rgb, ow, oh))?;
+            let numbers = lines.join("\n") + "\n";
+            std::fs::write(path.with_extension("txt"), &numbers)?;
+            Ok(format!("image\t{}\n{numbers}", path.display()))
         }
 
         /// The median and p95 of `v`, as "median/p95" (null when empty).
@@ -1309,6 +1691,22 @@ mod win {
 
     /// `--backlight N` (VideoProcAmp BacklightCompensation for our capture sessions); -1 leaves it alone.
     static BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+    /// Live camera control requests from the settings file (`cam_backlight`, `cam_exposure`; `CAM_NONE`: none
+    /// pending, `CAM_AUTO`: back to auto), taken by the capture thread between frames.
+    pub(crate) const CAM_NONE: i32 = i32::MIN;
+    use clearvideo::settings::CAM_AUTO;
+    static CAM_BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    static CAM_EXPOSURE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    /// AE2: exposure priority (`cam_exposure_priority`) and the camera's face detection flags (`cam_face_detect`).
+    static CAM_EXP_PRIORITY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    static CAM_FACE_DETECT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    /// AE2: a pending exposure ROI request (`cam_roi`, fractions x0, y0, x1, y1).
+    static CAM_ROI: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
+    /// The webcam's exposure now (log2 s; `CAM_NONE`: unknown), a request to put every changed control back, and
+    /// the capture session's count (the engine's AE starts again in a new session).
+    static CAM_EXPOSURE_NOW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    static CAM_RESTORE: AtomicBool = AtomicBool::new(false);
+    static CAM_SESSION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     /// `--tonemap S` as f32 bits (0: off).
     static TONEMAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static TONE_MID: AtomicBool = AtomicBool::new(false);
@@ -1316,9 +1714,9 @@ mod win {
     /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
     const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);
 
-    fn capture_thread(dev_n: usize, share: bool, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
+    /// The webcams (video capture devices other than our own camera): their names and activation objects.
+    unsafe fn webcams() -> Res<(Vec<String>, Vec<IMFActivate>)> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut a = None;
             MFCreateAttributes(&mut a, 1).map_err(|e| e.to_string())?;
             let a = a.unwrap();
@@ -1344,6 +1742,14 @@ mod win {
                     devs.push(d);
                 }
             }
+            Ok((names, devs))
+        }
+    }
+
+    fn capture_thread(dev_n: usize, share: bool, latest: &Mutex<Latest>, stop: &AtomicBool, evt: HANDLE, ready: &mpsc::Sender<Res<(String, Vec<String>)>>) -> Res<u64> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (names, devs) = webcams()?;
             let Some(dev) = devs.get(dev_n) else {
                 let er = format!("no webcam {dev_n}; cameras seen: {names:?}");
                 let _ = ready.send(Err(er.clone()));
@@ -1398,26 +1804,42 @@ mod win {
                 }
             };
             latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
-            // --backlight N: the webcam's backlight compensation for this capture session; the old value goes back below.
-            let backlight = BACKLIGHT.load(Ordering::Relaxed);
-            let vp: Option<IAMVideoProcAmp> = (backlight >= 0).then(|| src.cast().ok()).flatten();
-            let old_backlight = vp.as_ref().and_then(|vp| {
-                let (mut v, mut f) = (0, 0);
-                vp.Get(VideoProcAmp_BacklightCompensation.0, &mut v, &mut f).ok()?;
-                match vp.Set(VideoProcAmp_BacklightCompensation.0, backlight, VideoProcAmp_Flags_Manual.0) {
-                    Ok(()) => eprintln!("webcam: backlight compensation {v} -> {backlight} for this session"),
-                    Err(e) => eprintln!("webcam: backlight compensation not set: {e}"),
-                }
-                Some((v, f))
-            });
-            if backlight >= 0 && vp.is_none() {
-                eprintln!("webcam: no backlight compensation control (IAMVideoProcAmp) on this source");
+            // Camera controls we change (--backlight N, live keys, the engine's AE) go back when this session ends, on
+            // every exit (the guard's drop); a crash leaves the restore file, which is applied here first.
+            let mut cam = CamControls::open(&names[dev_n], &src, load_restore(&names[dev_n]));
+            if !cam.old.is_empty() {
+                eprintln!("webcam: camera controls left changed by an earlier session ({}): restoring them", restore_path().map(|p| p.display().to_string()).unwrap_or_default());
+                cam.restore();
             }
+            let backlight = BACKLIGHT.load(Ordering::Relaxed);
+            if backlight >= 0 {
+                cam.set(PROCAMP, VideoProcAmp_BacklightCompensation.0, backlight);
+            }
+            CAM_EXPOSURE_NOW.store(cam.get(CAMERA, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
+            CAM_SESSION.fetch_add(1, Ordering::Relaxed);
             let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
             let r = (|| -> Res<u64> {
                 let mut got = 0u64;
                 while !stop.load(Ordering::Relaxed) {
+                    if CAM_RESTORE.swap(false, Ordering::Relaxed) {
+                        cam.restore();
+                        CAM_EXPOSURE_NOW.store(cam.get(CAMERA, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
+                    }
+                    for (req, kind, prop) in [
+                        (&CAM_BACKLIGHT, PROCAMP, VideoProcAmp_BacklightCompensation.0),
+                        (&CAM_EXPOSURE, CAMERA, CameraControl_Exposure.0),
+                        (&CAM_EXP_PRIORITY, KS_PRIO, 0),
+                        (&CAM_FACE_DETECT, EXT_FLAGS, KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION.0),
+                    ] {
+                        let want = req.swap(CAM_NONE, Ordering::Relaxed);
+                        if want != CAM_NONE {
+                            cam.set(kind, prop, want);
+                        }
+                    }
+                    if let Some(r) = CAM_ROI.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        cam.set_roi(r);
+                    }
                     let (mut f, mut t) = (0u32, 0i64);
                     let mut sample = None;
                     reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
@@ -1426,7 +1848,12 @@ mod win {
                         return Err(format!("webcam stream ended (flags {f:#x})"));
                     }
                     let Some(sample) = sample else { continue };
-                    let cap_t = sample.GetUINT64(&MFSampleExtension_DeviceReferenceSystemTime).ok();
+                    // the driver's QPC capture stamp; when the driver sets none, the sample time, which
+                    // capture sources take from the same QPC clock, when it reads as a plausible age (0 to 1 s)
+                    let cap_t = sample
+                        .GetUINT64(&MFSampleExtension_DeviceReferenceSystemTime)
+                        .ok()
+                        .or_else(|| (0..10_000_000).contains(&(arrived - t)).then_some(t as u64));
                     // Check the layout here (no copy): rows may be padded, and chroma must follow the 1080 luma rows.
                     let buf = sample.GetBufferByIndex(0).map_err(|e| e.to_string())?;
                     let (pitch, len, two_d) = match buf.cast::<IMF2DBuffer2>() {
@@ -1465,15 +1892,291 @@ mod win {
                 }
                 Ok(got)
             })();
-            if let (Some(vp), Some((v, f))) = (&vp, old_backlight) {
-                match vp.Set(VideoProcAmp_BacklightCompensation.0, v, f) {
-                    Ok(()) => eprintln!("webcam: backlight compensation restored to {v}"),
-                    Err(e) => eprintln!("webcam: backlight compensation NOT restored to {v} ({e}): mftool camprops restore"),
-                }
-            }
+            cam.restore();
+            drop(cam);
             let _ = src.Shutdown();
             let _ = dev.ShutdownObject();
             r
+        }
+    }
+
+    /// Which interface a camera control goes through (the restore file's first number; 0 and 1 as before).
+    const PROCAMP: i32 = 0; // IAMVideoProcAmp
+    const CAMERA: i32 = 1; // IAMCameraControl
+    const KS_PRIO: i32 = 2; // exposure priority over IKsControl (no IAMCameraControl entry)
+    const EXT_FLAGS: i32 = 3; // an extended control's flags (IMFExtendedCameraController); value = flags
+    const EXT_ROI: i32 = 4; // the exposure ROI's rect; property = coordinate 0..3 (x0, y0, x1, y1), value Q31
+
+    fn kind_name(kind: i32) -> &'static str {
+        ["procamp", "camera", "ks", "extended", "exposure roi"].get(kind as usize).copied().unwrap_or("?")
+    }
+
+    /// Exposure priority over IKsControl: (value, flags) get, or set.
+    unsafe fn ks_prio(ks: &IKsControl, set: Option<(i32, u32)>) -> windows::core::Result<(i32, u32)> {
+        unsafe {
+            let mut p = KSPROPERTY_CAMERACONTROL_S::default();
+            p.Property.Anonymous.Anonymous = KSIDENTIFIER_0_0 {
+                Set: PROPSETID_VIDCAP_CAMERACONTROL,
+                Id: KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY.0 as u32,
+                Flags: if set.is_some() { KSPROPERTY_TYPE_SET } else { KSPROPERTY_TYPE_GET },
+            };
+            if let Some((v, f)) = set {
+                (p.Value, p.Flags) = (v, f);
+            }
+            let (ptr, len) = (&mut p as *mut _ as *mut core::ffi::c_void, size_of::<KSPROPERTY_CAMERACONTROL_S>() as u32);
+            let mut ret = 0u32;
+            ks.KsProperty(&p.Property, len, ptr, len, &mut ret)?;
+            Ok((p.Value, p.Flags))
+        }
+    }
+
+    /// The webcam controls this capture session changed, each with its value and flags before (kind: `PROCAMP`,
+    /// `CAMERA`, `KS_PRIO`, `EXT_FLAGS`; property; value; flags). Saved to the restore file at each change, put back by
+    /// `restore` and on drop (every exit of the capture thread, a panic included).
+    struct CamControls {
+        /// The webcam's name: the restore file names it, and a file for another camera is left alone.
+        dev: String,
+        vp: Option<IAMVideoProcAmp>,
+        cc: Option<IAMCameraControl>,
+        ks: Option<IKsControl>,
+        ext: Option<IMFExtendedCameraController>,
+        old: Vec<(i32, i32, i32, i32)>,
+    }
+
+    impl CamControls {
+        fn open(dev: &str, src: &IMFMediaSource, old: Vec<(i32, i32, i32, i32)>) -> CamControls {
+            let ext = src.cast::<IMFGetService>().ok().and_then(|g| unsafe { g.GetService(&GUID::zeroed()) }.ok());
+            CamControls { dev: dev.to_string(), vp: src.cast().ok(), cc: src.cast().ok(), ks: src.cast().ok(), ext, old }
+        }
+
+        /// An extended control, filter level first, then the first stream (pin-level controls).
+        fn ext_control(&self, id: i32) -> Option<IMFExtendedCameraControl> {
+            let ext = self.ext.as_ref()?;
+            [MF_CAPTURE_ENGINE_MEDIASOURCE.0, 0].into_iter().find_map(|at| unsafe { ext.GetExtendedCameraControl(at, id as u32) }.ok())
+        }
+
+        fn get(&self, kind: i32, prop: i32) -> Option<(i32, i32)> {
+            let (mut v, mut f) = (0, 0);
+            unsafe {
+                match kind {
+                    CAMERA => self.cc.as_ref()?.Get(prop, &mut v, &mut f).ok()?,
+                    PROCAMP => self.vp.as_ref()?.Get(prop, &mut v, &mut f).ok()?,
+                    KS_PRIO => return ks_prio(self.ks.as_ref()?, None).ok().map(|(v, f)| (v, f as i32)),
+                    EXT_FLAGS => return Some((self.ext_control(prop)?.GetFlags() as i32, 0)),
+                    EXT_ROI => return self.roi().map(|r| (r[prop as usize & 3], 0)),
+                    _ => return None,
+                }
+            }
+            Some((v, f))
+        }
+
+        fn put(&self, kind: i32, prop: i32, v: i32, f: i32) -> std::result::Result<(), String> {
+            let missing = || "no such control interface on this source".to_string();
+            let r = unsafe {
+                match kind {
+                    CAMERA => self.cc.as_ref().ok_or_else(missing)?.Set(prop, v, f),
+                    PROCAMP => self.vp.as_ref().ok_or_else(missing)?.Set(prop, v, f),
+                    KS_PRIO => ks_prio(self.ks.as_ref().ok_or_else(missing)?, Some((v, f as u32))).map(|_| ()),
+                    EXT_FLAGS => {
+                        let c = self.ext_control(prop).ok_or_else(missing)?;
+                        c.SetFlags(v as u32 as u64).and_then(|_| c.CommitSettings())
+                    }
+                    _ => return Err(missing()),
+                }
+            };
+            r.map_err(|e| e.to_string())
+        }
+
+        /// The exposure ROI's rect (Q31 fractions x0, y0, x1, y1): RoiIspControl's payload is a header {size, count,
+        /// u64} then per control {id, ROI count, result, reserved} and its ROIs (ROI_INFO {rect, u64 flags, weight,
+        /// type} + u64 reserved: 40 B). With `set`, writes that rect and commits.
+        fn roi_io(&self, set: Option<[i32; 4]>) -> std::result::Result<[i32; 4], String> {
+            let c = self.ext_control(KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL.0).ok_or("no RoiIspControl on this source")?;
+            let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
+            unsafe { c.LockPayload(&mut ptr, &mut len) }.map_err(|e| format!("RoiIspControl payload: {e}"))?;
+            let b = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
+            let found = roi_offset(b, KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE.0 as u32);
+            let r = found.map(|o| core::array::from_fn(|k| i32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap())));
+            if let (Some(o), Some(want)) = (found, set) {
+                for (k, v) in want.iter().enumerate() {
+                    b[o + 4 * k..o + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let _ = unsafe { c.UnlockPayload() };
+            let r = r.ok_or("no exposure ROI in RoiIspControl")?;
+            if set.is_some() {
+                unsafe { c.CommitSettings() }.map_err(|e| format!("RoiIspControl commit: {e}"))?;
+            }
+            Ok(r)
+        }
+
+        fn roi(&self) -> Option<[i32; 4]> {
+            self.roi_io(None).ok()
+        }
+
+        /// Sets the exposure ROI to fractions `[x0, y0, x1, y1]`, first saving its rect before.
+        fn set_roi(&mut self, f: [f32; 4]) {
+            let Some(r) = self.roi() else {
+                eprintln!("webcam: exposure roi not available on this source");
+                return;
+            };
+            if !self.old.iter().any(|o| o.0 == EXT_ROI) {
+                self.old.extend((0..4).map(|k| (EXT_ROI, k, r[k as usize], 0)));
+                save_restore(&self.dev, &self.old);
+            }
+            let want = f.map(|x| (x as f64 * 2f64.powi(31)).clamp(0.0, i32::MAX as f64) as i32);
+            match self.roi_io(Some(want)) {
+                Ok(_) => eprintln!("webcam: exposure roi {r:?} -> {want:?} (Q31; {f:?})"),
+                Err(e) => eprintln!("webcam: exposure roi not set to {f:?}: {e}"),
+            }
+        }
+
+        /// Sets a control to `want` (`CAM_AUTO`: auto mode at its current value; for `EXT_FLAGS`, the flags), first
+        /// saving its value before.
+        fn set(&mut self, kind: i32, prop: i32, want: i32) {
+            let name = kind_name(kind);
+            let Some((v, f)) = self.get(kind, prop) else {
+                eprintln!("webcam: {name} control {prop} not available on this source");
+                return;
+            };
+            if !self.old.iter().any(|o| o.0 == kind && o.1 == prop) {
+                self.old.push((kind, prop, v, f));
+                save_restore(&self.dev, &self.old);
+            }
+            let auto = want == CAM_AUTO;
+            let (nv, nf) = match kind {
+                CAMERA if auto => (v, CameraControl_Flags_Auto.0),
+                CAMERA => (want, CameraControl_Flags_Manual.0),
+                PROCAMP if auto => (v, VideoProcAmp_Flags_Auto.0),
+                PROCAMP => (want, VideoProcAmp_Flags_Manual.0),
+                KS_PRIO => (want, 2), // KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL
+                _ => (want, 0),
+            };
+            match self.put(kind, prop, nv, nf) {
+                Ok(()) => {
+                    eprintln!("webcam: {name} control {prop}: {v} -> {}", if auto { "auto".into() } else { nv.to_string() });
+                    if kind == CAMERA && prop == CameraControl_Exposure.0 {
+                        CAM_EXPOSURE_NOW.store(nv, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => eprintln!("webcam: {name} control {prop} not set to {want}: {e}"),
+            }
+        }
+
+        /// Puts every changed control back (last changed first) and removes the restore file once all went back.
+        fn restore(&mut self) {
+            let mut failed = vec![];
+            // the ROI's four coordinates go back in one write
+            let roi: Vec<_> = self.old.iter().copied().filter(|o| o.0 == EXT_ROI).collect();
+            if let Some(mut r) = (!roi.is_empty()).then(|| self.roi()).flatten() {
+                roi.iter().for_each(|&(_, k, v, _)| r[k as usize & 3] = v);
+                match self.roi_io(Some(r)) {
+                    Ok(_) => eprintln!("webcam: exposure roi restored to {r:?}"),
+                    Err(e) => {
+                        eprintln!("webcam: exposure roi NOT restored to {r:?} ({e}): kept in the restore file");
+                        failed.extend(roi.iter().rev());
+                    }
+                }
+            } else if !roi.is_empty() {
+                eprintln!("webcam: exposure roi NOT restored (control not available): kept in the restore file");
+                failed.extend(roi.iter().rev());
+            }
+            for &(kind, prop, v, f) in self.old.iter().rev().filter(|o| o.0 != EXT_ROI) {
+                match self.put(kind, prop, v, f) {
+                    Ok(()) => eprintln!("webcam: {} control {prop} restored to {v} (flags {f})", kind_name(kind)),
+                    Err(e) => {
+                        eprintln!("webcam: {} control {prop} NOT restored to {v} ({e}): kept in the restore file", kind_name(kind));
+                        failed.push((kind, prop, v, f));
+                    }
+                }
+            }
+            failed.reverse();
+            self.old = failed;
+            if self.old.is_empty() {
+                if let Some(p) = restore_path() {
+                    let _ = std::fs::remove_file(p);
+                }
+            } else {
+                save_restore(&self.dev, &self.old);
+            }
+        }
+    }
+
+    impl Drop for CamControls {
+        fn drop(&mut self) {
+            if !self.old.is_empty() {
+                self.restore();
+            }
+        }
+    }
+
+    /// The byte offset of control `id`'s first ROI rect in a RoiIspControl payload (see `CamControls::roi_io`).
+    fn roi_offset(b: &[u8], id: u32) -> Option<usize> {
+        let u = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+        let mut o = 16;
+        for _ in 0..u(4)?.min(8) {
+            let (cid, rois) = (u(o)?, u(o + 4)? as usize);
+            if cid == id && rois >= 1 && b.len() >= o + 16 + 16 {
+                return Some(o + 16);
+            }
+            o += 16 + 40 * rois.min(8);
+        }
+        None
+    }
+
+    /// `%LOCALAPPDATA%\deSpudder\camera-restore.json`: the webcam controls a session changed and their values before.
+    fn restore_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("camera-restore.json"))
+    }
+
+    fn save_restore(dev: &str, old: &[(i32, i32, i32, i32)]) {
+        let Some(p) = restore_path() else { return };
+        let rows: Vec<String> = old.iter().map(|&(kind, prop, v, f)| format!("[{kind}, {prop}, {v}, {f}]")).collect();
+        let name: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
+        let text = format!("{{\"device\": \"{name}\", \"controls\": [{}]}}\n", rows.join(", "));
+        if let Err(e) = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, text)) {
+            eprintln!("webcam: restore file {}: {e}", p.display());
+        }
+    }
+
+    /// The restore file's controls for webcam `dev` (none when absent, or when the file names another camera).
+    fn load_restore(dev: &str) -> Vec<(i32, i32, i32, i32)> {
+        let Some(text) = restore_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return vec![] };
+        let (name, old) = parse_restore(&text);
+        let mine: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
+        if name != mine {
+            eprintln!("webcam: the restore file is for {name:?}, not {dev:?}: left alone");
+            return vec![];
+        }
+        old
+    }
+
+    /// The file's device name and controls: every integer after "controls", four per control.
+    fn parse_restore(text: &str) -> (String, Vec<(i32, i32, i32, i32)>) {
+        let name = text.split_once("\"device\": \"").and_then(|(_, r)| r.split_once('"')).map_or("", |(n, _)| n).to_string();
+        let rest = text.split_once("\"controls\"").map_or("", |(_, r)| r);
+        let nums: Vec<i32> = rest.split(|c: char| !(c.is_ascii_digit() || c == '-')).filter_map(|t| t.parse().ok()).collect();
+        (name, nums.chunks_exact(4).map(|c| (c[0], c[1], c[2], c[3])).collect())
+    }
+
+    /// `vcamctl restore-camera`: puts back what the restore file holds on webcam `dev_n`, for a crashed session.
+    fn restore_camera(dev_n: usize) -> Res<Vec<(&'static str, String)>> {
+        unsafe {
+            let (names, devs) = webcams()?;
+            let dev = devs.get(dev_n).ok_or(format!("no webcam {dev_n}; cameras seen: {names:?}"))?;
+            let old = load_restore(&names[dev_n]);
+            if old.is_empty() {
+                return Ok(vec![("restored", "0".into()), ("note", "\"no restore file for this webcam: nothing to do\"".into())]);
+            }
+            let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
+            let n = old.len();
+            let mut cam = CamControls::open(&names[dev_n], &src, old);
+            cam.restore();
+            let left = cam.old.len();
+            cam.old.clear(); // kept in the file; no second try on drop
+            let _ = src.Shutdown();
+            let _ = dev.ShutdownObject();
+            Ok(vec![("restored", (n - left).to_string()), ("failed", left.to_string())])
         }
     }
 

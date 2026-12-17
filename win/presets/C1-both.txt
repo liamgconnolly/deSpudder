@@ -1,0 +1,16 @@
+# C1 colour, K1+K2: the colour net keeping half the camera's colour, then the colour step (on Liam's pick 4, do-no-harm B).
+# Adaptive denoise that follows the measured noise (at most 8 codes), raised over the face by the face lift;
+# face lift capped at 1.1x; light fixes fade out in a lit scene; the colour net keeps the frame's brightness.
+dn = npu
+dn_sigma = 8
+dn_auto = 1
+dn_gain = true
+dn_reset = 3
+face_gain = 1.1
+tone_auto = 0.6, 0.9
+net_level = true
+tonemap = 0
+net_chroma = 0.5
+wb_auto = 1
+contrast = 0.1
+vibrance = 0.4

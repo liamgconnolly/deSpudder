@@ -1,0 +1,15 @@
+# B-w7 (Liam's pick) plus a bit more colour in the dark: dim_sat 0.2 (chroma x1.2 at full dark, none in a lit scene; skin hues mostly spared).
+# Adaptive denoise that follows the measured noise (at most 8 codes), raised over the face by the face lift;
+# face lift capped at 1.1x; light fixes fade out in a lit scene; the colour net keeps the frame's brightness.
+dn = npu
+dn_sigma = 8
+dn_auto = 1
+dn_gain = true
+dn_reset = 3
+face_gain = 1.1
+tone_auto = 0.6, 0.9
+net_level = true
+tonemap = 0
+net_chroma = 1
+net_chroma_exp = 0.5
+dim_sat = 0.2

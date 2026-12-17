@@ -261,7 +261,11 @@ impl Nv12Format {
 /// image `Pipeline::process` takes, bit-exact with bench's conversion (win/benchwin.py `nv12_to_rgb`).
 pub struct Nv12In {
     pipe: Pipeline,
-    src: Buffer,
+    /// The frame slots (`set_slots`; one by default) and the one `record` converts.
+    src: Vec<Buffer>,
+    cur: usize,
+    /// The denoiser's low band (`set_low`): its pass, output, size (width, height, real rows) and the slot it reads.
+    low: Option<(Pipeline, Buffer, [u32; 3], usize)>,
     /// The optional low-resolution correction (`set_delta`) and its size (0: none).
     delta: Buffer,
     dsize: [u32; 2],
@@ -276,7 +280,9 @@ impl Nv12In {
         ensure!(w.is_multiple_of(4) && h.is_multiple_of(2), "NV12 needs w % 4 == 0 and an even height, got {w}x{h}");
         Ok(Nv12In {
             pipe: gpu.pipeline(&spirv_words(shaders::NV12_TO_RGBA), &[Bind::StorageBuffer, Bind::StorageImage, Bind::StorageBuffer], 48)?,
-            src: gpu.buffer(w as usize * h as usize * 3 / 2, Mem::Upload)?,
+            src: vec![gpu.buffer(w as usize * h as usize * 3 / 2, Mem::Upload)?],
+            cur: 0,
+            low: None,
             delta: gpu.buffer(16, Mem::Upload)?,
             dsize: [0, 0],
             img: gpu.image(w, h, Fmt::Rgba16f)?,
@@ -295,12 +301,78 @@ impl Nv12In {
         Ok(&self.img)
     }
 
-    /// Copies one frame into the upload buffer, for `record`.
+    /// Copies one frame into the slot `record` converts.
     // shortcut: a CPU copy; the capture's buffer could be imported instead.
     pub fn load(&mut self, nv12: &[u8]) -> Result<()> {
-        ensure!(nv12.len() == self.src.mapped().len(), "NV12 frame of {} bytes, expected {}", nv12.len(), self.src.mapped().len());
-        self.src.mapped_mut().copy_from_slice(nv12);
+        self.load_slot(self.cur, nv12)
+    }
+
+    /// `n` frame slots (at least one), so a delayed frame (the denoiser's) is kept on the GPU side, not copied; the
+    /// slots kept keep their frames. `record` then converts slot `use_slot` chose (0 if past the new count).
+    pub fn set_slots(&mut self, gpu: &Gpu, n: usize) -> Result<()> {
+        let bytes = self.w as usize * self.h as usize * 3 / 2;
+        self.src.truncate(n.max(1));
+        while self.src.len() < n {
+            self.src.push(gpu.buffer(bytes, Mem::Upload)?);
+        }
+        if self.cur >= self.src.len() {
+            self.cur = 0;
+        }
         Ok(())
+    }
+
+    /// Copies one frame into slot `i`.
+    pub fn load_slot(&mut self, i: usize, nv12: &[u8]) -> Result<()> {
+        ensure!(i < self.src.len(), "slot {i} of {}", self.src.len());
+        let b = &mut self.src[i];
+        ensure!(nv12.len() == b.mapped().len(), "NV12 frame of {} bytes, expected {}", nv12.len(), b.mapped().len());
+        b.mapped_mut().copy_from_slice(nv12);
+        Ok(())
+    }
+
+    /// Slot `i`'s frame (a CPU read of upload memory: for a rare copy, not every frame).
+    pub fn slot_bytes(&mut self, i: usize) -> &[u8] {
+        self.src[i].mapped()
+    }
+
+    /// The slot `record` converts from now on.
+    pub fn use_slot(&mut self, i: usize) {
+        assert!(i < self.src.len(), "slot {i} of {}", self.src.len());
+        self.cur = i;
+    }
+
+    /// With `Some((slot, [lw, lh, rows]))`, `record` also writes slot's low band (`low_band`): `w / lw` x `h / rows`
+    /// box means (4x4 luma, 2x2 chroma at 1080p to 480x270) as planar RGB `[3][lh][lw]` floats in [0, 1], rows past
+    /// `rows` repeating the last; None: not.
+    pub fn set_low(&mut self, gpu: &Gpu, low: Option<(usize, [u32; 3])>) -> Result<()> {
+        let Some((slot, size)) = low else {
+            self.low = None;
+            return Ok(());
+        };
+        ensure!(slot < self.src.len(), "slot {slot} of {}", self.src.len());
+        ensure!(size[0] * 4 == self.w && size[2] * 4 == self.h && size[1] >= size[2], "low band {size:?} for {}x{}", self.w, self.h);
+        match &mut self.low {
+            Some((_, _, s, i)) if *s == size => *i = slot,
+            _ => {
+                let pipe = gpu.pipeline(&spirv_words(shaders::NV12_LOW), &[Bind::StorageBuffer, Bind::StorageBuffer], 40)?;
+                let out = gpu.buffer(3 * size[0] as usize * size[1] as usize * 4, Mem::Readback)?;
+                self.low = Some((pipe, out, size, slot));
+            }
+        }
+        Ok(())
+    }
+
+    /// `low_band` through a shared reference, for a caller in the middle of a frame (`Pipeline::process_nv12`'s hook).
+    ///
+    /// # Safety
+    /// The submission `record` went into has completed, and no new one is recorded while the slice lives.
+    pub unsafe fn low_band_shared(&self) -> Option<&[f32]> {
+        self.low.as_ref().map(|(_, b, ..)| bytemuck_f32(unsafe { b.mapped_shared() }))
+    }
+
+    /// The low band the last completed `record` wrote (`set_low`); None without one.
+    pub fn low_band(&mut self) -> Option<&[f32]> {
+        self.low.as_mut().map(|(_, b, ..)| bytemuck_f32(b.mapped()))
     }
 
     /// A correction added to the next conversions (until changed): planar RGB `[3][dh][dw]` floats in 8-bit code
@@ -328,10 +400,16 @@ impl Nv12In {
         let words: [u32; 12] = std::array::from_fn(|i| if i < 10 { p[i] } else { self.dsize[i - 10] });
         cmd.dispatch(
             &self.pipe,
-            &[Res::Buffer(&self.src), Res::Image(&self.img), Res::Buffer(&self.delta)],
+            &[Res::Buffer(&self.src[self.cur]), Res::Image(&self.img), Res::Buffer(&self.delta)],
             push_u32(&words),
             [groups(self.w, 16), groups(self.h, 16), 1],
         );
+        if let Some((pipe, out, [lw, lh, rows], slot)) = &self.low {
+            let (ys, cs, yo) = if self.fmt.full_range { (255.0f32, 255.0f32, 0.0f32) } else { (219.0, 224.0, 16.0) };
+            let f = |v: f32| v.to_bits();
+            let push = [self.w, self.h, *lw, *lh, *rows, f(ys), f(cs), f(yo), f(self.fmt.kr as f32), f(self.fmt.kb as f32)];
+            cmd.dispatch(pipe, &[Res::Buffer(&self.src[*slot]), Res::Buffer(out)], push_u32(&push), [groups(*lw, 16), groups(*lh, 16), 1]);
+        }
     }
 
     /// The working image `record` writes.
@@ -375,4 +453,11 @@ pub fn download_rgb(gpu: &Gpu, img: &Image) -> Result<Vec<f32>> {
         }
     }
     Ok(out)
+}
+
+/// A mapped buffer's bytes as f32s (little-endian, 4-aligned as mappings are).
+fn bytemuck_f32(b: &[u8]) -> &[f32] {
+    let (pre, v, _) = unsafe { b.align_to::<f32>() };
+    assert!(pre.is_empty(), "mapped buffer not 4-aligned");
+    v
 }

@@ -15,6 +15,7 @@ const int GV = 17;   // gtab vertices
 layout(binding = SVDLUT_TABLES, std430) readonly buffer Tables {
     vec4 bias;                      // (b0, b1, b2, 0)
     vec4 mixp;                      // (neutral gain r, g, b, strength): (1, 1, 1, 1) is the plain net
+    vec4 chp;                       // chroma keep (amount, exponent, 0, 0): amount 0 is the plain net
     vec4 lt[3 * LV * LV];           // ltab as [pair][v][u] -> (c0, c1, c2, 0)
     float gt[3 * 3 * GV * GV];      // gtab as [c][k][v][u], torch's layout
 } t;
@@ -61,5 +62,14 @@ vec3 svdlut(ivec2 p, vec3 x, uint w, uint h) {
     // Gains of exactly 1 and a strength of exactly 1 leave the plain net's value bit for bit.
     vec3 y = clamp(clamp(o, 0.0, 1.0) * t.mixp.rgb, 0.0, 1.0);
     if (t.mixp.w != 1.0) y = clamp(x + t.mixp.w * (y - x), 0.0, 1.0);
+    // Chroma keep: towards the input's colour at the net's luma, its chroma scaled by the luma ratio ^ exponent
+    // (exponent 1: x * ratio, the net as a brightness change only; 0: the input's absolute chroma).
+    if (t.chp.x != 0.0) {
+        float yx = dot(x, LUMA);
+        float yy = dot(y, LUMA);
+        float r = yy / max(yx, 1e-4);
+        vec3 keep = clamp(vec3(yy) + (x - vec3(yx)) * pow(r, t.chp.y), 0.0, 1.0);
+        y = mix(y, keep, t.chp.x);
+    }
     return px16(y).rgb;
 }

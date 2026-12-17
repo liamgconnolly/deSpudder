@@ -10,6 +10,7 @@
 | vkprobe v2 | `vkprobe` |
 | Round 2 Stage A | `vcamctl run --webcam`: the real webcam through the virtual camera |
 | Q1 before/after look | `beforeafter.py` |
+| Release installer (MSI) | `win/installer/`, `.github/workflows/release.yml`: build, install, uninstall |
 
 These recipes were written for round 1 (`plans/R1-PLAN.md`, now closed) and later rounds. Everything here stays out of
 `bench/` and the engine.
@@ -34,6 +35,7 @@ Every install and state change is listed under "State changes and undo" below, w
 | Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
 | vcamsrc.dll in `C:\Program Files\deSpudder`, its COM class (HKLM), `C:\ProgramData\deSpudder\logs` (LocalService may write) | `vcam.ps1 install` (admin) | `vcam.ps1 undo` (admin; keeps the log in `$D\results`) |
 | The "deSpudder probe" virtual camera (this session only) | `vcamctl run` | gone when vcamctl exits; `vcam.ps1 undo` removes a leftover |
+| `C:\Program Files\deSpudder` (vcamctl, vcamsrc.dll, OpenVINO, VC++ runtime), the COM class, `C:\ProgramData\deSpudder` (logs, models), the "deSpudder" logon task | the release MSI (admin) | `msiexec /x deSpudder-<version>.msi` (admin; also deletes the models and logs) |
 | `$D\snapshots` (before/after text: registry key, files, ACL, camera devices) | `vcam.ps1` | `Remove-Item -Recurse $D\snapshots` |
 | Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
@@ -496,7 +498,7 @@ exposure controls the webcam offers (exposure, backlight compensation, gain, exp
 compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
 webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
 when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
-(with `--enhance`, S in (0, 1]; default 0.5 with `--tone-mid`, look D) adds local tone mapping in front of the post-chain (bench
+(with `--enhance`, S in (0, 1]; default off: B-w7, Liam's pick) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
 and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
@@ -505,16 +507,57 @@ reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; t
 sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
 0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
 `sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
-largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
+largest gain; 1 is off; default 1.1), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
 net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
 threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = off` (DN1 K5, on by default on the NPU: FastDVDnet
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
 `npu` (default), `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 6`
-(its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
+(its noise level in code values; with `dn_auto` the cap; default 8), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`dn_auto = 1` (adaptive denoise, default 1; 0 = off: its noise level follows the noise measured in the low band frame to
+frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
+light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
+`net_level = true` (the colour net keeps the frame's overall brightness: its tables are scaled so a grey ramp comes
+out as bright as it went in, keeping its colour and contrast changes; default true), `net_chroma = 1` (0..1, default 1: how much of the camera's
+colour the colour net's output keeps; 1 scales the input's RGB to the net's luma, so the net changes brightness only), `net_chroma_exp = 0.5`
+(0..1, default 0.5: the kept colour's chroma grows with the net's brightening r as r^exp; 1 keeps chroma per luma, 0
+keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.1` / `vibrance = 0.4` (the colour
+step in the fused tone pass, each 0..1, default 0 = off: auto white balance strength (grey-world over near-neutral,
+unclipped pixels, EMA'd over about a second), a filmic S-curve on the luma about mid-grey, and a chroma boost that is
+largest on dull colours and mostly spares skin hues; the S-curve raises face grain by its midtone slope, about 1 +
+0.44 x contrast), `contrast_local = 0.3` (0..1, default 0.15: the S-curve on the tone map's edge-aware base luma instead,
+in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
+`tonemap = 0`), `dim_sat = 0.2` (0..0.5, default 0: extra chroma in a dim scene, x1.2 at 0.2 in the dark,
+fading out over `tone_auto`'s band (0.6..0.9 when off) in a lit scene, skin hues mostly spared), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+`dn_early = true` (default false; T1: the denoiser's frame goes to the net in the middle of the frame, as soon as
+its low band is computed on the GPU, so its NPU work runs in one burst with the frame's other nets instead of after
+them), `dn_gain = true` (default true: the denoiser's noise map is raised over the face by the face lift applied after it, in
+code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
+`tone_auto = 0.6,0.9` (default; `off` turns it off: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
+of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300
+frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detection every N frames, default 2;
+1..8, 0 never) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between; 0 never: with `face_every = 0`, `dn = off` and `bypass = true` these split the
+engine's power by stage),
+`label_secs = 0.5` (how long a `label` card shows, default 1 s; the file is checked every 200 ms),
+`cam_backlight = 0` / `cam_exposure = -7` (webcam controls set mid-stream by `serve`'s capture session: backlight
+compensation, and exposure in log2 seconds, `auto` for the camera's own; removing the key leaves the camera as it is
+until the session ends), `cam_exposure_priority = 0` (AE2: 0 keeps the frame rate, 1 lets the exposure slow it;
+over IKsControl) and `cam_face_detect = 0` (AE2: the camera's own face detection flags, which ships at 3 and drives
+its AE's face metering; 0 turns it off), `cam_roi = frame` (AE2: the camera's exposure region of interest,
+RoiIspControl, as `frame` or fractions `x0,y0,x1,y1`; it holds one exposure ROI, a face-ish box by default), all through the same restore file, `ae = engine` (AE1 trial, default `camera`: the engine sets the webcam's exposure itself,
+backlight compensation 0 unless `cam_backlight` says otherwise. It is the Raspberry Pi AGC's logic from libcamera:
+the gain that brings the mean (face weighted half) to 0.16 linear, bounded so the top 2% of the frame lands between 0.5
+and 0.8, taken in whole stops at once, no smoothing; once found it holds until the wanted gain stays half a stop darker
+or 1.5 stops brighter for 5 s. Levels are against the brightest code seen, since the camera's white can sit under 255.
+`ae_clip = 1`: up to this share (%) at white (a lamp, a specular) may clip and is left out of the highlight bound;
+over it, it never brightens; `ae_max = -5` the longest exposure (-5 = 31 ms keeps
+30 fps); `ae = camera` puts the camera's own AE back). Every control a session changes is saved first to
+`%LOCALAPPDATA%\deSpudder\camera-restore.json` and put back when the session ends (any exit of the capture thread);
+after a crash the next capture session restores it first, or run `vcamctl restore-camera [--device N]`. The
+`engine: light:` line adds the AE's exposure, steps and clipped share.
 `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
@@ -576,3 +619,46 @@ several windows each gives one still. Windows must not overlap. It replaces `--s
 at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
 partial video. Undo: remove the run's folder,
 named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`); never `q1-orig-d541558`.
+
+## Live comparison tools (serve must be running with an app streaming the camera)
+
+- `vcamctl set key=value ...` changes those keys in the live settings file and prints serve's echo of every line it
+  applied (and any it ignored), from `%APPDATA%\deSpudder\applied.txt`.
+- `vcamctl preset NAME` makes a preset (`win\presets\NAME.txt`, or `%APPDATA%\deSpudder\presets\NAME.txt`, or a
+  path) the live settings, with its name as the title card.
+- `vcamctl cycle a,b,c --secs 6 --rounds 2` shows each preset live in turn, then puts the settings from before back.
+- `vcamctl snap --presets a,b,c [--no-live] [--out DIR]` runs one live moment through the settings in force and each
+  preset (the look's averages settled on the frame first; the denoiser's correction is the live one), writes a
+  labelled side-by-side picture (raw first) and a numbers file to
+  `%USERPROFILE%\Projects\deSpudder\recordings\private\snaps`, opens the picture, and prints per version the face's
+  and frame's L*, C*, C*/L*, b*, CIEDE2000 from raw, grain, blotch and clipped %. Snaps are webcam images: they stay
+  in that private folder (never committed, uploaded or shared).
+
+## Release installer (MSI; R5 step 1, unsigned)
+
+The `release` workflow (`.github/workflows/release.yml`, run on demand or on a change under `win/installer/`) builds
+`deSpudder-0.1.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`). One per-machine MSI, one admin prompt.
+Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
+
+- `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
+  runtime of the pinned wheel (NPU and GPU plugins only; vcamctl loads it from beside itself, so no PATH change), the
+  VC++ runtime OpenVINO needs, LICENSE, NOTICE, and the installer's `task.xml` and `msi.ps1`.
+- `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
+- The logon task "deSpudder": `vcamctl serve --enhance` for each user who signs in, with no window.
+
+The models are not in the MSI: the `models` workflow builds them as an artifact (`models.zip`, with its SHA256 and
+NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shell, so that
+`C:\ProgramData\deSpudder\models\prepared\manifest.json` exists (the FastDVDnet stages sit in `models` itself, as in
+`$D\models`). vcamctl uses `$D\models\prepared` while that has a
+`manifest.json` (or `$DESPUDDER_DATA`), else the ProgramData folder, and then keeps OpenVINO's compiled-model cache in
+`%LOCALAPPDATA%\deSpudder\cache`.
+
+       gh run download <run id> -n msi -D $D\bin\msi; Get-FileHash $D\bin\msi\*.msi   # compare with SHA256.txt
+       msiexec /i $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
+       msiexec /x $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
+
+Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
+FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes
+both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder` (settings) and
+`%LOCALAPPDATA%\deSpudder` (cache, camera-restore.json); delete them by hand. Do not mix with `vcam.ps1`: run
+`vcam.ps1 undo` before installing the MSI, since both use the same DLL path and COM class.

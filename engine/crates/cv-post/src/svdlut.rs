@@ -9,8 +9,9 @@ use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_
 
 const LV2: usize = 33 * 33;
 /// Upload layout (std430 `Tables` in the shaders): bias as a vec4, the mix as a vec4 (neutral gains r, g, b, then the
-/// strength), ltab as `[pair][v][u]` vec4 of the three colours, then gtab as given.
-const LT_OFFSET: usize = 32;
+/// strength), the chroma keep as a vec4 (amount, exponent, 0, 0), ltab as `[pair][v][u]` vec4 of the three colours,
+/// then gtab as given.
+const LT_OFFSET: usize = 48;
 const LV: usize = 33;
 const GV: usize = 17;
 const GT_OFFSET: usize = LT_OFFSET + 3 * LV2 * 16;
@@ -30,9 +31,9 @@ impl SvdlutTables {
     pub(crate) fn set(&mut self, gtab: &[f32], ltab: &[f32], bias: [f32; 3], mix: NetMix) -> Result<()> {
         ensure!(gtab.len() == GTAB_LEN, "gtab has {} floats, expected {GTAB_LEN} ([3][3][17][17])", gtab.len());
         ensure!(ltab.len() == LTAB_LEN, "ltab has {} floats, expected {LTAB_LEN} ([3][3][33][33])", ltab.len());
-        let gains = if mix.neutral { neutral_gains(gtab, ltab, bias) } else { [1.0; 3] };
+        let gains = if mix.neutral || mix.level { net_gains(gtab, ltab, bias, mix) } else { [1.0; 3] };
         let m = self.buf.mapped_mut();
-        for (i, v) in bias.into_iter().chain([0.0]).chain(gains).chain([mix.strength]).enumerate() {
+        for (i, v) in bias.into_iter().chain([0.0]).chain(gains).chain([mix.strength, mix.chroma, mix.chroma_exp, 0.0, 0.0]).enumerate() {
             put_f32(m, i, v);
         }
         let lt = &mut m[LT_OFFSET..GT_OFFSET];
@@ -67,7 +68,27 @@ fn tap(v: f32, n: usize) -> (usize, f32) {
 /// The neutral gains of a frame's tables (bench/chains.py `Model`, `neutral`): the tables on a grey ramp of 19 values
 /// 0.05 .. 0.95 at grid vertex (0, 0), where every pixel but the last row and column sits; each output channel clamped
 /// to [0, 1] and summed over the ramp; gain = clip(mean of the three sums / the channel's sum, 0.5, 2).
+#[cfg(test)]
 pub(crate) fn neutral_gains(gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> [f32; 3] {
+    net_gains(gtab, ltab, bias, NetMix { strength: 1.0, neutral: true, level: false, chroma: 0.0, chroma_exp: 1.0 })
+}
+
+/// The channel gains of `mix`: `neutral_gains` (with `neutral`), then times clip(9.5 / the ramp's mean gained output
+/// sum, 0.5, 2) (with `level`; 9.5 is the ramp's own sum), so a grey ramp keeps its brightness on average.
+pub(crate) fn net_gains(gtab: &[f32], ltab: &[f32], bias: [f32; 3], mix: NetMix) -> [f32; 3] {
+    let sum = ramp_sums(gtab, ltab, bias);
+    let mean = sum.iter().sum::<f32>() / 3.0;
+    let g = if mix.neutral { sum.map(|s| (mean / s.max(1e-6)).clamp(0.5, 2.0)) } else { [1.0; 3] };
+    if !mix.level {
+        return g;
+    }
+    let out = (0..3).map(|c| sum[c] * g[c]).sum::<f32>() / 3.0;
+    let k = (9.5 / out.max(1e-6)).clamp(0.5, 2.0);
+    g.map(|x| x * k)
+}
+
+/// The tables' output on `neutral_gains`' grey ramp, each channel clamped to [0, 1] and summed over the ramp.
+fn ramp_sums(gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> [f32; 3] {
     let mut sum = [0f32; 3];
     for i in 0..19 {
         let img = (0.05 + 0.05 * i as f32) * 2.0 - 1.0;
@@ -84,8 +105,7 @@ pub(crate) fn neutral_gains(gtab: &[f32], ltab: &[f32], bias: [f32; 3]) -> [f32;
             *s += o.clamp(0.0, 1.0);
         }
     }
-    let mean = sum.iter().sum::<f32>() / 3.0;
-    sum.map(|s| (mean / s.max(1e-6)).clamp(0.5, 2.0))
+    sum
 }
 
 /// The SVDLUT as a pass of its own, writing its output image.
@@ -217,6 +237,14 @@ impl SvdlutStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_gain_undoes_a_uniform_brightening() {
+        // every grey maps to 0.6: the ramp's mean output 0.6 x 19 = 11.4 against 9.5 in
+        let (g, l) = (vec![0f32; GTAB_LEN], vec![0f32; LTAB_LEN]);
+        let k = net_gains(&g, &l, [0.6; 3], NetMix { strength: 1.0, neutral: false, level: true, chroma: 0.0, chroma_exp: 1.0 });
+        assert!(k.iter().all(|v| (v - 9.5 / 11.4).abs() < 1e-5), "{k:?}");
+    }
 
     #[test]
     fn neutral_gains_of_a_flat_table() {

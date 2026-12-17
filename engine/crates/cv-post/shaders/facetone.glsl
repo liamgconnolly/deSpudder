@@ -26,6 +26,8 @@ layout(binding = 5, std430) readonly buffer Mask3 { float m3[]; };
 layout(binding = 7, std430) buffer ToeHist { uint toe_hist[HIST_BINS]; };
 #endif
 #ifdef FROM_STATE
+// The auto white balance's sums at stride 8: linear r, g, b (x 1024) and the count of near-neutral, unclipped pixels.
+layout(binding = 9, std430) buffer WbSums { uint wb_sums[4]; };
 #define POST_STATE_BIND 8
 #include "post_state.glsl"
 #define EXPOSURE st.exposure
@@ -67,6 +69,11 @@ layout(push_constant) uniform P {
     float warm_r;
     float warm_g;
     float warm_b;
+    // The colour step (0: off): the S-curve's strength on the sRGB luma, and vibrance.
+    float contrast;
+    float vibrance;
+    // extra chroma, skin hues mostly spared (the colour step's dim_sat times the scene's light weight; 0: off)
+    float dim_sat;
 } pc;
 
 // cv::resize INTER_LINEAR source position: half-pixel centres, clamped to the edge pixels.
@@ -129,10 +136,39 @@ void main() {
     float sh = l_out > KNEE ? KNEE + (1.0 - KNEE) * (1.0 - exp(-(l_out - KNEE) / (1.0 - KNEE))) : l_out;
     float l_fin = max(min(l_out, sh), min(l_in, l_out));
     vec3 lifted = LIT != 0u ? lin * (l_fin / max(l_in, 1e-5)) : lin;
-    vec3 rgb = to_srgb(clamp(lifted, 0.0, 1.0) * vec3(pc.warm_r, pc.warm_g, pc.warm_b));
+    vec3 warm = vec3(pc.warm_r, pc.warm_g, pc.warm_b);
+#ifdef FROM_STATE
+    // grey-world samples: near-neutral after the gains in force, not clipped, not black (the sums are pre-gain)
+    if (((p.x | p.y) & 7) == 0) {
+        vec3 c = lin * warm;
+        float hi = max(c.r, max(c.g, c.b));
+        float lo = min(c.r, min(c.g, c.b));
+        if (hi < 0.85 && dot(c, LUMA) > 0.01 && hi - lo < 0.25 * hi) {
+            vec3 q = clamp(lin, 0.0, 1.0) * 1024.0;
+            atomicAdd(wb_sums[0], uint(q.r));
+            atomicAdd(wb_sums[1], uint(q.g));
+            atomicAdd(wb_sums[2], uint(q.b));
+            atomicAdd(wb_sums[3], 1u);
+        }
+    }
+#endif
+    vec3 rgb = to_srgb(clamp(lifted, 0.0, 1.0) * warm);
+    if (pc.contrast != 0.0) {
+        // a filmic S about mid-grey on the luma, added to all three (the colour differences kept)
+        float yc = clamp(dot(rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        rgb += pc.contrast * (yc * yc * (3.0 - 2.0 * yc) - yc);
+    }
     float y = dot(rgb, vec3(0.299, 0.587, 0.114));
     float dr = rgb.r - y;
     float db = rgb.b - y;
+    if (pc.vibrance != 0.0 || pc.dim_sat != 0.0) {
+        // most on dull colours (chroma under 0.25), skin hues (R - Y up, B - Y down, near 131 degrees) mostly spared
+        float d = atan(dr, db) - 2.29;
+        float skin = abs(dr) + abs(db) > 1e-6 ? exp(-d * d / 0.16) : 0.0; // atan(0, 0) is undefined
+        float f = 1.0 + (pc.vibrance * (1.0 - smoothstep(0.0, 0.25, length(vec2(dr, db)))) + pc.dim_sat) * (1.0 - 0.7 * skin);
+        dr *= f;
+        db *= f;
+    }
     rgb = vec3(y + dr * pc.k_r, y - dr * pc.k_gr - db * pc.k_gb, y + db * pc.k_b);
     vec4 o = px16(clamp(rgb, 0.0, 1.0));
     imageStore(dst, p, o);

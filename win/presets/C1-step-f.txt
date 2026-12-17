@@ -1,0 +1,16 @@
+# C1-step with the face lift's cap back at 1.4x (was 1.1x): the colour step has no net brightening, so the face sits below raw.
+# Adaptive denoise that follows the measured noise (at most 8 codes), raised over the face by the face lift;
+# face lift capped at 1.1x; light fixes fade out in a lit scene; the colour net keeps the frame's brightness.
+dn = npu
+dn_sigma = 8
+dn_auto = 1
+dn_gain = true
+dn_reset = 3
+face_gain = 1.4
+tone_auto = 0.6, 0.9
+net_level = true
+tonemap = 0
+net = 0
+wb_auto = 1
+contrast = 0.1
+vibrance = 0.4

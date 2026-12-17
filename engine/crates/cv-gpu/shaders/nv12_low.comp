@@ -1,0 +1,51 @@
+#version 450
+// The denoiser's low band of a raw NV12 frame (clearvideo::denoise::low_rgb on the GPU): 4x4 luma and 2x2 chroma box
+// means as RGB in [0, 1], planar [3][lh][lw] floats; rows past `rows` repeat the last real one (the net's 272 of 270).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) readonly buffer Src { uint words[]; } src;
+layout(binding = 1) writeonly buffer Low { float v[]; } low;
+
+layout(push_constant) uniform P {
+    uint w;      // the frame's width and height
+    uint h;
+    uint lw;     // the low band's width, height and real rows
+    uint lh;
+    uint rows;
+    float ys;    // y = (Y - yo) / ys, c = (C - 128) / cs: 255, 255, 0 (full range) or 219, 224, 16
+    float cs;
+    float yo;
+    float kr;
+    float kb;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.lw || p.y >= pc.lh) return;
+    uint r = min(p.y, pc.rows - 1u);
+    uint s = 0u;
+    for (uint yy = 4u * r; yy < 4u * r + 4u; yy++) {
+        // four bytes of a row: one word (4-aligned, as w is)
+        uint q = src.words[(yy * pc.w + 4u * p.x) >> 2];
+        s += (q & 255u) + ((q >> 8) & 255u) + ((q >> 16) & 255u) + (q >> 24);
+    }
+    uint su = 0u, sv = 0u;
+    uint uv = pc.w * pc.h;
+    for (uint cy = 2u * r; cy < 2u * r + 2u; cy++) {
+        // two chroma pairs (u, v, u, v): one word
+        uint q = src.words[(uv + cy * pc.w + 4u * p.x) >> 2];
+        su += (q & 255u) + ((q >> 16) & 255u);
+        sv += ((q >> 8) & 255u) + (q >> 24);
+    }
+    float y = (float(s) / 16.0 - pc.yo) / pc.ys;
+    float u = (float(su) / 4.0 - 128.0) / pc.cs;
+    float v = (float(sv) / 4.0 - 128.0) / pc.cs;
+    float rr = y + 2.0 * (1.0 - pc.kr) * v;
+    float bb = y + 2.0 * (1.0 - pc.kb) * u;
+    uint n = pc.lw * pc.lh;
+    uint i = p.y * pc.lw + p.x;
+    low.v[i] = clamp(rr, 0.0, 1.0);
+    low.v[n + i] = clamp((y - pc.kr * rr - pc.kb * bb) / (1.0 - pc.kr - pc.kb), 0.0, 1.0);
+    low.v[2u * n + i] = clamp(bb, 0.0, 1.0);
+}

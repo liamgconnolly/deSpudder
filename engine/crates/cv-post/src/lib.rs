@@ -89,6 +89,14 @@ pub fn face_fade(scene_p95: f32) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The light fixes' weight in a scene of `scene_p95` with `set_light_auto`'s band (lo, hi): 1 at or below lo (a dim
+/// scene: full shadow lift and face lift), 0 at or above hi (a well-lit one: neither), smoothstep between.
+pub fn light_weight(band: Option<(f32, f32)>, scene_p95: f32) -> f64 {
+    let Some((lo, hi)) = band else { return 1.0 };
+    let t = ((scene_p95 - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0) as f64;
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// The tunable part of the look (the engine maps the user's steps to it; bench/chains.py `LOOK` mirrors the table).
 /// The default is the shipped look: output with it is bit-identical to the constants it replaced.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +118,8 @@ pub struct LookParams {
     /// Linear-light white-balance gains (r, g, b) applied after the face lift, before sRGB and saturation, with or
     /// without a face; (1, 1, 1) is bit-identical to no stage.
     pub warmth: [f32; 3],
+    /// The colour step in the same pass (all 0: off, bit-identical to no stage).
+    pub colour: ColourStep,
     /// The background matte's edge.
     pub edge: Edge,
     /// How the colour net's output is used.
@@ -119,16 +129,41 @@ pub struct LookParams {
 /// How the colour net's (SVDLUT's) output is used (`look.toml` `net_strength`, `net_neutral`; bench/chains.py
 /// `Model`): with `neutral`, each channel is scaled (by 0.5 to 2) so the frame's table keeps a grey ramp grey on
 /// average, then clamped; the result is blended as `x + strength (y - x)` with the net's input `x`, and clamped. The default
-/// (strength 1, no neutral) is bit-identical to the plain net.
+/// (strength 1, no neutral) is bit-identical to the plain net. With `level`, all three channels are then scaled by one
+/// more gain (0.5 to 2) so the grey ramp's mean output equals its mean input: the net keeps its colour and contrast
+/// changes but not its overall brightening.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetMix {
     pub strength: f32,
     pub neutral: bool,
+    pub level: bool,
+    /// How much of the input's colour the net's output keeps (0: the net's own; 1: the input's RGB ratios scaled to
+    /// the net's luma, so the net changes brightness only and the chroma per luma stays the camera's).
+    pub chroma: f32,
+    /// How that kept colour's chroma follows the net's luma change r: scaled by r^chroma_exp (1: chroma per luma
+    /// kept; 0: the absolute chroma kept; 0.5 between).
+    pub chroma_exp: f32,
+}
+
+/// The fused pass's colour step (C1 K2), each 0..1 and 0 = off: `wb_auto`, how much of the auto white balance applies
+/// (grey-world over near-neutral, unclipped pixels of the pass's own input, EMA'd over about a second; the chain's
+/// pass only); `contrast`, a filmic S on the sRGB luma about mid-grey; `vibrance`, a chroma boost that is largest on
+/// dull colours and mostly spares skin hues; `local`, a bounded S in stops on the tone map's edge-aware base luma
+/// (`LocalTone`), so detail and grain keep slope 1 (runs the tone map's passes even at `tonemap` 0); `dim_sat`, extra
+/// chroma in a dim scene (times the light weight over `set_light_auto`'s band, 0.6..0.9 when unset: all in the dark, none in a lit
+/// scene), skin hues mostly spared.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColourStep {
+    pub wb_auto: f32,
+    pub contrast: f32,
+    pub vibrance: f32,
+    pub local: f32,
+    pub dim_sat: f32,
 }
 
 impl Default for NetMix {
     fn default() -> NetMix {
-        NetMix { strength: 1.0, neutral: false }
+        NetMix { strength: 1.0, neutral: false, level: false, chroma: 0.0, chroma_exp: 1.0 }
     }
 }
 
@@ -160,6 +195,7 @@ impl Default for LookParams {
             saturation: 1.0,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
+            colour: ColourStep::default(),
             edge: Edge::default(),
             net: NetMix::default(),
         }
@@ -312,6 +348,9 @@ pub struct PostChain {
     timings: PostTimings,
     face_median: [Option<f32>; FACE_SLOTS],
     face_fade: f64,
+    /// `set_light_auto`'s band and the last frame's `light_weight`.
+    light_auto: Option<(f32, f32)>,
+    light_w: f64,
     look: LookParams,
     state_pass: StatePass,
     /// `submit`'s GPU state (state.rs); the reference path uses only its first two words, the toe's b and b_eff.
@@ -337,6 +376,8 @@ impl PostChain {
             timings: PostTimings::default(),
             face_median: [None; FACE_SLOTS],
             face_fade: 1.0,
+            light_auto: None,
+            light_w: 1.0,
             look: LookParams::default(),
             state_pass: StatePass::new(gpu)?,
             gpu_state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
@@ -362,6 +403,17 @@ impl PostChain {
             self.tone.reset();
         }
         (self.tonemap, self.tone_mid) = (strength.clamp(0.0, 1.0), mid);
+    }
+
+    /// Light fixes that fade out in a well-lit scene (None, the default: always full): the tone map's shadow lift and
+    /// the face lift are scaled by `light_weight(band, scene_p95)`, from the next frame.
+    pub fn set_light_auto(&mut self, band: Option<(f32, f32)>) {
+        self.light_auto = band;
+    }
+
+    /// The last frame's `light_weight` (1 without `set_light_auto`).
+    pub fn light_weight(&self) -> f64 {
+        self.light_w
     }
 
     /// Overrides the look's `anchor_unclipped` and `anchor_floor` (in (0, 1]) from the next frame and across later
@@ -392,6 +444,7 @@ impl PostChain {
         self.look.anchor_floor = self.anchor.1.unwrap_or(look.anchor_floor);
         self.facetone.set_saturation(look.saturation);
         self.facetone.set_warmth(look.warmth);
+        self.facetone.set_colour(look.colour);
         self.sharpen.set_amount(look.sharpen_amount);
     }
 
@@ -454,7 +507,10 @@ impl PostChain {
                 None => self.state.log_gain[i],
             };
         }
-        self.face_fade = face_fade(p.scene_p95);
+        self.light_w = light_weight(self.light_auto, p.scene_p95);
+        self.face_fade = face_fade(p.scene_p95) * self.light_w;
+        // the boost needs a dim scene whether or not the light fixes fade: tone_auto's usual band when it is off
+        self.facetone.set_dim(light_weight(Some(self.light_auto.unwrap_or((0.6, 0.9))), p.scene_p95) as f32);
         Ok((plan, masks, p.faces.map(|f| f.filter(|f| f.ramp >= 1.0))))
     }
 
@@ -563,8 +619,11 @@ impl PostChain {
         let state = &self.gpu_state;
 
         let mut cmd = gpu.begin()?;
-        let toning = self.tonemap > 0.0;
-        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, self.tone_mid)? {
+        let local = self.look.colour.local;
+        let toning = self.tonemap > 0.0 || local > 0.0;
+        // contrast alone needs no scene mean: the mid knees, at strength 0
+        let mid = self.tone_mid || self.tonemap == 0.0;
+        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, mid, self.light_w as f32, local)? {
             self.tone.output()
         } else {
             input
@@ -603,7 +662,7 @@ impl PostChain {
         }
         let t = cmd.submit_wait()?;
         if toning {
-            self.tone.finish(self.tone_mid);
+            self.tone.finish(mid);
         }
 
         let any_mask = masks.iter().any(Option::is_some);
@@ -621,6 +680,7 @@ impl PostChain {
             background: CompositorTimings::read(&t),
         };
         (self.state, self.face_median) = PostState::load(self.gpu_state.mapped());
+        self.facetone.update_wb();
         Ok(())
     }
 
@@ -653,7 +713,8 @@ impl PostChain {
         self.face_median
     }
 
-    /// The face lift's fade of the last `run` (`face_fade` of its scene p95): 1 in a lit scene, 0 in the dark.
+    /// The face lift's fade of the last `run` (`face_fade` of its scene p95 times `light_weight`): 1 in a lit scene, 0
+    /// in the dark (and, with `set_light_auto`, 0 again in a well-lit one).
     pub fn face_fade(&self) -> f64 {
         self.face_fade
     }
@@ -688,6 +749,15 @@ fn put_f32(m: &mut [u8], i: usize, v: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_weight_fades_out_in_a_lit_scene() {
+        assert_eq!(light_weight(None, 0.95), 1.0);
+        let band = Some((0.6, 0.9));
+        assert_eq!(light_weight(band, 0.5), 1.0);
+        assert!((light_weight(band, 0.75) - 0.5).abs() < 1e-6);
+        assert_eq!(light_weight(band, 0.95), 0.0);
+    }
 
     #[test]
     fn face_fade_is_a_smoothstep_over_the_scene_p95_range() {

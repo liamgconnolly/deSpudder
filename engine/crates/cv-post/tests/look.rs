@@ -30,6 +30,7 @@ fn fixture_look(g: &Golden) -> LookParams {
         saturation: f("saturation") as f32,
         sharpen_amount: f("sharpen_amount") as f32,
         warmth: [0, 1, 2].map(|i| w[i].as_f64().unwrap() as f32),
+        colour: Default::default(),
         edge: Edge::default(),
         net: NetMix::default(), // shortcut: the look fixture predates net_strength/net_neutral; W1 re-renders it with them
     };

@@ -145,6 +145,16 @@ impl Buffer {
         unsafe { std::slice::from_raw_parts(self.inner.ptr, self.inner.size) }
     }
 
+    /// `mapped` through a shared reference.
+    ///
+    /// # Safety
+    /// No submission that writes this buffer may be in flight, and none may be recorded while the slice lives.
+    pub unsafe fn mapped_shared(&self) -> &[u8] {
+        self.host_ptr("mapped_shared");
+        // SAFETY: the caller's promise stands in for `&mut self`'s.
+        unsafe { std::slice::from_raw_parts(self.inner.ptr, self.inner.size) }
+    }
+
     /// Writable mapping; host writes are visible to work submitted afterwards. Panics like `mapped`.
     pub fn mapped_mut(&mut self) -> &mut [u8] {
         self.host_ptr("mapped_mut");

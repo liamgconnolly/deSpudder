@@ -19,6 +19,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use clearvideo::face::frame_ns;
 use clearvideo::look::Look;
+use clearvideo::metrics::{distance, lab_means, temporal_noise};
 use clearvideo::settings::Settings;
 use clearvideo::pipeline::{HEIGHT, Pipeline, WIDTH};
 use cv_gpu::{Gpu, Nv12Format, Nv12In, Nv12Out};
@@ -83,6 +84,8 @@ fn main() -> Result<()> {
             let mut l = clearvideo::denoise::LowBand::open_default(d, settings.dn_causal == Some(true))?;
             l.sigma = settings.dn_sigma.unwrap_or(6.0);
             l.reset = settings.dn_reset.unwrap_or(3.0);
+            l.auto = settings.dn_auto.unwrap_or(0.0);
+            l.face_w = settings.dn_face.unwrap_or(1.0);
             eprintln!("render: denoiser on {d}, sigma {}, reset {}, causal {} (the output lags the input by {} frames)", l.sigma, l.reset, l.causal, if l.causal { 1 } else { 3 });
             Some(l)
         }
@@ -147,10 +150,19 @@ fn main() -> Result<()> {
     // [face or box, frame][input, output]: (grain, blotch) per frame pair; the previous luma, input and output
     let mut noise: [[Vec<(f64, f64, f64)>; 2]; 2] = Default::default();
     let mut prev: [Option<Vec<u8>>; 2] = [None, None];
+    // the whole frame's share of luma at 254 or more (clipped), input and output, summed over the frames
+    let mut clipped = [0f64; 2];
+    // [face or box, frame][input, output]: summed CIELAB L*, a*, b*, C* means, and frames counted
+    let mut colour = [[[0f64; 4]; 2]; 2];
+    let mut colour_n = [0usize; 2];
+    // [face or box, frame]: summed (mean CIEDE2000, mean squared luma error) of the output against the input
+    let mut dist = [(0f64, 0f64); 2];
     // The swirl measure's box (--box, else the first face box, then held still) and its 32x32 block means per frame,
     // input and output.
     let mut still: Option<[usize; 4]> = fixed_box;
     let mut series: [Vec<Vec<f64>>; 2] = Default::default();
+    // settings `ae = engine`: what AE1 would ask for on this take (the exposure is the recording's, fixed)
+    let mut ae = settings.ae().map(|p| clearvideo::ae::Ae::new(p.max, p).0);
     while i < frames {
         match src.read_exact(&mut frame) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -162,10 +174,24 @@ fn main() -> Result<()> {
                 if let Some(r) = l.report() {
                     eprintln!("render: {r}");
                 }
+                l.face = pipe.scalars().and_then(|s| s.face);
+                l.face_gain = if settings.dn_gain == Some(true) { pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
                 l.process(&mut frame, fmt, i as i64)?.1.map(|(d, dw, dh)| (d.to_vec(), dw, dh))
             }
             None => None,
         };
+        if let Some(a) = &mut ae {
+            let fm = pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| {
+                let (w0, x0, y0) = (WIDTH as usize, x as usize, y as usize);
+                let rows = (y0..(y0 + h as usize).min(HEIGHT as usize)).step_by(4);
+                let px: Vec<f32> = rows.flat_map(|r| frame[r * w0 + x0..r * w0 + (x0 + w as usize).min(w0)].iter().step_by(4).map(|&v| v as f32)).collect();
+                px.iter().sum::<f32>() / px.len().max(1) as f32
+            });
+            a.frame(&clearvideo::ae::luma_hist(&frame[..(WIDTH * HEIGHT) as usize], WIDTH as usize), fmt.full_range, fm);
+            if i % 60 == 59 {
+                eprintln!("render: ae at frame {i}: at white {:.2}%, wanted {:+.2} stops", a.clipped, a.want);
+            }
+        }
         nv12_in.set_delta(&gpu, None)?;
         let img = nv12_in.convert(&gpu, &frame)?;
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
@@ -183,7 +209,19 @@ fn main() -> Result<()> {
             series[0].push(block_means(&left[..w * h], w, b));
             series[1].push(block_means(&right[..w * h], w, b));
         }
+        for (j, b) in boxes.iter().enumerate() {
+            if let Some(b) = b {
+                for (k, f) in [&left[..], &right[..]].into_iter().enumerate() {
+                    let m = lab_means(f, w, h, *b);
+                    (0..4).for_each(|c| colour[j][k][c] += m[c]);
+                }
+                colour_n[j] += 1;
+                let d = distance(&left, right, w, h, *b);
+                dist[j] = (dist[j].0 + d.0, dist[j].1 + d.1);
+            }
+        }
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
+            clipped[k] += plane.iter().filter(|&&v| v >= 254).count() as f64 / plane.len() as f64;
             for (j, b) in boxes.iter().enumerate() {
                 if let (Some(b), Some(p)) = (b, &prev[k]) {
                     noise[j][k].push(temporal_noise(p, plane, w, *b));
@@ -236,29 +274,21 @@ fn main() -> Result<()> {
             b.len()
         );
     }
-    Ok(())
-}
-
-/// Over box [x, y, w, h] of two luma planes (row pitch `pitch`): the SD of their difference, the SD of its 32x32
-/// block means (whole blocks only; the box's own when it is smaller), and the mean of `b`.
-fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> (f64, f64, f64) {
-    let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
-    let (sx, sy) = (w.min(32), h.min(32));
-    let (mut s, mut s2, mut sum, mut blocks) = (0.0, 0.0, 0.0, vec![0.0; bw * bh]);
-    for r in 0..h {
-        for c in 0..w {
-            let d = b[(y + r) * pitch + x + c] as f64 - a[(y + r) * pitch + x + c] as f64;
-            s += d;
-            s2 += d * d;
-            sum += b[(y + r) * pitch + x + c] as f64;
-            if r / sy < bh && c / sx < bw {
-                blocks[r / sy * bw + c / sx] += d / (sx * sy) as f64;
-            }
-        }
+    for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
+        let m = |k: usize, c: usize| colour[j][k][c] / colour_n[j].max(1) as f64;
+        println!(
+            "colour {name}: L* in {:.1} out {:.1}, a* in {:.2} out {:.2}, b* in {:.2} out {:.2}, C* in {:.2} out {:.2}, C*/L* in {:.3} out {:.3} ({} frames)",
+            m(0, 0), m(1, 0), m(0, 1), m(1, 1), m(0, 2), m(1, 2), m(0, 3), m(1, 3), m(0, 3) / m(0, 0).max(1e-6), m(1, 3) / m(1, 0).max(1e-6), colour_n[j]
+        );
+        let n = colour_n[j].max(1) as f64;
+        println!(
+            "distance {name}, output from input: CIEDE2000 mean {:.2}, luma PSNR {:.2} dB",
+            dist[j].0 / n,
+            10.0 * (255f64.powi(2) / (dist[j].1 / n).max(1e-12)).log10()
+        );
     }
-    let sd = |s: f64, s2: f64, n: f64| (s2 / n - (s / n).powi(2)).max(0.0).sqrt();
-    let (bs, bs2) = blocks.iter().fold((0.0, 0.0), |(s, s2), v| (s + v, s2 + v * v));
-    (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64), sum / (w * h) as f64)
+    println!("clipped (luma >= 254, whole frame): in {:.2}% out {:.2}%", 100.0 * clipped[0] / i.max(1) as f64, 100.0 * clipped[1] / i.max(1) as f64);
+    Ok(())
 }
 
 /// The 32x32 block means of box [x, y, w, h] of a luma plane (whole blocks only; at least one).
@@ -304,20 +334,4 @@ fn autocorr_tells_drift_from_flicker() {
     assert!(autocorr(&drift, 1) > 0.95 && autocorr(&drift, 15) > 0.5);
     let img: Vec<u8> = (0..64 * 64).map(|i| (i % 64 / 32 * 100) as u8).collect();
     assert_eq!(block_means(&img, 64, [0, 0, 64, 64]), vec![0.0, 100.0, 0.0, 100.0]);
-}
-
-#[test]
-fn temporal_noise_splits_grain_and_blotch() {
-    let (w, h) = (128, 64);
-    let a = vec![100u8; w * h];
-    // a flat +4 shift: no spread at all
-    assert_eq!(temporal_noise(&a, &vec![104u8; w * h], w, [0, 0, w, h]), (0.0, 0.0, 104.0));
-    // checkerboard +-4: grain 4, the block means cancel
-    let b: Vec<u8> = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { 104 } else { 96 }).collect();
-    let (g, l, _) = temporal_noise(&a, &b, w, [0, 0, w, h]);
-    assert!((g - 4.0).abs() < 1e-9 && l < 1e-9, "{g} {l}");
-    // the left half +8: half the blocks move, grain and blotch both 4
-    let c: Vec<u8> = (0..w * h).map(|i| if i % w < 64 { 108 } else { 100 }).collect();
-    let (g, l, _) = temporal_noise(&a, &c, w, [0, 0, w, h]);
-    assert!((g - 4.0).abs() < 1e-9 && (l - 4.0).abs() < 1e-9, "{g} {l}");
 }

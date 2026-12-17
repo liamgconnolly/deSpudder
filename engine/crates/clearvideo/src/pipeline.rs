@@ -129,6 +129,8 @@ pub struct Scalars {
     /// (the look's `face_max_gain` at fade 1, no lift at 0).
     pub face_fade: f64,
     pub face_max_gain: f64,
+    /// The light fixes' weight for it (`cv_post::light_weight`; 1 without `set_light_auto`).
+    pub light: f64,
     /// sigma_med and threshold of this frame's deblock.
     pub deblock_sigma: f32,
     pub deblock_t: f32,
@@ -157,6 +159,15 @@ pub struct Scalars {
     /// The background hand-off of this frame (None: off).
     pub background: Option<BackgroundScalars>,
     pub hands: Option<HandsScalars>,
+}
+
+impl Scalars {
+    /// The primary face's lift in code values (FaceTone's linear gain, its EMA'd log gain times the ramp, through the
+    /// sRGB curve's ~1/2.2 slope); 1 without a primary or a measurement.
+    pub fn face_lift(&self) -> f32 {
+        let f = self.primary.and_then(|i| self.faces[i].as_ref());
+        f.and_then(|f| f.log_gain.map(|g| (g * f.ramp as f32 / 2.2).exp())).unwrap_or(1.0)
+    }
 }
 
 /// A decoded camera frame -> the final frame packed for output (YUYV or rgb24, from the working image before its u8
@@ -197,6 +208,14 @@ impl Pipeline {
         }
     }
 
+    /// `PostChain::set_light_auto`: the tone map's shadow lift and the face lift fade out over this scene-p95 band
+    /// (None: always full). The bypass ignores it.
+    pub fn set_light_auto(&mut self, band: Option<(f32, f32)>) {
+        if let Some(e) = &mut self.enhance {
+            e.post.set_light_auto(band);
+        }
+    }
+
     /// The highlight anchor's live overrides (L1 K1a): leave clipped pixels out of its p95, and its darken floor in
     /// (0, 1]; None keeps the look's. The bypass ignores them.
     pub fn set_anchor(&mut self, unclipped: Option<bool>, floor: Option<f64>) {
@@ -224,6 +243,17 @@ impl Pipeline {
     pub fn set_net_ema(&mut self, ema: f32) {
         if let Some(e) = &mut self.enhance {
             e.svdlut_ema = ema;
+        }
+    }
+
+    /// T1 K1/K2: face detection every `face` frames (default 2) and the colour net's backbone every `net` frames
+    /// (default 1; its tables keep easing toward the last result in between). Fewer NPU runs, less power. 0: never
+    /// (a power breakdown's stage switch: no face found, the colour net's tables as they last were).
+    pub fn set_net_rates(&mut self, face: u32, net: u32) {
+        if let Some(e) = &mut self.enhance {
+            e.face.every_n = face.max(1);
+            e.face_off = face == 0;
+            e.backbone_every = net;
         }
     }
 
@@ -309,7 +339,7 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return out.convert(gpu, frame);
         };
-        e.frame(gpu, Src::Image(frame), ts_ns, Some(&out), None)?;
+        e.frame(gpu, Src::Image(frame), ts_ns, Some(&out), None, None)?;
         Ok(out.packed())
     }
 
@@ -320,7 +350,7 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return Ok(frame);
         };
-        e.frame(gpu, Src::Image(frame), ts_ns, None, None)?;
+        e.frame(gpu, Src::Image(frame), ts_ns, None, None, None)?;
         Ok(e.post.output())
     }
 
@@ -328,14 +358,33 @@ impl Pipeline {
     /// texture, in two GPU submissions: the NV12 conversion with the pre-chain, the NV12 output with the post-chain
     /// (the nets run between them). The bypass converts in and out in one.
     pub fn process_nv12(&mut self, gpu: &Gpu, input: &Nv12In, ts_ns: u64, out: &Nv12Out, dst: &ExtNv12) -> Result<()> {
+        self.process_nv12_mid(gpu, input, ts_ns, out, dst, None)
+    }
+
+    /// `process_nv12`, calling `mid` with the input's low band (`Nv12In::set_low`) as soon as the conversion's
+    /// submission completed, before the frame's nets run (T1 K3: the denoiser's NPU work starts with theirs, one
+    /// burst a frame). Without the enhance chain `mid` is called after its one submission.
+    pub fn process_nv12_mid(
+        &mut self,
+        gpu: &Gpu,
+        input: &Nv12In,
+        ts_ns: u64,
+        out: &Nv12Out,
+        dst: &ExtNv12,
+        mid: Option<&mut dyn FnMut(&[f32])>,
+    ) -> Result<()> {
         let Some(e) = &mut self.enhance else {
             let mut cmd = gpu.begin()?;
             input.record(&mut cmd);
             out.record_write(&mut cmd, input.image(), dst)?;
             cmd.submit_wait()?;
+            // SAFETY: the submission completed and nothing is recorded while the slice lives
+            if let (Some(m), Some(low)) = (mid, unsafe { input.low_band_shared() }) {
+                m(low);
+            }
             return Ok(());
         };
-        e.frame(gpu, Src::Nv12(input), ts_ns, None, Some((out, dst)))
+        e.frame(gpu, Src::Nv12(input), ts_ns, None, Some((out, dst)), mid)
     }
 
     pub fn timings(&self) -> Timings<'_> {
@@ -372,6 +421,7 @@ impl Pipeline {
             scene_p95: e.scene_p95,
             face_fade: e.post.face_fade(),
             face_max_gain: e.post.face_max_gain(),
+            light: e.post.light_weight(),
             deblock_sigma,
             deblock_t,
             nlf: calib.nlf,
@@ -398,6 +448,7 @@ impl Pipeline {
 
 /// A frame's input: the working image, or a webcam frame loaded into an `Nv12In` (converted in the pre-chain's
 /// submission).
+#[derive(Clone, Copy)]
 enum Src<'x> {
     Image(&'x Image),
     Nv12(&'x Nv12In),
@@ -411,6 +462,10 @@ struct Enhance {
     svdlut: Svdlut,
     /// The colour net's parameter EMA ([`SVDLUT_EMA`] unless set live).
     svdlut_ema: f32,
+    /// The backbone runs on every this-many-th frame (`set_net_rates`).
+    backbone_every: u32,
+    /// `set_net_rates` with face 0: no face detection.
+    face_off: bool,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
     face_luma: Buffer,
@@ -464,6 +519,8 @@ impl Enhance {
             post,
             svdlut,
             svdlut_ema: SVDLUT_EMA,
+            backbone_every: 1,
+            face_off: false,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
             seg_input: gpu.buffer(SEG_INPUT_BYTES, Mem::Readback)?,
@@ -527,6 +584,7 @@ impl Enhance {
         ts_ns: u64,
         out: Option<&PackOut>,
         nv12: Option<(&Nv12Out, &ExtNv12)>,
+        mid: Option<&mut dyn FnMut(&[f32])>,
     ) -> Result<()> {
         let frame = self.frames;
         self.frames += 1;
@@ -535,7 +593,7 @@ impl Enhance {
         self.hand_scalars = HandsScalars::default();
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.link.down);
-        let detect = self.face.due();
+        let detect = self.face.due() && !self.face_off;
         let hand_plan = match &self.hand_bufs {
             Some(_) if self.reactions_on => self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?,
             _ => None,
@@ -565,6 +623,12 @@ impl Enhance {
             Src::Image(input) => self.pre.submit(gpu, input, face_luma, work)?,
             Src::Nv12(input) => self.pre.submit_nv12(gpu, input, face_luma, work)?,
         };
+        if let (Some(m), Src::Nv12(input)) = (mid, src) {
+            // SAFETY: the pre-chain's submission (the conversion's) completed; the next is recorded after `m` returns
+            if let Some(low) = unsafe { input.low_band_shared() } {
+                m(low);
+            }
+        }
         if let Some(source) = fresh {
             self.masks.uploaded(source);
         }
@@ -575,7 +639,7 @@ impl Enhance {
         }
         let inputs = Inputs {
             face: detect.then(|| self.face_luma.mapped()),
-            backbone: Some(pre.rgb224),
+            backbone: (self.backbone_every > 0 && frame.is_multiple_of(self.backbone_every as u64)).then_some(pre.rgb224),
             seg: if self.seg_ran { Some(self.seg_input.mapped()) } else { None },
             palm,
             landmarks,
@@ -587,7 +651,7 @@ impl Enhance {
         if let Some((nets, ms)) = ran {
             self.svdlut.update(&nets.features, self.svdlut_ema);
             self.tables = true;
-            self.backbone_ms = Some(ms);
+            self.backbone_ms = inputs.backbone.is_some().then_some(ms);
             if detect {
                 (found, self.face_ms) = (Some(nets.faces), Some(ms));
             }

@@ -765,6 +765,58 @@ mod win {
         ("BackgroundSegmentation", KSPROPERTY_CAMERACONTROL_EXTENDED_BACKGROUNDSEGMENTATION),
     ];
 
+    /// The whole payload of an ROI control, every 32-bit word with its byte offset, then decoded both ways the driver
+    /// might lay it out: with and without the 32-byte KSCAMERA_EXTENDEDPROP_HEADER in front (ksmedia.h:
+    /// ROI_CONFIGCAPSHEADER {Size, ConfigCapCount, u64 Reserved} + ROI_CONFIGCAPS {ControlId, MaxNumberOfROIs,
+    /// u64 Capability}; ROI_ISPCONTROLHEADER {Size, ControlCount, u64 Reserved} + ROI_ISPCONTROL {ControlId, ROICount,
+    /// Result, Reserved} + ROI_INFO {RECT Region (Q31 of the frame), u64 Flags, Weight, RegionOfInterestType}).
+    /// Capability and ControlId bits: 0x1 white balance, 0x2 exposure, 0x4 focus; ROI type 0 unknown, 1 face.
+    fn roi_dump(name: &str, b: &[u8]) {
+        let u = |o: usize| b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()));
+        let q = |o: usize| b.get(o..o + 8).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()));
+        let words: Vec<String> = (0..b.len() / 4).map(|i| format!("+{}:{:#x}", 4 * i, u(4 * i))).collect();
+        println!("  {name} words: {}", words.join(" "));
+        for base in [0usize, 32] {
+            if b.len() < base + 16 {
+                continue;
+            }
+            let (size, count) = (u(base), u(base + 4));
+            print!("  {name} decoded from +{base}: header size {size} count {count}");
+            let mut o = base + 16;
+            if name == "RoiConfigCaps" {
+                for _ in 0..count.min(8) {
+                    if b.len() < o + 16 {
+                        break;
+                    }
+                    print!(" | caps: control {:#x} max ROIs {} capability {:#x}", u(o), u(o + 4), q(o + 8));
+                    o += 16;
+                }
+            } else {
+                for _ in 0..count.min(8) {
+                    if b.len() < o + 16 {
+                        break;
+                    }
+                    let rois = u(o + 4);
+                    print!(" | control {:#x} ROIs {rois} result {:#x}", u(o), u(o + 8));
+                    o += 16;
+                    // each ROI: ROI_INFO (32 B) + the control's u64 reserved
+                    for _ in 0..rois.min(8) {
+                        if b.len() < o + 40 {
+                            break;
+                        }
+                        let r = |k: usize| u(o + 4 * k) as i32 as f64 / 2f64.powi(31);
+                        print!(
+                            " [rect {:.3},{:.3}..{:.3},{:.3} flags {:#x} weight {} type {}]",
+                            r(0), r(1), r(2), r(3), q(o + 16), u(o + 24) as i32, u(o + 28)
+                        );
+                        o += 40;
+                    }
+                }
+            }
+            println!();
+        }
+    }
+
     /// `mftool controls [--device N]`: lists, changes nothing. Ranges as min..max step default (caps flags: 1 auto,
     /// 2 manual); extended controls as capability and current flags (KSCAMERA_EXTENDEDPROP_*), then the payload's
     /// 32-bit words after its 32-byte header (EV compensation: mode, min, max, value, step in its units).
@@ -955,18 +1007,18 @@ mod win {
                     continue;
                 };
                 let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
-                let words = if c.LockPayload(&mut ptr, &mut len).is_ok() {
-                    let w: Vec<i32> = (32..len as usize)
-                        .step_by(4)
-                        .take(8)
-                        .map(|o| i32::from_le_bytes(std::slice::from_raw_parts(ptr.add(o), 4).try_into().unwrap()))
-                        .collect();
+                let (words, all) = if c.LockPayload(&mut ptr, &mut len).is_ok() {
+                    let all: Vec<u8> = std::slice::from_raw_parts(ptr, len as usize).to_vec();
                     let _ = c.UnlockPayload();
-                    format!("payload {len} bytes {w:?}")
+                    let w: Vec<i32> = all.chunks_exact(4).skip(8).take(8).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+                    (format!("payload {len} bytes {w:?}"), all)
                 } else {
-                    "no payload".into()
+                    ("no payload".into(), vec![])
                 };
                 println!("extended {name} ({at}): capability {:#x} flags now {:#x} {words}", c.GetCapabilities(), c.GetFlags());
+                if name.starts_with("Roi") && !all.is_empty() {
+                    roi_dump(name, &all);
+                }
             }
             let _ = src.Shutdown();
             Ok(())
