@@ -515,6 +515,14 @@ denoises the frame's 480x272 low band and the change is added back to the full f
 (its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`dn_auto = 1` (adaptive denoise, default 0 = off: its noise level follows the noise measured in the low band frame to
+frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
+light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
+`dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+`tone_auto = 0.6,0.9` (default `off`: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
+of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300
+frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detection every N frames, default 2;
+1..8) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between),
 `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting

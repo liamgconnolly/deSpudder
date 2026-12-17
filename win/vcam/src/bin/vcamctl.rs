@@ -1052,7 +1052,7 @@ mod win {
                 self.pipe.set_tonemap(v, m);
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
-                eprintln!("settings: bypass {}", self.bypass);
+                eprintln!("settings: bypass {}, light auto {:?}", self.bypass, s.tone_auto);
                 match s.dn_device() {
                     None => self.dn = None,
                     Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
@@ -1067,7 +1067,9 @@ mod win {
                 if let Some((d, l)) = &mut self.dn {
                     l.sigma = s.dn_sigma.unwrap_or(6.0);
                     l.reset = s.dn_reset.unwrap_or(3.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}", l.sigma, l.reset, l.causal);
+                    l.auto = s.dn_auto.unwrap_or(0.0);
+                    l.face_w = s.dn_face.unwrap_or(1.0);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}", l.sigma, l.reset, l.causal, l.auto, l.face_w);
                 }
                 self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }
@@ -1093,10 +1095,15 @@ mod win {
             let input = &mut self.input.as_mut().unwrap().1;
             // its correction goes into the input pass (GPU); none when off or while it fills
             let (mut delta, mut failed) = (None, false);
+            if self.ms.len() % 300 == 299 && let Some(s) = self.pipe.scalars() {
+                eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}", s.scene_p95, s.light, s.face_fade);
+            }
+            let face = self.pipe.scalars().and_then(|s| s.face);
             if let Some((d, l)) = &mut self.dn {
                 if let Some(r) = l.report() {
                     eprintln!("engine: {r}");
                 }
+                l.face = face;
                 match l.process(&mut self.frame, fmt, time) {
                     Ok((t, c)) => {
                         time = t;

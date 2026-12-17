@@ -28,6 +28,10 @@ pub struct Settings {
     pub flow_gate: Option<f32>,
     /// The colour net's per-frame EMA on its parameters (default 0.8; 0.97 moves its tables about 7x slower).
     pub net_ema: Option<f32>,
+    /// T1 K1: face detection every this many frames (default 2, 15 Hz).
+    pub face_every: Option<u32>,
+    /// T1 K2: the colour net's backbone every this many frames (default 1, 30 Hz).
+    pub net_every: Option<u32>,
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
     /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu" (the default), "gpu" or "cpu"; "off":
@@ -41,6 +45,13 @@ pub struct Settings {
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
     pub dn_causal: Option<bool>,
+    /// Adaptive denoise (`LowBand::auto`; default 0, off): sigma = this x the measured noise, at most `dn_sigma`.
+    pub dn_auto: Option<f32>,
+    /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
+    pub dn_face: Option<f32>,
+    /// Light fixes that fade out in a well-lit scene (`PostChain::set_light_auto`): the scene p95 (sRGB) band
+    /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none; "off" (the default).
+    pub tone_auto: Option<(f32, f32)>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -104,6 +115,23 @@ impl Settings {
                     Ok(x) if (0.0..=60.0).contains(&x) => s.dn_sigma = Some(x),
                     _ => warn.push(format!("line {}: dn_sigma takes 0..60, got {v}", n + 1)),
                 },
+                "dn_auto" | "dn_face" => match v.parse::<f32>() {
+                    Ok(x) if k == "dn_auto" && (0.0..=8.0).contains(&x) => s.dn_auto = Some(x),
+                    Ok(x) if k == "dn_face" && (0.0..=1.0).contains(&x) => s.dn_face = Some(x),
+                    _ => warn.push(format!(
+                        "line {}: {k} takes {}, got {v}",
+                        n + 1,
+                        if k == "dn_auto" { "0..8" } else { "0..1" }
+                    )),
+                },
+                "tone_auto" => {
+                    match v.split_once(',').map(|(a, b)| (a.trim().parse::<f32>(), b.trim().parse::<f32>())) {
+                        _ if v == "off" => s.tone_auto = None,
+                        Some((Ok(a), Ok(b))) if (0.0..b).contains(&a) && b <= 1.0 => s.tone_auto = Some((a, b)),
+                        _ => warn
+                            .push(format!("line {}: tone_auto takes off or lo,hi (0 <= lo < hi <= 1), got {v}", n + 1)),
+                    }
+                }
                 "dn_causal" => match v {
                     "true" | "false" => s.dn_causal = Some(v == "true"),
                     _ => warn.push(format!("line {}: dn_causal takes true or false, got {v}", n + 1)),
@@ -115,6 +143,12 @@ impl Settings {
                 "sharpen_thr" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=20.0).contains(&x) => s.sharpen_thr = Some(x),
                     _ => warn.push(format!("line {}: sharpen_thr takes 0..20, got {v}", n + 1)),
+                },
+                "face_every" | "net_every" => match v.parse::<u32>() {
+                    Ok(x) if (1..=8).contains(&x) => {
+                        *if k == "face_every" { &mut s.face_every } else { &mut s.net_every } = Some(x);
+                    }
+                    _ => warn.push(format!("line {}: {k} takes 1..8 (frames), got {v}", n + 1)),
                 },
                 "net_ema" => match v.parse::<f32>() {
                     Ok(x) if (0.0..1.0).contains(&x) => s.net_ema = Some(x),
@@ -177,6 +211,8 @@ impl Settings {
         pipe.set_sharpen_thr(self.sharpen_thr.unwrap_or(1.0));
         pipe.set_net_ema(self.net_ema.unwrap_or(crate::pipeline::SVDLUT_EMA));
         pipe.set_flow_gate(self.flow_gate.unwrap_or(cv_pre::FLOW_GATE_K));
+        pipe.set_light_auto(self.tone_auto);
+        pipe.set_net_rates(self.face_every.unwrap_or(crate::face::FACE_EVERY), self.net_every.unwrap_or(1));
         (p, d)
     }
 }
@@ -203,4 +239,13 @@ fn settings_parse() {
     assert_eq!(s, want);
     assert_eq!(w.len(), 2, "{w:?}");
     assert_eq!(s.look().1.net.strength, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn settings_parse_adaptive_keys() {
+    let (s, w) =
+        Settings::parse("dn_auto = 1.5\ndn_face = 0.5\ntone_auto = 0.6, 0.9\ntone_auto = 0.9,0.6\ndn_face = 2\n");
+    assert_eq!((s.dn_auto, s.dn_face, s.tone_auto), (Some(1.5), Some(0.5), Some((0.6, 0.9))));
+    assert_eq!(w.len(), 2, "{w:?}");
 }

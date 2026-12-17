@@ -30,9 +30,9 @@ const BOX_PARAMS: [(f64, f64); 4] = [BOX_CENTRE, BOX_CENTRE, BOX_SIZE, BOX_SIZE]
 /// A detection farther than this many face widths from the filtered centre restarts the filter.
 const BOX_JUMP: f64 = 1.0;
 
-/// The smoothing factor of a low-pass with `cutoff` Hz at `BOX_DT`.
-fn alpha(cutoff: f64) -> f64 {
-    1.0 / (1.0 + 1.0 / (2.0 * PI * cutoff) / BOX_DT)
+/// The smoothing factor of a low-pass with `cutoff` Hz at a step of `dt` seconds.
+fn alpha(cutoff: f64, dt: f64) -> f64 {
+    1.0 / (1.0 + 1.0 / (2.0 * PI * cutoff) / dt)
 }
 
 /// The face box in use, `[x, y, w, h]` in 1080p pixels: a One Euro filter of the detections' (cx, cy, w, h) in f64,
@@ -56,6 +56,11 @@ pub struct FaceTrack {
 impl FaceTrack {
     /// A detection result: a found box moves the filtered box, a miss keeps the last one.
     pub fn observe(&mut self, found: Option<[u32; 4]>) {
+        self.observe_dt(found, BOX_DT);
+    }
+
+    /// [`observe`](FaceTrack::observe) with detections `dt` seconds apart.
+    pub fn observe_dt(&mut self, found: Option<[u32; 4]>, dt: f64) {
         let Some([fx, fy, fw, fh]) = found.map(|b| b.map(f64::from)) else {
             self.missed = true;
             return;
@@ -66,9 +71,9 @@ impl FaceTrack {
                 let unit = x[2];
                 let mut x = x;
                 for (k, (fc_min, beta)) in BOX_PARAMS.into_iter().enumerate() {
-                    let raw = (z[k] - self.z[k]) / unit / BOX_DT;
-                    self.speed[k] += alpha(BOX_D_CUTOFF) * (raw - self.speed[k]);
-                    x[k] += alpha(fc_min + beta * self.speed[k].abs()) * (z[k] - x[k]);
+                    let raw = (z[k] - self.z[k]) / unit / dt;
+                    self.speed[k] += alpha(BOX_D_CUTOFF, dt) * (raw - self.speed[k]);
+                    x[k] += alpha(fc_min + beta * self.speed[k].abs(), dt) * (z[k] - x[k]);
                 }
                 x
             }
@@ -238,14 +243,21 @@ pub struct FaceTracker {
     /// The challenger's id and the clock when it first qualified.
     challenger: Option<(u32, u64)>,
     switched: bool,
-    /// Frames since the last detection round, modulo `FACE_EVERY`.
+    /// Frames since the last detection round, modulo `every()`.
     phase: u32,
+    /// Detection every this many frames (0: `FACE_EVERY`); kept through `reset`.
+    pub every_n: u32,
 }
 
 impl FaceTracker {
     /// Whether this frame runs detection: the first frame after a reset, then every `FACE_EVERY`-th.
     pub fn due(&self) -> bool {
         self.phase == 0
+    }
+
+    /// Frames between detection rounds.
+    pub fn every(&self) -> u32 {
+        if self.every_n == 0 { FACE_EVERY } else { self.every_n }
     }
 
     /// A new frame at source time `now_ns`; `up`: the detector can run (else the clock stands still). Ages the slots:
@@ -308,6 +320,7 @@ impl FaceTracker {
                 }
             }
         }
+        let dt = self.every() as f64 / 30.0;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let Some(s) = slot else { continue };
             match matched.iter().position(|m| *m == Some(i)) {
@@ -318,7 +331,7 @@ impl FaceTracker {
                     }
                 }
                 Some(d) => {
-                    s.track.observe(Some(faces[d].rect));
+                    s.track.observe_dt(Some(faces[d].rect), dt);
                     (s.last_seen, s.score, s.state, s.ramp) =
                         (self.clock, Some(faces[d].score), SlotState::Tracked, 1.0);
                 }
@@ -406,12 +419,12 @@ impl FaceTracker {
 
     /// Ends the frame.
     pub fn advance(&mut self) {
-        self.phase = (self.phase + 1) % FACE_EVERY;
+        self.phase = (self.phase + 1) % self.every();
     }
 
     /// Back to the start of a session: no faces, the first frame runs detection.
     pub fn reset(&mut self) {
-        *self = FaceTracker::default();
+        *self = FaceTracker { every_n: self.every_n, ..FaceTracker::default() };
     }
 
     pub fn slots(&self) -> &[Option<Slot>; FACE_SLOTS] {
@@ -442,6 +455,15 @@ impl FaceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detection_runs_every_n_frames() {
+        let mut t = FaceTracker { every_n: 4, ..FaceTracker::default() };
+        let due: Vec<bool> = (0..8).map(|_| (t.due(), t.advance()).0).collect();
+        assert_eq!(due, [true, false, false, false, true, false, false, false]);
+        t.reset();
+        assert_eq!(t.every(), 4);
+    }
 
     /// The prototype's boxes (`chains.FaceTrack` on the same detections): jitter, a miss, re-acquisition, a jump of
     /// more than a face width and a face at the right edge.

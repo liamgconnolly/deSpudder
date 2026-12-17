@@ -89,6 +89,14 @@ pub fn face_fade(scene_p95: f32) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The light fixes' weight in a scene of `scene_p95` with `set_light_auto`'s band (lo, hi): 1 at or below lo (a dim
+/// scene: full shadow lift and face lift), 0 at or above hi (a well-lit one: neither), smoothstep between.
+pub fn light_weight(band: Option<(f32, f32)>, scene_p95: f32) -> f64 {
+    let Some((lo, hi)) = band else { return 1.0 };
+    let t = ((scene_p95 - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0) as f64;
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// The tunable part of the look (the engine maps the user's steps to it; bench/chains.py `LOOK` mirrors the table).
 /// The default is the shipped look: output with it is bit-identical to the constants it replaced.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -312,6 +320,9 @@ pub struct PostChain {
     timings: PostTimings,
     face_median: [Option<f32>; FACE_SLOTS],
     face_fade: f64,
+    /// `set_light_auto`'s band and the last frame's `light_weight`.
+    light_auto: Option<(f32, f32)>,
+    light_w: f64,
     look: LookParams,
     state_pass: StatePass,
     /// `submit`'s GPU state (state.rs); the reference path uses only its first two words, the toe's b and b_eff.
@@ -337,6 +348,8 @@ impl PostChain {
             timings: PostTimings::default(),
             face_median: [None; FACE_SLOTS],
             face_fade: 1.0,
+            light_auto: None,
+            light_w: 1.0,
             look: LookParams::default(),
             state_pass: StatePass::new(gpu)?,
             gpu_state: gpu.buffer(STATE_BYTES, Mem::Readback)?,
@@ -362,6 +375,17 @@ impl PostChain {
             self.tone.reset();
         }
         (self.tonemap, self.tone_mid) = (strength.clamp(0.0, 1.0), mid);
+    }
+
+    /// Light fixes that fade out in a well-lit scene (None, the default: always full): the tone map's shadow lift and
+    /// the face lift are scaled by `light_weight(band, scene_p95)`, from the next frame.
+    pub fn set_light_auto(&mut self, band: Option<(f32, f32)>) {
+        self.light_auto = band;
+    }
+
+    /// The last frame's `light_weight` (1 without `set_light_auto`).
+    pub fn light_weight(&self) -> f64 {
+        self.light_w
     }
 
     /// Overrides the look's `anchor_unclipped` and `anchor_floor` (in (0, 1]) from the next frame and across later
@@ -454,7 +478,8 @@ impl PostChain {
                 None => self.state.log_gain[i],
             };
         }
-        self.face_fade = face_fade(p.scene_p95);
+        self.light_w = light_weight(self.light_auto, p.scene_p95);
+        self.face_fade = face_fade(p.scene_p95) * self.light_w;
         Ok((plan, masks, p.faces.map(|f| f.filter(|f| f.ramp >= 1.0))))
     }
 
@@ -564,7 +589,7 @@ impl PostChain {
 
         let mut cmd = gpu.begin()?;
         let toning = self.tonemap > 0.0;
-        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, self.tone_mid)? {
+        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, self.tone_mid, self.light_w as f32)? {
             self.tone.output()
         } else {
             input
@@ -653,7 +678,8 @@ impl PostChain {
         self.face_median
     }
 
-    /// The face lift's fade of the last `run` (`face_fade` of its scene p95): 1 in a lit scene, 0 in the dark.
+    /// The face lift's fade of the last `run` (`face_fade` of its scene p95 times `light_weight`): 1 in a lit scene, 0
+    /// in the dark (and, with `set_light_auto`, 0 again in a well-lit one).
     pub fn face_fade(&self) -> f64 {
         self.face_fade
     }
@@ -688,6 +714,15 @@ fn put_f32(m: &mut [u8], i: usize, v: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_weight_fades_out_in_a_lit_scene() {
+        assert_eq!(light_weight(None, 0.95), 1.0);
+        let band = Some((0.6, 0.9));
+        assert_eq!(light_weight(band, 0.5), 1.0);
+        assert!((light_weight(band, 0.75) - 0.5).abs() < 1e-6);
+        assert_eq!(light_weight(band, 0.95), 0.0);
+    }
 
     #[test]
     fn face_fade_is_a_smoothstep_over_the_scene_p95_range() {
