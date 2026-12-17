@@ -5,6 +5,17 @@ use crate::look::{DenoiseParams, Look, LookParams};
 use crate::pipeline::Pipeline;
 
 /// Live settings from the settings file (M1): each key the file sets.
+/// The defaults where a key is unset: B-w7, Liam's pick (2026-12-17): the camera's colour kept by the colour net
+/// (chroma growing with the square root of its brightening), the net keeping the frame's brightness, no tone map,
+/// adaptive denoise at most `DN_SIGMA` raised over the face, the face lift capped at `FACE_GAIN`, light fixes fading
+/// out over `TONE_AUTO`.
+pub const DN_SIGMA: f32 = 8.0;
+pub const DN_AUTO: f32 = 1.0;
+pub const FACE_GAIN: f64 = 1.1;
+pub const TONE_AUTO: (f32, f32) = (0.6, 0.9);
+/// vcamctl's tone map strength when neither the file nor `--tonemap` sets it.
+pub const TONEMAP: f32 = 0.0;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Settings {
     pub tonemap: Option<f32>,
@@ -37,7 +48,7 @@ pub struct Settings {
     /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu" (the default), "gpu" or "cpu"; "off":
     /// none. The caller owns it (it delays the frames by three).
     pub dn: Option<String>,
-    /// Its noise map, the noise SD in 8-bit code values (default 6).
+    /// Its noise map, the noise SD in 8-bit code values (with `dn_auto`: the cap; default `DN_SIGMA`).
     pub dn_sigma: Option<f32>,
     /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
     /// (a light change; default 3, 0 = never).
@@ -45,11 +56,11 @@ pub struct Settings {
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
     pub dn_causal: Option<bool>,
-    /// The colour net keeps the frame's brightness (`NetMix::level`; default false).
+    /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
     pub net_level: Option<bool>,
-    /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 0).
+    /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 1, B-w7).
     pub net_chroma: Option<f32>,
-    /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default 1).
+    /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default 0.5, B-w7).
     pub net_chroma_exp: Option<f32>,
     /// C1 K2, the colour step (`cv_post::ColourStep`, each 0..1, default 0 = off): auto white balance strength, the
     /// S-curve's contrast, vibrance.
@@ -58,16 +69,18 @@ pub struct Settings {
     pub vibrance: Option<f32>,
     /// Local contrast on the tone map's base luma (`ColourStep::local`, 0..1, default 0): grain keeps slope 1.
     pub contrast_local: Option<f32>,
-    /// Adaptive denoise (`LowBand::auto`; default 0, off): sigma = this x the measured noise, at most `dn_sigma`.
+    /// Adaptive denoise (`LowBand::auto`; default 1, B-w7; 0: off): sigma = this x the measured noise, at most `dn_sigma`.
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
     pub dn_face: Option<f32>,
     /// true: the noise map is raised over the face by the face lift applied after the denoiser
-    /// (`LowBand::face_gain`, from `Scalars::face_lift`), so a lifted face is denoised for the noise it ends up with.
+    /// (`LowBand::face_gain`, from `Scalars::face_lift`), so a lifted face is denoised for the noise it ends up with
+    /// (default true, B-w7).
     pub dn_gain: Option<bool>,
     /// Light fixes that fade out in a well-lit scene (`PostChain::set_light_auto`): the scene p95 (sRGB) band
-    /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none; "off" (the default).
-    pub tone_auto: Option<(f32, f32)>,
+    /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none (default `TONE_AUTO`, B-w7),
+    /// or "off" (Some(None)).
+    pub tone_auto: Option<Option<(f32, f32)>>,
     /// AE1: "engine" (vcamctl sets the webcam's exposure itself, `crate::ae`, backlight compensation 0 unless
     /// `cam_backlight` says otherwise) or "camera" (the default: the camera's own AE; switching back restores it).
     pub ae_engine: Option<bool>,
@@ -177,8 +190,8 @@ impl Settings {
                 },
                 "tone_auto" => {
                     match v.split_once(',').map(|(a, b)| (a.trim().parse::<f32>(), b.trim().parse::<f32>())) {
-                        _ if v == "off" => s.tone_auto = None,
-                        Some((Ok(a), Ok(b))) if (0.0..b).contains(&a) && b <= 1.0 => s.tone_auto = Some((a, b)),
+                        _ if v == "off" => s.tone_auto = Some(None),
+                        Some((Ok(a), Ok(b))) if (0.0..b).contains(&a) && b <= 1.0 => s.tone_auto = Some(Some((a, b))),
                         _ => warn
                             .push(format!("line {}: tone_auto takes off or lo,hi (0 <= lo < hi <= 1), got {v}", n + 1)),
                     }
@@ -298,14 +311,14 @@ impl Settings {
         let mut p = look.params();
         p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
         p.net.strength = s.net.unwrap_or(p.net.strength);
-        p.net.level = s.net_level.unwrap_or(false);
-        p.net.chroma = s.net_chroma.unwrap_or(0.0);
-        p.net.chroma_exp = s.net_chroma_exp.unwrap_or(1.0);
+        p.net.level = s.net_level.unwrap_or(true);
+        p.net.chroma = s.net_chroma.unwrap_or(1.0);
+        p.net.chroma_exp = s.net_chroma_exp.unwrap_or(0.5);
         p.colour.wb_auto = s.wb_auto.unwrap_or(p.colour.wb_auto);
         p.colour.contrast = s.contrast.unwrap_or(p.colour.contrast);
         p.colour.vibrance = s.vibrance.unwrap_or(p.colour.vibrance);
         p.colour.local = s.contrast_local.unwrap_or(p.colour.local);
-        p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
+        p.face_max_gain = s.face_gain.unwrap_or(FACE_GAIN);
         p.saturation = s.saturation.unwrap_or(p.saturation);
         let mut d = look.denoise_params();
         d.a_max = s.mctf.unwrap_or(d.a_max);
@@ -334,7 +347,7 @@ impl Settings {
         pipe.set_sharpen_thr(self.sharpen_thr.unwrap_or(1.0));
         pipe.set_net_ema(self.net_ema.unwrap_or(crate::pipeline::SVDLUT_EMA));
         pipe.set_flow_gate(self.flow_gate.unwrap_or(cv_pre::FLOW_GATE_K));
-        pipe.set_light_auto(self.tone_auto);
+        pipe.set_light_auto(self.tone_auto.unwrap_or(Some(TONE_AUTO)));
         pipe.set_net_rates(self.face_every.unwrap_or(crate::face::FACE_EVERY), self.net_every.unwrap_or(1));
         (p, d)
     }
@@ -380,7 +393,10 @@ fn settings_parse_adaptive_keys() {
     let (s, w) = Settings::parse(
         "dn_auto = 1.5\ndn_face = 0.5\ntone_auto = 0.6, 0.9\ntone_auto = 0.9,0.6\ndn_face = 2\ndn_gain = true\n",
     );
-    assert_eq!((s.dn_auto, s.dn_face, s.tone_auto, s.dn_gain), (Some(1.5), Some(0.5), Some((0.6, 0.9)), Some(true)));
+    assert_eq!(
+        (s.dn_auto, s.dn_face, s.tone_auto, s.dn_gain),
+        (Some(1.5), Some(0.5), Some(Some((0.6, 0.9))), Some(true))
+    );
     assert_eq!(w.len(), 2, "{w:?}");
 }
 
@@ -388,4 +404,11 @@ fn settings_parse_adaptive_keys() {
 fn settings_parse_colour_keys() {
     let (s, w) = Settings::parse("contrast = 0.1\ncontrast_local = 0.4\ncontrast_local = 2\nvibrance = 0.3\n");
     assert_eq!((s.contrast, s.contrast_local, s.vibrance, w.len()), (Some(0.1), Some(0.4), Some(0.3), 1));
+}
+
+#[test]
+fn empty_settings_are_b_w7() {
+    let (_, p, _) = Settings::parse("").0.look();
+    assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, 1.0, 0.5, FACE_GAIN));
+    assert_eq!(Settings::parse("tone_auto = off").0.tone_auto, Some(None));
 }

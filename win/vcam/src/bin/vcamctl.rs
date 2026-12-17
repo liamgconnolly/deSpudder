@@ -23,7 +23,7 @@
 //!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
 //!       session and puts the old value back when the session ends.
 //!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
-//!       bright window down and a dark room up, keeping detail and colour. Default 0.5 with --tone-mid (look D). `--tone-mid` keeps the
+//!       bright window down and a dark room up, keeping detail and colour. Default off (B-w7, Liam's pick). `--tone-mid` keeps the
 //!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
 //!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
 //!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
@@ -119,9 +119,9 @@ mod win {
             }
             Some("run") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
@@ -149,9 +149,9 @@ mod win {
             // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
             Some("serve") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
@@ -1260,13 +1260,13 @@ mod win {
                     }
                 }
                 if let Some((d, l)) = &mut self.dn {
-                    l.sigma = s.dn_sigma.unwrap_or(6.0);
+                    l.sigma = s.dn_sigma.unwrap_or(clearvideo::settings::DN_SIGMA);
                     l.reset = s.dn_reset.unwrap_or(3.0);
-                    l.auto = s.dn_auto.unwrap_or(0.0);
+                    l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain == Some(true));
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
                 }
-                self.dn_gain = s.dn_gain == Some(true);
+                self.dn_gain = s.dn_gain != Some(false);
                 self.card_s = s.label_secs.unwrap_or(CARD_S);
                 self.card = s.label.clone().filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
                 // camera controls, set by the capture thread mid-stream (restored when the session ends)

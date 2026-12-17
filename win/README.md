@@ -496,7 +496,7 @@ exposure controls the webcam offers (exposure, backlight compensation, gain, exp
 compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
 webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
 when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
-(with `--enhance`, S in (0, 1]; default 0.5 with `--tone-mid`, look D) adds local tone mapping in front of the post-chain (bench
+(with `--enhance`, S in (0, 1]; default off: B-w7, Liam's pick) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
 and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
@@ -505,23 +505,23 @@ reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; t
 sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
 0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
 `sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
-largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
+largest gain; 1 is off; default 1.1), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
 net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
 threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = off` (DN1 K5, on by default on the NPU: FastDVDnet
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
 `npu` (default), `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 6`
-(its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
+(its noise level in code values; with `dn_auto` the cap; default 8), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
-`dn_auto = 1` (adaptive denoise, default 0 = off: its noise level follows the noise measured in the low band frame to
+`dn_auto = 1` (adaptive denoise, default 1; 0 = off: its noise level follows the noise measured in the low band frame to
 frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
 light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
 `net_level = true` (the colour net keeps the frame's overall brightness: its tables are scaled so a grey ramp comes
-out as bright as it went in, keeping its colour and contrast changes; default false), `net_chroma = 1` (0..1, default 0: how much of the camera's
+out as bright as it went in, keeping its colour and contrast changes; default true), `net_chroma = 1` (0..1, default 1: how much of the camera's
 colour the colour net's output keeps; 1 scales the input's RGB to the net's luma, so the net changes brightness only), `net_chroma_exp = 0.5`
-(0..1, default 1: the kept colour's chroma grows with the net's brightening r as r^exp; 1 keeps chroma per luma, 0
+(0..1, default 0.5: the kept colour's chroma grows with the net's brightening r as r^exp; 1 keeps chroma per luma, 0
 keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.1` / `vibrance = 0.4` (the colour
 step in the fused tone pass, each 0..1, default 0 = off: auto white balance strength (grey-world over near-neutral,
 unclipped pixels, EMA'd over about a second), a filmic S-curve on the luma about mid-grey, and a chroma boost that is
@@ -529,9 +529,9 @@ largest on dull colours and mostly spares skin hues; the S-curve raises face gra
 0.44 x contrast), `contrast_local = 0.3` (0..1, default 0: the S-curve on the tone map's edge-aware base luma instead,
 in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
 `tonemap = 0`), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
-`dn_gain = true` (default false: the denoiser's noise map is raised over the face by the face lift applied after it, in
+`dn_gain = true` (default true: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
-`tone_auto = 0.6,0.9` (default `off`: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
+`tone_auto = 0.6,0.9` (default; `off` turns it off: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
 of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300
 frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detection every N frames, default 2;
 1..8) and `net_every = 2` (T1 K2: the colour net's backbone every N frames, default 1; its tables are reused between),
