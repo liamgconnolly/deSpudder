@@ -532,7 +532,8 @@ backlight compensation 0 unless `cam_backlight` says otherwise. It is the Raspbe
 the gain that brings the mean (face weighted half) to 0.16 linear, bounded so the top 2% of the frame lands between 0.5
 and 0.8, taken in whole stops at once, no smoothing; once found it holds until the wanted gain stays half a stop darker
 or 1.5 stops brighter for 5 s. Levels are against the brightest code seen, since the camera's white can sit under 255.
-`ae_clip = 0.5`: over this share (%) at white it never brightens; `ae_max = -5` the longest exposure (-5 = 31 ms keeps
+`ae_clip = 1`: up to this share (%) at white (a lamp, a specular) may clip and is left out of the highlight bound;
+over it, it never brightens; `ae_max = -5` the longest exposure (-5 = 31 ms keeps
 30 fps); `ae = camera` puts the camera's own AE back). Every control a session changes is saved first to
 `%LOCALAPPDATA%\deSpudder\camera-restore.json` and put back when the session ends (any exit of the capture thread);
 after a crash the next capture session restores it first, or run `vcamctl restore-camera [--device N]`. The

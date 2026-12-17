@@ -19,7 +19,8 @@
 /// The metering's knobs (live settings `ae_clip`, `ae_max`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AeParams {
-    /// The share of the frame (%) allowed at the camera's white: over it, never brighter.
+    /// The share of the frame (%) allowed at the camera's white (lamps, speculars: left out of the highlight bound);
+    /// over it, never brighter.
     pub clip_pct: f32,
     /// The longest and shortest exposure (log2 s); -5 (31 ms) keeps 30 fps.
     pub max: i32,
@@ -28,7 +29,7 @@ pub struct AeParams {
 
 impl Default for AeParams {
     fn default() -> AeParams {
-        AeParams { clip_pct: 0.5, max: -5, min: -12 }
+        AeParams { clip_pct: 1.0, max: -5, min: -12 }
     }
 }
 
@@ -122,7 +123,9 @@ impl Ae {
             }
         }
         // the top 2%'s inter-quantile mean: at least HI_LOWER, at most HI_UPPER
-        let iqm = top_mean(hist, Q_LO, &y);
+        // up to ae_clip % at white (a lamp, a specular) may clip: left out of the highlight bound
+        let allowed = if self.clipped <= self.params.clip_pct { at_white } else { 0 };
+        let iqm = top_mean(hist, Q_LO, allowed, &y);
         gain = gain.max(HI_LOWER / iqm.max(1e-4)).min(HI_UPPER / iqm.max(1e-4));
         if self.clipped > self.params.clip_pct {
             gain = gain.min(0.99); // at white over the limit: never brighter
@@ -156,12 +159,15 @@ impl Ae {
 }
 
 /// The mean of `y` over the samples between quantile `q` and the top (the AGC's inter-quantile mean).
-fn top_mean(hist: &[u32; 256], q: f32, y: &dyn Fn(f32) -> f32) -> f32 {
-    let n = hist.iter().sum::<u32>();
+/// The first `skip` samples from the top are left out (a lamp or a specular highlight allowed to clip).
+fn top_mean(hist: &[u32; 256], q: f32, skip: u32, y: &dyn Fn(f32) -> f32) -> f32 {
+    let n = hist.iter().sum::<u32>().saturating_sub(skip);
     let mut left = (n as f32 * (1.0 - q)).ceil().max(1.0) as u32;
-    let (mut s, mut k) = (0.0, 0u32);
+    let (mut s, mut k, mut skip) = (0.0, 0u32, skip);
     for c in (0..256).rev() {
-        let take = hist[c].min(left);
+        let pass = hist[c].min(skip);
+        skip -= pass;
+        let take = (hist[c] - pass).min(left);
         s += y(c as f32) * take as f32;
         k += take;
         left -= take;
@@ -229,5 +235,15 @@ mod tests {
         assert_eq!(first, -10);
         assert_eq!(run(&mut ae, &hist(30, 0, 30), None, 20), Some(-5));
         assert_eq!(run(&mut ae, &hist(90, 0, 90), None, 300), None);
+    }
+
+    #[test]
+    fn a_dim_room_with_a_small_lamp_still_brightens() {
+        // grey 40 with 0.8% of the frame at white (a lamp): the lamp may clip, the room comes up
+        let mut y = vec![40u8; W * 64];
+        y[..8].fill(255); // 2 of the 256 samples: 0.8%
+        let h = luma_hist(&y, W);
+        let (mut ae, _) = Ae::new(-9, AeParams::default());
+        assert!(run(&mut ae, &h, None, 20).is_some_and(|e| e > -9), "want {}", ae.want);
     }
 }

@@ -179,7 +179,7 @@ fn main() -> Result<()> {
                 px.iter().sum::<f32>() / px.len().max(1) as f32
             });
             a.frame(&clearvideo::ae::luma_hist(&frame[..(WIDTH * HEIGHT) as usize], WIDTH as usize), fmt.full_range, fm);
-            if i % 300 == 299 {
+            if i % 60 == 59 {
                 eprintln!("render: ae at frame {i}: at white {:.2}%, wanted {:+.2} stops", a.clipped, a.want);
             }
         }
