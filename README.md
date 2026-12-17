@@ -82,11 +82,12 @@ licensed for non-commercial research only (see [Licence](#licence-and-credits)).
    instruction if it finds it.
 3. Install the MSI (one administrator prompt). It installs the engine, the virtual camera and the OpenVINO runtime
    into `C:\Program Files\deSpudder`, and adds a task that starts the engine when you sign in.
-4. From an administrator PowerShell in the download folder, put the models in place and start the engine:
+4. From an administrator PowerShell in the download folder, put the models in place and restart the engine (the
+   installer started it before the models were there):
 
    ```powershell
    Expand-Archive -Force deSpudder-models-<version>.zip "$env:ProgramData\deSpudder\models"
-   Start-ScheduledTask deSpudder   # or sign out and back in
+   Stop-ScheduledTask deSpudder; Start-ScheduledTask deSpudder   # or sign out and back in
    ```
 
 5. The "deSpudder probe" camera is then listed in every app. The first start compiles the nets for the NPU, which
@@ -104,6 +105,8 @@ the camera, the task, the program folder and `C:\ProgramData\deSpudder` (with th
   tested only on the Framework Laptop 13 Pro.
 - The camera is listed as "deSpudder probe" (its development name) until a later release renames it.
 - The installed engine has no OpenVINO CPU plugin, so `dn = cpu` does not work in it.
+- An existing `%APPDATA%\deSpudder\settings.txt` (from `vcamctl set` or `preset`) overrides the defaults; delete or
+  rename it to get them.
 - A developer's models folder (`%USERPROFILE%\Projects\deSpudder\models\prepared` with a `manifest.json`, or
   `DESPUDDER_DATA`) takes precedence over the installed models.
 

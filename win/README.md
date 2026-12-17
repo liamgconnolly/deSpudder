@@ -646,7 +646,8 @@ named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`)
 ## Release installer (MSI; R5 step 1, unsigned)
 
 The `release` workflow (`.github/workflows/release.yml`, run on demand or on a change under `win/installer/`) builds
-`deSpudder-0.1.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`). One per-machine MSI, one admin prompt.
+`deSpudder-0.0.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`); a tag `vX.Y.Z[-rc.N]` builds
+`deSpudder-X.Y.Z[-rc.N].msi` (ProductVersion X.Y.Z) and the models zip, and makes a draft GitHub release of both. One per-machine MSI, one admin prompt.
 Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
 
 - `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
@@ -663,8 +664,8 @@ NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shel
 `%LOCALAPPDATA%\deSpudder\cache`.
 
        gh run download <run id> -n msi -D $D\bin\msi; Get-FileHash $D\bin\msi\*.msi   # compare with SHA256.txt
-       msiexec /i $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
-       msiexec /x $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
+       msiexec /i $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
+       msiexec /x $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
 
 Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
 FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes
