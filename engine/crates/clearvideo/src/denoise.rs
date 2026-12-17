@@ -73,8 +73,10 @@ impl LowBand {
 /// code values), for the camera's slowly drifting blotches that a 5-frame window cannot reach. Per low pixel the
 /// state keeps weight w = a exp(-(e / (k sigma))^2) against the new frame, e the 3x3 box mean of the luma change
 /// (the frame's mean change taken out, so lighting moves at once), sigma the MAD estimate of the unboxed change this
-/// frame (the low band's own noise, which the drift is comparable to): drift below k sigma averages away over about
-/// 1 / (1 - a) frames, motion above it passes. The change goes back into the
+/// frame (the low band's own noise, which the drift is comparable to) among pixels of similar luma (16 bins: the
+/// webcam's noise grows in the dark): drift below k sigma averages away over about 1 / (1 - a) frames, motion above it
+/// passes. The gate is the temporal-variance weighting of FilterFusion (arXiv 2610.21505) with the variance from the
+/// frame's noise per luma, not per pixel over time, which motion would inflate (ghosting). The change goes back into the
 /// full frame as `LowBand` does (bilinear, fine detail untouched). No delay.
 pub struct LowRec {
     state: Option<[Vec<f32>; 3]>,
@@ -112,12 +114,20 @@ impl LowRec {
         }
         let d: Vec<f32> = self.low[0].iter().zip(&st[0]).map(|(l, s)| l - s).collect();
         box3(&d, &mut self.e);
-        let mut mag: Vec<f32> = d.iter().map(|v| v.abs()).collect();
-        let mid = mag.len() / 2;
-        let sigma = (1.4826 * *mag.select_nth_unstable_by(mid, f32::total_cmp).1).max(0.25);
-        let thr = 1.0 / (self.k * sigma).powi(2);
+        let mad = |mut v: Vec<f32>| {
+            let mid = v.len() / 2;
+            (1.4826 * *v.select_nth_unstable_by(mid, f32::total_cmp).1).max(0.25)
+        };
+        let bin = |y: f32| (y as usize / 16).min(15);
+        let mut bins: [Vec<f32>; 16] = Default::default();
+        for (&dv, &y) in d.iter().zip(&self.low[0]) {
+            bins[bin(y)].push(dv.abs());
+        }
+        let global = mad(d.iter().map(|v| v.abs()).collect());
+        // a bin with too few pixels for a stable median takes the frame's
+        let thr: [f32; 16] = bins.map(|b| 1.0 / (self.k * if b.len() >= 256 { mad(b) } else { global }).powi(2));
         for i in 0..n {
-            let w = self.a * (-(self.e[i] * self.e[i]) * thr).exp();
+            let w = self.a * (-(self.e[i] * self.e[i]) * thr[bin(self.low[0][i])]).exp();
             for c in 0..3 {
                 let v = self.low[c][i] + w * (st[c][i] - self.low[c][i]);
                 st[c][i] = v;
