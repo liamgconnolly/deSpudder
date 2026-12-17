@@ -1,7 +1,7 @@
 <!--
   deSpudder release installer (WiX v5, per-machine, unsigned for now: R5 K1). Built by .github/workflows/release.yml:
     wix build despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=0.1.N -d Stage=<folder>
-  Stage holds vcamctl.exe, vcamsrc.dll, the OpenVINO runtime, the VC++ runtime, LICENSE, NOTICE, task.xml, msi.ps1.
+  Stage holds vcamctl.exe, vcamsrc.dll, deSpudder.exe (the settings app, win/ui), the OpenVINO runtime, the VC++ runtime, LICENSE, NOTICE, task.xml, msi.ps1.
   Installs what win/vcam/vcam.ps1 installs by hand, plus vcamctl and the logon task. Models are not in the MSI.
   Undo: msiexec /x deSpudder-<version>.msi (or Settings > Apps).
 -->
@@ -35,6 +35,7 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="deSpudder" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="DATAFOLDER" Name="deSpudder">
         <Directory Id="LOGSFOLDER" Name="logs" />
@@ -45,7 +46,16 @@
     <Feature Id="Main">
       <Files Directory="INSTALLFOLDER" Include="$(Stage)\*">
         <Exclude Files="$(Stage)\vcamsrc.dll" />
+        <Exclude Files="$(Stage)\deSpudder.exe" />
       </Files>
+
+      <!-- The settings and preview app, with its Start menu entry (all users). -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="ui" Source="$(Stage)\deSpudder.exe" KeyPath="yes">
+          <Shortcut Id="uiStart" Directory="ProgramMenuFolder" Name="deSpudder" WorkingDirectory="INSTALLFOLDER"
+                    Description="deSpudder settings and preview" />
+        </File>
+      </Component>
 
       <!-- What vcamsrc.dll's DllRegisterServer writes (win/vcam/src/lib.rs; CLSID_VCAM in proto.rs), and on uninstall
            the whole CLSID key goes, as DllUnregisterServer's RegDeleteTree does. -->

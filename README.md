@@ -41,15 +41,16 @@ It sits between the webcam and your apps and shows up as an ordinary camera. Not
 Download the MSI, the models zip and `SHA256SUMS` from the latest
 [release](https://github.com/liamgconnolly/deSpudder/releases) and follow its notes. In short: install the MSI, unzip
 the models into `%ProgramData%\deSpudder\models`, then sign out and back in. Pick the "deSpudder probe" camera in
-your app.
+your app. To upgrade, run the new MSI over the old one.
 
 The installer is unsigned for now, so SmartScreen warns before it runs ("More info", then "Run anyway").
 
 ## Use and tune
 
-The defaults need no tuning. To change the look, edit `%APPDATA%\deSpudder\settings.txt` (`key = value` lines; changes
-apply live) or use `vcamctl set`, `vcamctl preset` and `vcamctl snap`. Every setting is listed in
-[win/README.md](win/README.md).
+Open **deSpudder** from the Start menu to see the picture and change the look: light, colour, denoise and face
+controls, presets, a Raw switch and side-by-side snapshots. The defaults need no tuning. Settings live in
+`%APPDATA%\deSpudder\settings.txt` and apply live; `vcamctl set`, `preset` and `snap` do the same from a terminal.
+Every setting is listed in [win/README.md](win/README.md).
 
 ## How it works
 

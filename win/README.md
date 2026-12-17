@@ -656,7 +656,8 @@ The `release` workflow (`.github/workflows/release.yml`, run on demand or on a c
 `deSpudder-X.Y.Z[-rc.N].msi` (ProductVersion X.Y.Z) and the models zip, and makes a draft GitHub release of both. One per-machine MSI, one admin prompt.
 Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
 
-- `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
+- `C:\Program Files\deSpudder`: vcamctl.exe, deSpudder.exe (the settings app, with an all-users Start menu entry
+  "deSpudder"), vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
   runtime of the pinned wheel (NPU and GPU plugins only; vcamctl loads it from beside itself, so no PATH change), the
   VC++ runtime OpenVINO needs, LICENSE, NOTICE, and the installer's `task.xml` and `msi.ps1`.
 - `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
@@ -673,7 +674,7 @@ NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shel
        msiexec /i $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
        msiexec /x $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
 
-Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
+Uninstall (and an upgrade) stops the installed vcamctl and deSpudder.exe; uninstall also deletes the task, removes a leftover "deSpudder probe" camera, restarts
 FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes
 both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder` (settings) and
 `%LOCALAPPDATA%\deSpudder` (cache, camera-restore.json); delete them by hand. Do not mix with `vcam.ps1`: run
