@@ -395,6 +395,11 @@ impl PostChain {
         self.sharpen.set_amount(look.sharpen_amount);
     }
 
+    /// The sharpen's coring threshold as a multiple of its default (1). A live diagnostic (DN1).
+    pub fn set_sharpen_thr(&mut self, scale: f32) {
+        self.sharpen.set_thr_scale(scale);
+    }
+
     pub fn look(&self) -> &LookParams {
         &self.look
     }

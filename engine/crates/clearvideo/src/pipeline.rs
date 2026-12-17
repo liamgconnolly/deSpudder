@@ -227,6 +227,13 @@ impl Pipeline {
         }
     }
 
+    /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1). A live diagnostic (DN1).
+    pub fn set_sharpen_thr(&mut self, scale: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.post.set_sharpen_thr(scale);
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();

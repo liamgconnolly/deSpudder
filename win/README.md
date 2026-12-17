@@ -508,7 +508,8 @@ sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clippe
 largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
-net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `bypass = true`
+net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
+threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
 returns to its default (tonemap and tone_mid keep their last value).

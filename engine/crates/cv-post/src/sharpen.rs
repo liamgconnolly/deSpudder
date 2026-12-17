@@ -47,6 +47,9 @@ pub struct Sharpen {
     toe: Buffer,
     /// Unsharp amount (push constant; `set_amount`).
     amount: f32,
+    /// The coring threshold's multiple of 1.5 sigma (1 by default; DN1: the gains after the pre-chain lift the noise
+    /// above the pre-chain's sigma).
+    thr_scale: f32,
     w: u32,
     h: u32,
 }
@@ -108,6 +111,7 @@ impl Sharpen {
             out: gpu.image(w, h, Fmt::Rgba16f)?,
             toe: gpu.buffer(8, Mem::Upload)?,
             amount: LookParams::default().sharpen_amount,
+            thr_scale: 1.0,
             w,
             h,
         })
@@ -135,6 +139,11 @@ impl Sharpen {
         self.amount = amount;
     }
 
+    /// The coring threshold as a multiple of the default 1.5 sigma (1 by default): detail below it is not sharpened.
+    pub fn set_thr_scale(&mut self, scale: f32) {
+        self.thr_scale = scale;
+    }
+
     /// The toe for the `b`, `b_eff` in `toe` (toe.glsl `ToeState`) and the sharpen of `input` into `out`'s buffer, or
     /// the image `output` with None; with `composite`, composited over the background. `out` must be of this size
     /// (`check_out`).
@@ -148,7 +157,7 @@ impl Sharpen {
         out: Option<&'a PackOut<'_>>,
         composite: Option<&Composite<'a>>,
     ) {
-        let thr = (1.5 * sigma as f64).max(1e-3) as f32;
+        let thr = (1.5 * self.thr_scale as f64 * sigma as f64).max(1e-3) as f32;
         let mut push = [0u32; PUSH_WORDS + COMPOSITE_WORDS];
         push[..4].copy_from_slice(&[self.w, self.h, thr.to_bits(), self.amount.to_bits()]);
         for (p, k) in push[4..].iter_mut().zip(self.taps) {
