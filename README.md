@@ -77,13 +77,15 @@ the colour net's weights are licensed for non-commercial research only (see [Lic
    check each against the `SHA256.txt` beside it.
 2. Install the MSI (one administrator prompt). It installs the engine, the virtual camera and the OpenVINO runtime
    into `C:\Program Files\deSpudder`, and adds a task that starts the engine when you sign in.
-3. From an administrator PowerShell, extract the models into place:
+3. Unzip the downloaded `models` artifact: it holds `models.zip` with its `SHA256.txt`. From an administrator
+   PowerShell in that folder, extract `models.zip` into place:
 
    ```powershell
-   Expand-Archive models.zip "$env:ProgramData\deSpudder\models"
+   Expand-Archive -Force models.zip "$env:ProgramData\deSpudder\models"
+   Start-ScheduledTask deSpudder   # or sign out and back in
    ```
 
-4. Sign out and back in (or restart). The "deSpudder" camera is then listed in every app.
+4. The "deSpudder probe" camera is then listed in every app.
 
 To uninstall, use **Settings > Apps > Installed apps** or `msiexec /x` with the MSI. This stops the engine, removes
 the camera, the task, the program folder and `C:\ProgramData\deSpudder`. Your own settings in
@@ -94,7 +96,7 @@ Control switched on may refuse it. It needs Windows 11 and up-to-date Intel NPU 
 
 ## Using it
 
-1. In your video-call app, choose the deSpudder camera instead of the built-in one.
+1. In your video-call app, choose the "deSpudder probe" camera instead of the built-in one.
 2. That is all. The webcam and the NPU only work while an app is using the camera, so it costs almost nothing when
    the camera is off.
 
