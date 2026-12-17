@@ -72,7 +72,7 @@ impl LowBand {
 /// DN1 K6: a long-window recursive filter of the frame's low band (4x4 luma, 2x2 chroma box means at 480x270, in
 /// code values), for the camera's slowly drifting blotches that a 5-frame window cannot reach. Per low pixel the
 /// state keeps weight w = a exp(-(e / (k sigma))^2) against the new frame, e the 3x3 box mean of the luma change
-/// (the frame's mean change taken out, so lighting moves at once), sigma the MAD estimate of the unboxed change this
+/// (as local RMS: the 3x3 box mean of its square; the frame's mean change taken out, so lighting moves at once), sigma the MAD estimate of the unboxed change this
 /// frame (the low band's own noise, which the drift is comparable to) among pixels of similar luma (16 bins: the
 /// webcam's noise grows in the dark): drift below k sigma averages away over about 1 / (1 - a) frames, motion above it
 /// passes. The gate is the temporal-variance weighting of FilterFusion (arXiv 2610.21505) with the variance from the
@@ -113,7 +113,9 @@ impl LowRec {
             st[c].iter_mut().for_each(|v| *v += m[c]);
         }
         let d: Vec<f32> = self.low[0].iter().zip(&st[0]).map(|(l, s)| l - s).collect();
-        box3(&d, &mut self.e);
+        // local RMS, not a boxed signed change: a moving edge's +/- pair cancels in a box mean and was kept (ghosts)
+        let d2: Vec<f32> = d.iter().map(|v| v * v).collect();
+        box3(&d2, &mut self.e);
         let mad = |mut v: Vec<f32>| {
             let mid = v.len() / 2;
             (1.4826 * *v.select_nth_unstable_by(mid, f32::total_cmp).1).max(0.25)
@@ -124,10 +126,11 @@ impl LowRec {
             bins[bin(y)].push(dv.abs());
         }
         let global = mad(d.iter().map(|v| v.abs()).collect());
-        // a bin with too few pixels for a stable median takes the frame's
-        let thr: [f32; 16] = bins.map(|b| 1.0 / (self.k * if b.len() >= 256 { mad(b) } else { global }).powi(2));
+        // a bin under 1% of the frame takes the frame's sigma; at most 3x the frame's, since a bin that is mostly one
+        // moving object would otherwise read its motion as noise and keep it (ghosts)
+        let thr: [f32; 16] = bins.map(|b| 1.0 / (self.k * if b.len() >= n / 100 { mad(b).min(3.0 * global) } else { global }).powi(2));
         for i in 0..n {
-            let w = self.a * (-(self.e[i] * self.e[i]) * thr[bin(self.low[0][i])]).exp();
+            let w = self.a * (-self.e[i] * thr[bin(self.low[0][i])]).exp();
             for c in 0..3 {
                 let v = self.low[c][i] + w * (st[c][i] - self.low[c][i]);
                 st[c][i] = v;
@@ -343,11 +346,26 @@ mod tests {
                 amp = amp.max(blob_mean(&f).abs());
             }
         }
-        assert!(amp < 1.8, "blotch amplitude {amp} (was 3)"); // 1.63 at a 0.95, k 3
+        assert!(amp < 2.0, "blotch amplitude {amp} (was 3)"); // 1.85 at a 0.95, k 3
         // a large step (motion) passes at once
         fill(&mut f, 60);
         rec.process(&mut f).unwrap();
         assert!((blob_mean(&f) - 60.0).abs() < 3.0, "{}", blob_mean(&f));
+        // a thin bright bar (one low pixel) stepping one low pixel a frame leaves no ghost behind it
+        let mut edge = LowRec::new(0.95, 3.0);
+        for t in 0..20 {
+            let mut e = frame(60, 128, 128);
+            for y in 0..H {
+                e[y * W + 400 + 4 * t..y * W + 404 + 4 * t].fill(200);
+            }
+            edge.process(&mut e).unwrap();
+            if t > 2 {
+                let behind = e[500 * W + 400 + 4 * t - 3] as i32;
+                assert!((behind - 60).abs() <= 8, "frame {t}: {behind} behind the bar (60)");
+                let on = e[500 * W + 401 + 4 * t] as i32;
+                assert!((on - 200).abs() <= 8, "frame {t}: {on} on the bar (200)");
+            }
+        }
         // a uniform lighting change passes at once
         let mut g = frame(150, 128, 128);
         rec.process(&mut g).unwrap();
