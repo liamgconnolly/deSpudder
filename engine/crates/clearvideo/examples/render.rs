@@ -83,7 +83,7 @@ fn main() -> Result<()> {
             let mut l = clearvideo::denoise::LowBand::open_default(d)?;
             l.sigma = settings.dn_sigma.unwrap_or(8.0);
             l.reset = settings.dn_reset.unwrap_or(3.0);
-            eprintln!("render: denoiser on {d}, sigma {}, reset {} (the output lags the input by 2 frames)", l.sigma, l.reset);
+            eprintln!("render: denoiser on {d}, sigma {}, reset {} (the output lags the input by 3 frames)", l.sigma, l.reset);
             Some(l)
         }
     };

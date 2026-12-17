@@ -511,7 +511,7 @@ gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to 
 net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
 threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = npu` (DN1 K5: FastDVDnet
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
-`npu`, `gpu`, `cpu` or `off`; the video lags two frames more; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
+`npu`, `gpu`, `cpu` or `off`; the video lags three frames more; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
 (its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn = vebox` with `dn_level = N` (the GPU media engine's own motion-adaptive noise
 reduction, fixed-function, on the driver's scale; `vcamctl vebox IN.nv12 OUT.nv12 --level N` runs a take through it for

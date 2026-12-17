@@ -32,7 +32,7 @@ pub struct Settings {
     pub sharpen_thr: Option<f32>,
     /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu", "gpu" or "cpu"; "off" or unset:
     /// none; "vebox": the GPU media engine's noise reduction instead (vcamctl only, Windows). The caller owns it
-    /// (FastDVDnet delays the frames by two).
+    /// (FastDVDnet delays the frames by three).
     pub dn: Option<String>,
     /// Its noise map, the noise SD in 8-bit code values (default 8).
     pub dn_sigma: Option<f32>,

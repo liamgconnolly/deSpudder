@@ -1,14 +1,15 @@
 //! DN1 K5, the CPU side of the low-band video denoiser ([`cv_npu::VideoDenoiser`], FastDVDnet at 480x272): the
 //! frame's low band (4x4 luma, 2x2 chroma box means, as RGB in [0, 1]) goes to the net, and the net's change to it,
 //! back in Y'CbCr, is upsampled bilinearly and added to the full-resolution NV12. Fine detail is never touched: only
-//! what the 480x270 copy holds changes. The net's result is two frames old, so the frames are delayed by two to match.
+//! what the 480x270 copy holds changes. The net's result is two frames old and it runs a frame behind on its own thread, so the frames are delayed by three.
 //! The webcam's NV12 frames go in before the engine's input pass, so nothing downstream changes.
 //!
-//! shortcut: CPU box means, conversion and bilinear add (about 3 M pixel ops a frame); move to a GPU pass beside
+//! shortcut: CPU box means, conversion and a 4-thread bilinear add (about 6 ms a frame); move to a GPU pass beside
 //! `Nv12In` once the denoiser earns its place.
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::mpsc;
 
 use anyhow::{Result, ensure};
 use cv_gpu::Nv12Format;
@@ -21,9 +22,15 @@ const H: usize = HEIGHT as usize;
 /// The low band's real rows (270): the net's 272 repeat the last.
 const LH: usize = H / 4;
 
+/// The net's answer for one pushed frame: (its input, the denoised) of the frame two before, once it is full.
+type NetOut = Result<Option<(Vec<f32>, Vec<f32>)>>;
+
 pub struct LowBand {
-    net: VideoDenoiser,
-    /// The last three full frames and their times.
+    /// The net runs on its own thread, one frame behind: (low band, sigma, restart first) in, its answer out.
+    tx: mpsc::SyncSender<(Vec<f32>, f32, bool)>,
+    rx: mpsc::Receiver<NetOut>,
+    pending: bool,
+    /// The last four full frames and their times.
     frames: VecDeque<(i64, Vec<u8>)>,
     low: Vec<f32>,
     prev: Vec<f32>,
@@ -37,7 +44,33 @@ pub struct LowBand {
 
 impl LowBand {
     pub fn open(models_dir: &Path, device: &str) -> Result<LowBand> {
-        Ok(LowBand { net: VideoDenoiser::open(models_dir, device)?, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0 })
+        let (tx, wrx) = mpsc::sync_channel::<(Vec<f32>, f32, bool)>(1);
+        let (wtx, rx) = mpsc::sync_channel::<NetOut>(1);
+        let (dir, device) = (models_dir.to_path_buf(), device.to_string());
+        // opened on its thread, so the OpenVINO objects never cross threads
+        std::thread::Builder::new().name("dn-net".into()).spawn(move || {
+            let mut net = match VideoDenoiser::open(&dir, &device) {
+                Ok(n) => {
+                    let _ = wtx.send(Ok(None));
+                    n
+                }
+                Err(e) => {
+                    let _ = wtx.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok((low, sigma, restart)) = wrx.recv() {
+                if restart {
+                    net.reset();
+                }
+                let out = net.push(&low, sigma).map(|o| o.map(|(i, d)| (i.to_vec(), d.to_vec())));
+                if wtx.send(out).is_err() {
+                    return;
+                }
+            }
+        })?;
+        rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
+        Ok(LowBand { tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0 })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -46,26 +79,28 @@ impl LowBand {
         LowBand::open(prepared.parent().unwrap_or(&prepared), device)
     }
 
-    /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame two before it, its low band denoised, and
-    /// returns that frame's time; while the history fills, the oldest frame kept, unchanged.
+    /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame three before it, its low band denoised, and
+    /// returns that frame's time; while the history fills, the oldest frame kept, unchanged. The net works on this
+    /// frame while the caller goes on: its answer is taken at the next call (hence three frames, not two).
     pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<i64> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         low_rgb(nv12, fmt, &mut self.low);
-        // a light or scene change: the net's 5-frame window would blend across it (ghosts), so it starts again and
-        // the next frames pass unfiltered while it refills
-        if self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset) {
-            self.net.reset();
-            self.resets += 1;
-        }
+        // a light change: the net's 5-frame window would blend across it (ghosts), so it starts again and the next
+        // frames pass unfiltered while it refills
+        let restart = self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
+        self.resets += restart as u32;
         self.prev.clone_from(&self.low);
-        let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
+        let mut slot = if self.frames.len() == 4 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
         slot.copy_from_slice(nv12);
         self.frames.push_back((time, slot));
-        let done = self.net.push(&self.low, self.sigma / 255.0)?;
+        // the answer for the last frame pushed (t-1): the denoised t-3, which is frames[0] once four are kept
+        let done = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { None };
+        self.tx.send((self.low.clone(), self.sigma / 255.0, restart)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
+        self.pending = true;
         // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
         nv12.copy_from_slice(&self.frames[0].1);
         if let Some((inp, den)) = done {
-            add_delta(nv12, fmt, inp, den);
+            add_delta(nv12, fmt, &inp, &den);
         }
         Ok(self.frames[0].0)
     }
@@ -73,11 +108,6 @@ impl LowBand {
     /// The frame the last `process` handed on, as it came in (for a side-by-side with matching frames).
     pub fn raw(&self) -> Option<&[u8]> {
         self.frames.front().map(|f| f.1.as_slice())
-    }
-
-    pub fn reset(&mut self) {
-        self.net.reset();
-        self.frames.clear();
     }
 }
 
@@ -261,7 +291,10 @@ fn add_delta(nv12: &mut [u8], fmt: Nv12Format, inp: &[f32], den: &[f32]) {
         dv[i] = (r - y) / (2.0 * (1.0 - kr)) * cs;
     }
     for plane in [&mut dy, &mut du, &mut dv] {
-        let m = *plane.clone().select_nth_unstable_by(n / 2, f32::total_cmp).1;
+        // every 7th value: plenty for a median, a seventh of the cost
+        let mut v: Vec<f32> = plane.iter().step_by(7).copied().collect();
+        let mid = v.len() / 2;
+        let m = *v.select_nth_unstable_by(mid, f32::total_cmp).1;
         plane.iter_mut().for_each(|v| *v -= m);
     }
     let (luma, uv) = nv12.split_at_mut(W * H);
@@ -283,16 +316,28 @@ fn up_add(plane: &[f32], f: usize, ow: usize, oh: usize, step: usize, dst: &mut 
             .collect()
     };
     let (tx, ty) = (taps(ow, DN_W), taps(oh, LH));
-    let wide: Vec<f32> = (0..LH)
-        .flat_map(|r| tx.iter().map(move |&(x0, x1, a)| plane[r * DN_W + x0] * (1.0 - a) + plane[r * DN_W + x1] * a))
-        .collect();
-    for (y, &(y0, y1, a)) in ty.iter().enumerate() {
-        let (r0, r1) = (&wide[y0 * ow..(y0 + 1) * ow], &wide[y1 * ow..(y1 + 1) * ow]);
-        // `as u8` saturates, so + 0.5 then truncation rounds and clamps in one
-        for ((v, &a0), &a1) in dst[y * W..].iter_mut().step_by(step).zip(r0).zip(r1) {
-            *v = (*v as f32 + a0 + (a1 - a0) * a + 0.5) as u8;
+    // four bands of rows on their own threads; each widens only the low rows it reads
+    let rows = oh.div_ceil(4);
+    std::thread::scope(|sc| {
+        for (k, band) in dst.chunks_mut(rows * W).enumerate() {
+            let (tx, ty) = (&tx, &ty);
+            sc.spawn(move || {
+                let ys = &ty[k * rows..((k + 1) * rows).min(oh)];
+                let lo = ys[0].0;
+                let hi = ys.last().unwrap().1;
+                let wide: Vec<f32> = (lo..=hi)
+                    .flat_map(|r| tx.iter().map(move |&(x0, x1, a)| plane[r * DN_W + x0] * (1.0 - a) + plane[r * DN_W + x1] * a))
+                    .collect();
+                for (row, &(y0, y1, a)) in band.chunks_mut(W).zip(ys) {
+                    let (r0, r1) = (&wide[(y0 - lo) * ow..(y0 - lo + 1) * ow], &wide[(y1 - lo) * ow..(y1 - lo + 1) * ow]);
+                    // `as u8` saturates, so + 0.5 then truncation rounds and clamps in one
+                    for ((v, &a0), &a1) in row.iter_mut().step_by(step).zip(r0).zip(r1) {
+                        *v = (*v as f32 + a0 + (a1 - a0) * a + 0.5) as u8;
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 #[cfg(test)]
