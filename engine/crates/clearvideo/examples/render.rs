@@ -132,7 +132,7 @@ fn main() -> Result<()> {
     let t = std::time::Instant::now();
     let mut i = 0usize;
     // [face or box, frame][input, output]: (grain, blotch) per frame pair; the previous luma, input and output
-    let mut noise: [[Vec<(f64, f64)>; 2]; 2] = Default::default();
+    let mut noise: [[Vec<(f64, f64, f64)>; 2]; 2] = Default::default();
     let mut prev: [Option<Vec<u8>>; 2] = [None, None];
     while i < frames {
         match src.read_exact(&mut frame) {
@@ -175,31 +175,35 @@ fn main() -> Result<()> {
     }
     eprintln!("render: {i} frames from {start} in {:.1} s ({fmt:?}, tonemap {tonemap})", t.elapsed().as_secs_f64());
     for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
-        let mean = |v: &[(f64, f64)], f: fn(&(f64, f64)) -> f64| v.iter().map(f).sum::<f64>() / v.len().max(1) as f64;
+        type N = (f64, f64, f64);
+        let mean = |v: &[N], f: fn(&N) -> f64| v.iter().map(f).sum::<f64>() / v.len().max(1) as f64;
         let [a, b] = &noise[j];
         println!(
-            "noise {name}: grain in {:.2} out {:.2}, blotch in {:.2} out {:.2} ({} pairs)",
+            "noise {name}: grain in {:.2} out {:.2}, blotch in {:.2} out {:.2}, mean luma in {:.1} out {:.1} ({} pairs)",
             mean(a, |x| x.0),
             mean(b, |x| x.0),
             mean(a, |x| x.1),
             mean(b, |x| x.1),
+            mean(a, |x| x.2),
+            mean(b, |x| x.2),
             b.len()
         );
     }
     Ok(())
 }
 
-/// Over box [x, y, w, h] of two luma planes (row pitch `pitch`): the SD of their difference, and the SD of its 32x32
-/// block means (whole blocks only; the box's own when it is smaller).
-fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> (f64, f64) {
+/// Over box [x, y, w, h] of two luma planes (row pitch `pitch`): the SD of their difference, the SD of its 32x32
+/// block means (whole blocks only; the box's own when it is smaller), and the mean of `b`.
+fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> (f64, f64, f64) {
     let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
     let (sx, sy) = (w.min(32), h.min(32));
-    let (mut s, mut s2, mut blocks) = (0.0, 0.0, vec![0.0; bw * bh]);
+    let (mut s, mut s2, mut sum, mut blocks) = (0.0, 0.0, 0.0, vec![0.0; bw * bh]);
     for r in 0..h {
         for c in 0..w {
             let d = b[(y + r) * pitch + x + c] as f64 - a[(y + r) * pitch + x + c] as f64;
             s += d;
             s2 += d * d;
+            sum += b[(y + r) * pitch + x + c] as f64;
             if r / sy < bh && c / sx < bw {
                 blocks[r / sy * bw + c / sx] += d / (sx * sy) as f64;
             }
@@ -207,7 +211,7 @@ fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) ->
     }
     let sd = |s: f64, s2: f64, n: f64| (s2 / n - (s / n).powi(2)).max(0.0).sqrt();
     let (bs, bs2) = blocks.iter().fold((0.0, 0.0), |(s, s2), v| (s + v, s2 + v * v));
-    (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64))
+    (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64), sum / (w * h) as f64)
 }
 
 #[test]
@@ -215,13 +219,13 @@ fn temporal_noise_splits_grain_and_blotch() {
     let (w, h) = (128, 64);
     let a = vec![100u8; w * h];
     // a flat +4 shift: no spread at all
-    assert_eq!(temporal_noise(&a, &vec![104u8; w * h], w, [0, 0, w, h]), (0.0, 0.0));
+    assert_eq!(temporal_noise(&a, &vec![104u8; w * h], w, [0, 0, w, h]), (0.0, 0.0, 104.0));
     // checkerboard +-4: grain 4, the block means cancel
     let b: Vec<u8> = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { 104 } else { 96 }).collect();
-    let (g, l) = temporal_noise(&a, &b, w, [0, 0, w, h]);
+    let (g, l, _) = temporal_noise(&a, &b, w, [0, 0, w, h]);
     assert!((g - 4.0).abs() < 1e-9 && l < 1e-9, "{g} {l}");
     // the left half +8: half the blocks move, grain and blotch both 4
     let c: Vec<u8> = (0..w * h).map(|i| if i % w < 64 { 108 } else { 100 }).collect();
-    let (g, l) = temporal_noise(&a, &c, w, [0, 0, w, h]);
+    let (g, l, _) = temporal_noise(&a, &c, w, [0, 0, w, h]);
     assert!((g - 4.0).abs() < 1e-9 && (l - 4.0).abs() < 1e-9, "{g} {l}");
 }
