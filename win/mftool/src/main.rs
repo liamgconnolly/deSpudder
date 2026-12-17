@@ -799,8 +799,9 @@ mod win {
                     let rois = u(o + 4);
                     print!(" | control {:#x} ROIs {rois} result {:#x}", u(o), u(o + 8));
                     o += 16;
+                    // each ROI: ROI_INFO (32 B) + the control's u64 reserved
                     for _ in 0..rois.min(8) {
-                        if b.len() < o + 32 {
+                        if b.len() < o + 40 {
                             break;
                         }
                         let r = |k: usize| u(o + 4 * k) as i32 as f64 / 2f64.powi(31);
@@ -808,7 +809,7 @@ mod win {
                             " [rect {:.3},{:.3}..{:.3},{:.3} flags {:#x} weight {} type {}]",
                             r(0), r(1), r(2), r(3), q(o + 16), u(o + 24) as i32, u(o + 28)
                         );
-                        o += 32;
+                        o += 40;
                     }
                 }
             }

@@ -76,7 +76,8 @@ mod win {
     };
     use windows::Win32::Media::KernelStreaming::{
         IKsControl, KSIDENTIFIER_0_0, KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
-        KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION, KSPROPERTY_CAMERACONTROL_S, KSPROPERTY_TYPE_GET,
+        KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE, KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION,
+        KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL, KSPROPERTY_CAMERACONTROL_S, KSPROPERTY_TYPE_GET,
         KSPROPERTY_TYPE_SET, PROPSETID_VIDCAP_CAMERACONTROL,
     };
     use windows::Win32::System::Com::*;
@@ -967,6 +968,25 @@ mod win {
 
     #[cfg(test)]
     #[test]
+    fn roi_offset_finds_the_exposure_entry() {
+        // the webcam's layout (DMFT off): header, a focus entry (0xD) with one ROI, then the exposure entry (0xC)
+        let mut b = vec![0u8; 16 + 2 * 56];
+        let mut put = |o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 128);
+        put(4, 2);
+        put(16, 0xD);
+        put(20, 1);
+        put(72, 0xC);
+        put(76, 1);
+        put(88, 0x1234);
+        assert_eq!(roi_offset(&b, 0xC), Some(88));
+        assert_eq!(roi_offset(&b, 0xD), Some(32));
+        assert_eq!(roi_offset(&b, 0xB), None);
+        assert_eq!(roi_offset(&b[..80], 0xC), None);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn luma_stats_counts_clip_and_face_core() {
         let (w, h) = (W as usize, H as usize);
         let mut y = vec![100u8; w * h];
@@ -1112,6 +1132,9 @@ mod win {
                 }
                 if let Some(f) = s.cam_face_detect {
                     CAM_FACE_DETECT.store(f, Ordering::Relaxed);
+                }
+                if s.cam_roi.is_some() {
+                    *CAM_ROI.lock().unwrap_or_else(|p| p.into_inner()) = s.cam_roi;
                 }
                 // AE1: off puts the camera's own exposure and backlight compensation back
                 self.ae_want = s.ae().map(|p| (p, s.cam_backlight.unwrap_or(0)));
@@ -1401,6 +1424,8 @@ mod win {
     /// AE2: exposure priority (`cam_exposure_priority`) and the camera's face detection flags (`cam_face_detect`).
     static CAM_EXP_PRIORITY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
     static CAM_FACE_DETECT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    /// AE2: a pending exposure ROI request (`cam_roi`, fractions x0, y0, x1, y1).
+    static CAM_ROI: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
     /// The webcam's exposure now (log2 s; `CAM_NONE`: unknown), a request to put every changed control back, and
     /// the capture session's count (the engine's AE starts again in a new session).
     static CAM_EXPOSURE_NOW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
@@ -1536,6 +1561,9 @@ mod win {
                             cam.set(kind, prop, want);
                         }
                     }
+                    if let Some(r) = CAM_ROI.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        cam.set_roi(r);
+                    }
                     let (mut f, mut t) = (0u32, 0i64);
                     let mut sample = None;
                     reader.ReadSample(stream, 0, None, Some(&mut f), Some(&mut t), Some(&mut sample)).map_err(|e| format!("ReadSample: {e}"))?;
@@ -1596,9 +1624,10 @@ mod win {
     const CAMERA: i32 = 1; // IAMCameraControl
     const KS_PRIO: i32 = 2; // exposure priority over IKsControl (no IAMCameraControl entry)
     const EXT_FLAGS: i32 = 3; // an extended control's flags (IMFExtendedCameraController); value = flags
+    const EXT_ROI: i32 = 4; // the exposure ROI's rect; property = coordinate 0..3 (x0, y0, x1, y1), value Q31
 
     fn kind_name(kind: i32) -> &'static str {
-        ["procamp", "camera", "ks", "extended"].get(kind as usize).copied().unwrap_or("?")
+        ["procamp", "camera", "ks", "extended", "exposure roi"].get(kind as usize).copied().unwrap_or("?")
     }
 
     /// Exposure priority over IKsControl: (value, flags) get, or set.
@@ -1653,6 +1682,7 @@ mod win {
                     PROCAMP => self.vp.as_ref()?.Get(prop, &mut v, &mut f).ok()?,
                     KS_PRIO => return ks_prio(self.ks.as_ref()?, None).ok().map(|(v, f)| (v, f as i32)),
                     EXT_FLAGS => return Some((self.ext_control(prop)?.GetFlags() as i32, 0)),
+                    EXT_ROI => return self.roi().map(|r| (r[prop as usize & 3], 0)),
                     _ => return None,
                 }
             }
@@ -1674,6 +1704,50 @@ mod win {
                 }
             };
             r.map_err(|e| e.to_string())
+        }
+
+        /// The exposure ROI's rect (Q31 fractions x0, y0, x1, y1): RoiIspControl's payload is a header {size, count,
+        /// u64} then per control {id, ROI count, result, reserved} and its ROIs (ROI_INFO {rect, u64 flags, weight,
+        /// type} + u64 reserved: 40 B). With `set`, writes that rect and commits.
+        fn roi_io(&self, set: Option<[i32; 4]>) -> std::result::Result<[i32; 4], String> {
+            let c = self.ext_control(KSPROPERTY_CAMERACONTROL_EXTENDED_ROI_ISPCONTROL.0).ok_or("no RoiIspControl on this source")?;
+            let (mut ptr, mut len) = (core::ptr::null_mut(), 0u32);
+            unsafe { c.LockPayload(&mut ptr, &mut len) }.map_err(|e| format!("RoiIspControl payload: {e}"))?;
+            let b = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
+            let found = roi_offset(b, KSPROPERTY_CAMERACONTROL_EXTENDED_EXPOSUREMODE.0 as u32);
+            let r = found.map(|o| core::array::from_fn(|k| i32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap())));
+            if let (Some(o), Some(want)) = (found, set) {
+                for (k, v) in want.iter().enumerate() {
+                    b[o + 4 * k..o + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let _ = unsafe { c.UnlockPayload() };
+            let r = r.ok_or("no exposure ROI in RoiIspControl")?;
+            if set.is_some() {
+                unsafe { c.CommitSettings() }.map_err(|e| format!("RoiIspControl commit: {e}"))?;
+            }
+            Ok(r)
+        }
+
+        fn roi(&self) -> Option<[i32; 4]> {
+            self.roi_io(None).ok()
+        }
+
+        /// Sets the exposure ROI to fractions `[x0, y0, x1, y1]`, first saving its rect before.
+        fn set_roi(&mut self, f: [f32; 4]) {
+            let Some(r) = self.roi() else {
+                eprintln!("webcam: exposure roi not available on this source");
+                return;
+            };
+            if !self.old.iter().any(|o| o.0 == EXT_ROI) {
+                self.old.extend((0..4).map(|k| (EXT_ROI, k, r[k as usize], 0)));
+                save_restore(&self.dev, &self.old);
+            }
+            let want = f.map(|x| (x as f64 * 2f64.powi(31)).clamp(0.0, i32::MAX as f64) as i32);
+            match self.roi_io(Some(want)) {
+                Ok(_) => eprintln!("webcam: exposure roi {r:?} -> {want:?} (Q31; {f:?})"),
+                Err(e) => eprintln!("webcam: exposure roi not set to {f:?}: {e}"),
+            }
         }
 
         /// Sets a control to `want` (`CAM_AUTO`: auto mode at its current value; for `EXT_FLAGS`, the flags), first
@@ -1711,7 +1785,22 @@ mod win {
         /// Puts every changed control back (last changed first) and removes the restore file once all went back.
         fn restore(&mut self) {
             let mut failed = vec![];
-            for &(kind, prop, v, f) in self.old.iter().rev() {
+            // the ROI's four coordinates go back in one write
+            let roi: Vec<_> = self.old.iter().copied().filter(|o| o.0 == EXT_ROI).collect();
+            if let Some(mut r) = (!roi.is_empty()).then(|| self.roi()).flatten() {
+                roi.iter().for_each(|&(_, k, v, _)| r[k as usize & 3] = v);
+                match self.roi_io(Some(r)) {
+                    Ok(_) => eprintln!("webcam: exposure roi restored to {r:?}"),
+                    Err(e) => {
+                        eprintln!("webcam: exposure roi NOT restored to {r:?} ({e}): kept in the restore file");
+                        failed.extend(roi.iter().rev());
+                    }
+                }
+            } else if !roi.is_empty() {
+                eprintln!("webcam: exposure roi NOT restored (control not available): kept in the restore file");
+                failed.extend(roi.iter().rev());
+            }
+            for &(kind, prop, v, f) in self.old.iter().rev().filter(|o| o.0 != EXT_ROI) {
                 match self.put(kind, prop, v, f) {
                     Ok(()) => eprintln!("webcam: {} control {prop} restored to {v} (flags {f})", kind_name(kind)),
                     Err(e) => {
@@ -1738,6 +1827,20 @@ mod win {
                 self.restore();
             }
         }
+    }
+
+    /// The byte offset of control `id`'s first ROI rect in a RoiIspControl payload (see `CamControls::roi_io`).
+    fn roi_offset(b: &[u8], id: u32) -> Option<usize> {
+        let u = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+        let mut o = 16;
+        for _ in 0..u(4)?.min(8) {
+            let (cid, rois) = (u(o)?, u(o + 4)? as usize);
+            if cid == id && rois >= 1 && b.len() >= o + 16 + 16 {
+                return Some(o + 16);
+            }
+            o += 16 + 40 * rois.min(8);
+        }
+        None
     }
 
     /// `%LOCALAPPDATA%\deSpudder\camera-restore.json`: the webcam controls a session changed and their values before.

@@ -55,4 +55,7 @@ None of these ships weights we could drop in. A learned AE here means training o
 4. **A bar to beat.** Compare against the libcamera-logic AE on the same takes: time to settle, number of changes per
    minute (none in steady light), highlight clipping, and face exposure. Liam judges by eye.
 
-Until point 1 is solved, the classic AE plus the camera's own gain is the lighter and safer design.
+Until point 1 is solved, the classic AE plus the camera's own gain is the lighter and safer design. Bypassing the
+Realtek DMFT did not solve it: with the DMFT off, manual exposure still drops the hidden gain (at -4: mean 82 in auto,
+20 in manual), so that gain is the camera firmware's own. Lee et al. becomes the first thing to try once a gain
+control we can set is found.

@@ -74,6 +74,9 @@ pub struct Settings {
     /// camera's face detection flags (0: off, so its AE stops metering on the face; the webcam ships 3).
     pub cam_exposure_priority: Option<i32>,
     pub cam_face_detect: Option<i32>,
+    /// AE2: the camera's exposure region of interest as fractions `[x0, y0, x1, y1]` ("frame" = the whole frame);
+    /// unset leaves the camera's own (its face box while the Realtek DMFT runs).
+    pub cam_roi: Option<[f32; 4]>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -192,6 +195,19 @@ impl Settings {
                     }
                     _ => warn.push(format!("line {}: {k} takes 0..3, got {v}", n + 1)),
                 },
+                "cam_roi" => {
+                    let r: Vec<f32> = if v == "frame" {
+                        vec![0.0, 0.0, 1.0, 1.0]
+                    } else {
+                        v.split(',').filter_map(|t| t.trim().parse().ok()).collect()
+                    };
+                    match r[..] {
+                        [x0, y0, x1, y1] if 0.0 <= x0 && x0 < x1 && x1 <= 1.0 && 0.0 <= y0 && y0 < y1 && y1 <= 1.0 => {
+                            s.cam_roi = Some([x0, y0, x1, y1])
+                        }
+                        _ => warn.push(format!("line {}: cam_roi takes frame or x0,y0,x1,y1 in 0..1, got {v}", n + 1)),
+                    }
+                }
                 "label_secs" => match v.parse::<f32>() {
                     Ok(x) if (0.1..=10.0).contains(&x) => s.label_secs = Some(x),
                     _ => warn.push(format!("line {}: label_secs takes 0.1..10, got {v}", n + 1)),
@@ -322,6 +338,9 @@ fn settings_parse_adaptive_keys() {
     let (a, w) = Settings::parse("ae = engine\nae_max = -6\nae_max = -2\n");
     assert_eq!((a.ae().map(|p| (p.max, p.clip_pct)), w.len()), (Some((-6, 1.0)), 1));
     assert_eq!(Settings::parse("ae = camera\n").0.ae(), None);
+    let (r, w) = Settings::parse("cam_roi = frame\ncam_roi = 0.5,0.2,0.4,0.9\n");
+    assert_eq!((r.cam_roi, w.len()), (Some([0.0, 0.0, 1.0, 1.0]), 1));
+    assert_eq!(Settings::parse("cam_roi = 0.1, 0.2, 0.9, 1\n").0.cam_roi, Some([0.1, 0.2, 0.9, 1.0]));
     let (p, w) = Settings::parse("cam_exposure_priority = 0\ncam_face_detect = 0\ncam_face_detect = 9\n");
     assert_eq!((p.cam_exposure_priority, p.cam_face_detect, w.len()), (Some(0), Some(0), 1));
     let (c, w) = Settings::parse("cam_exposure = auto\ncam_backlight = 1\nlabel_secs = 0.5\ncam_backlight = x\n");
