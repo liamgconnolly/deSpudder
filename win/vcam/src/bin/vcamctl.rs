@@ -1369,7 +1369,10 @@ mod win {
             }
             // the raw frame's luma statistics (the clip log's input half), and with AE1 its metering, before any gain
             let face = self.pipe.scalars().and_then(|s| s.face);
-            let raw_stats = luma_stats(&self.frame[..(W * H) as usize], if fmt.full_range { 250 } else { 233 }, face);
+            // every 4th frame for the log (T1 K6: CPU off the frame path); every frame while the engine AE meters
+            let log_stats = self.ms.len() % 4 == 0;
+            let raw_stats = (log_stats || self.ae_want.is_some() || self.ae.is_some())
+                .then(|| luma_stats(&self.frame[..(W * H) as usize], if fmt.full_range { 250 } else { 233 }, face));
             let session = CAM_SESSION.load(Ordering::Relaxed);
             if let Some((p, blc)) = self.ae_want
                 && self.ae.as_ref().is_none_or(|(s, _)| *s != session)
@@ -1384,7 +1387,7 @@ mod win {
                 }
             }
             if let Some((_, a)) = &mut self.ae
-                && let Some(e) = a.frame(&raw_stats.2, fmt.full_range, raw_stats.1)
+                && let Some(e) = a.frame(&raw_stats.as_ref().unwrap().2, fmt.full_range, raw_stats.as_ref().unwrap().1)
             {
                 eprintln!("ae: exposure {e} (change {}, at white {:.2}%, wanted {:+.2} stops)", a.steps, a.clipped, a.want);
                 CAM_EXPOSURE.store(e, Ordering::Relaxed);
@@ -1411,8 +1414,8 @@ mod win {
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
                 // Highlights clip at 250 in full range, 233 in studio (white is 235).
-                let out_stats = luma_stats(&self.out.last()[..(W * H) as usize], 250, face);
-                for (k, (clip, mean, _)) in [raw_stats, out_stats].into_iter().enumerate() {
+                let out_stats = log_stats.then(|| luma_stats(&self.out.last()[..(W * H) as usize], 250, face));
+                for (k, (clip, mean, _)) in [raw_stats.filter(|_| log_stats), out_stats].into_iter().flatten().enumerate() {
                     self.clip[k].push(clip);
                     if let Some(m) = mean {
                         self.face_y[k].push(m);
