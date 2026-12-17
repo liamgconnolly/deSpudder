@@ -1,56 +1,54 @@
-//! AE1: the engine's own auto exposure. The webcam's exposure (IAMCameraControl Exposure, log2 seconds, a factor of 2
-//! a step) is set so the highlights sit just under clipping; the face and shadows are then lifted digitally (tone map,
-//! face lift). Each step is hidden: once the frames show it, the input pass applies the inverse gain and eases it out
-//! over half a second. The caller owns the camera: this only says which exposure it wants.
+//! AE1: the engine's own auto exposure, ported from the Raspberry Pi AGC in libcamera
+//! (src/ipa/rpi/controller/rpi/agc_channel.cpp, BSD-2-Clause, Raspberry Pi Ltd): its logic, not its code.
 //!
-//! The metering is a 256-bin histogram of the raw frame's luma, before any engine gain, which the caller already
-//! builds for its clip statistics (every 4th row and column), and the face core's mean: a few scalar operations a
-//! frame on top. The camera is only written when the step changes.
+//! Like the AGC, the gain wanted is the one that brings the metered mean luma (linear) to a target (0.16, its
+//! default), with the face weighted in, found iteratively since clipped pixels stop getting brighter; then two
+//! histogram constraints on the top 2% of the frame (its "highlight" mode): their inter-quantile mean (linear) at most
+//! 0.8 (upper bound: highlights are not blown) and at least 0.5 (lower bound). Unlike the AGC, the webcam only has
+//! whole stops (IAMCameraControl Exposure, log2 s) and no analogue gain, and Liam wants no smoothing ("quickly find
+//! the right exposure and keep it there"): the gain is turned into whole stops and set at once; once a search lands
+//! it holds, and only a gain over a wide band (half a stop darker, or 1.5 stops brighter) for 5 s searches again.
+//!
+//! The levels are the camera's processed output: a wall clipped at the sensor sits flat at the camera's white, which
+//! may be under 255, so levels are taken against the brightest code seen this session (at least 230), and the
+//! highlight constraint reads a quantile, not a share at one code.
+//!
+//! The metering is the 256-bin raw-frame luma histogram the caller already builds (every 4th row and column) and the
+//! face core's mean: a few scalar operations a frame on top. The camera is only written on a change.
 
-/// The metering's knobs (live settings `ae_clip`, `ae_max`, `ae_face`).
+/// The metering's knobs (live settings `ae_clip`, `ae_max`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AeParams {
-    /// The share of the frame (%) allowed at clipping: more steps down, a step up must stay under half of it.
+    /// The share of the frame (%) allowed at the camera's white: over it, never brighter.
     pub clip_pct: f32,
     /// The longest and shortest exposure (log2 s); -5 (31 ms) keeps 30 fps.
     pub max: i32,
     pub min: i32,
-    /// No step down that would leave the face's mean under this (sRGB, 0..1).
-    pub face_floor: f32,
 }
 
 impl Default for AeParams {
     fn default() -> AeParams {
-        AeParams { clip_pct: 0.5, max: -5, min: -12, face_floor: 0.25 }
+        AeParams { clip_pct: 0.5, max: -5, min: -12 }
     }
 }
 
-/// Frames over the clip share before a step down, and frames with room before a step up (slow: no hunting).
-const OVER_FRAMES: u32 = 6;
-const UNDER_FRAMES: u32 = 30;
-/// No step within this many frames (3 s) of the last: no flicking between two levels.
-const DWELL_FRAMES: u32 = 90;
-/// A step not seen in the frames by then is taken as done.
-const WAIT_FRAMES: u32 = 10;
-/// The hiding gain eases out at this many stops a frame (one stop over 15 frames, 0.5 s).
-const EASE: f32 = 1.0 / 15.0;
-/// sRGB level at which a pixel counts as clipped.
-const CLIP: f32 = 0.98;
+/// The AGC's mean target (linear) and its highlight constraints on the top 2% (quantiles 0.98..1).
+const Y_TARGET: f32 = 0.16;
+const Q_LO: f32 = 0.98;
+const HI_UPPER: f32 = 0.8;
+const HI_LOWER: f32 = 0.5;
+/// The face's weight in the metered mean, when there is one.
+const FACE_WEIGHT: f32 = 0.5;
+/// Frames for a new exposure to reach the metered frames (the sensor takes 1-3, the denoiser delays 3).
+const SETTLE_FRAMES: u32 = 8;
+/// While holding: frames (5 s) the gain must stay outside the band before a new search.
+const CHANGE_FRAMES: u32 = 150;
+/// The camera's white is at least this code (full range).
+const MIN_WHITE: f32 = 230.0;
 
 fn lin(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-}
-
-fn srgb(l: f32) -> f32 {
-    if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
-}
-
-#[derive(Debug)]
-struct Pending {
-    /// Linear factor of the step asked for (0.5: one stop down).
-    factor: f32,
-    waited: u32,
-    mean0: f32,
 }
 
 #[derive(Debug)]
@@ -58,93 +56,120 @@ pub struct Ae {
     pub params: AeParams,
     /// The exposure asked for last (log2 s).
     pub exp: i32,
-    pending: Option<Pending>,
-    /// The hiding gain, in stops (0: none).
-    log_gain: f32,
-    over: u32,
-    under: u32,
-    /// Frames since the last step was asked for.
-    since: u32,
-    /// Steps taken, and the last frame's clipped share (%).
+    /// The camera's white (code value): the brightest seen this session.
+    white: f32,
+    /// Frames left before the last change shows; 0: settled.
+    settle: u32,
+    /// Searching (else holding) and, while holding, frames in a row outside the band.
+    searching: bool,
+    changed: u32,
+    /// Changes asked for, the last frame's share at white (%) and its wanted gain (stops).
     pub steps: u32,
     pub clipped: f32,
+    pub want: f32,
 }
 
 impl Ae {
-    /// Starts from the camera's current exposure `now`; returns the controller and the exposure to set first (manual
-    /// mode, inside [min, max]).
+    /// Starts a search from the camera's current exposure `now`; returns the controller and the exposure to set first
+    /// (manual mode, inside [min, max]).
     pub fn new(now: i32, params: AeParams) -> (Ae, i32) {
         let exp = now.clamp(params.min, params.max);
-        let pending = (exp != now).then(|| Pending { factor: 2f32.powi(exp - now), waited: 0, mean0: -1.0 });
-        (Ae { params, exp, pending, log_gain: 0.0, over: 0, under: 0, since: DWELL_FRAMES, steps: 0, clipped: 0.0 }, exp)
+        let ae = Ae {
+            params,
+            exp,
+            white: 0.0,
+            settle: SETTLE_FRAMES,
+            searching: true,
+            changed: 0,
+            steps: 0,
+            clipped: 0.0,
+            want: 0.0,
+        };
+        (ae, exp)
     }
 
-    /// A step asked for and not yet seen in the frames (the denoiser's light-change reset should ignore its jump).
+    /// A change asked for and not yet in the frames (the denoiser's light-change reset should ignore its jump).
     pub fn stepping(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    /// The input pass's gain for this frame (`Nv12In::set_gain`), linear.
-    pub fn gain(&self) -> f32 {
-        2f32.powf(self.log_gain)
+        self.settle > 0
     }
 
     /// One frame's raw luma histogram (code values; `full`: full range, else studio) and its face core's mean code
-    /// value: eases the gain, and returns a new exposure to ask the camera for, if any.
+    /// value; returns a new exposure to ask the camera for, if any.
     pub fn frame(&mut self, hist: &[u32; 256], full: bool, face: Option<f32>) -> Option<i32> {
-        let (off, range) = if full { (0.0, 255.0) } else { (16.0, 219.0) };
+        let off = if full { 0.0 } else { 16.0 };
+        let top = hist.iter().rposition(|&k| k > 0).unwrap_or(255) as f32;
+        self.white = self.white.max(top).max(off + (MIN_WHITE - off) * if full { 1.0 } else { 219.0 / 255.0 });
+        let y = |code: f32| lin((code - off) / (self.white - off));
         let n = hist.iter().sum::<u32>().max(1) as f32;
-        let level = |code: usize| (code as f32 - off) / range;
-        let share = |from: f32| {
-            hist.iter().enumerate().filter(|(c, _)| level(*c) >= from).map(|(_, k)| *k).sum::<u32>() as f32 / n
+        let at_white =
+            hist.iter().enumerate().filter(|(c, _)| *c as f32 >= self.white - 2.0).map(|(_, k)| *k).sum::<u32>();
+        self.clipped = 100.0 * at_white as f32 / n;
+        if self.settle > 0 {
+            self.settle -= 1;
+            return None;
+        }
+        // the AGC's mean: iterate, since saturated pixels stop at 1
+        let mean = |g: f32| {
+            let frame = hist.iter().enumerate().map(|(c, k)| (y(c as f32) * g).min(1.0) * *k as f32).sum::<f32>() / n;
+            face.map_or(frame, |m| (1.0 - FACE_WEIGHT) * frame + FACE_WEIGHT * (y(m) * g).min(1.0))
         };
-        let mean = hist.iter().enumerate().map(|(c, k)| level(c) * *k as f32).sum::<f32>() / n;
-        self.clipped = 100.0 * share(CLIP);
-        self.since = self.since.saturating_add(1);
-        // a step in flight: the first frame that shows it gets the full inverse gain
-        if let Some(p) = &mut self.pending {
-            if p.mean0 < 0.0 {
-                p.mean0 = mean;
+        let mut gain = 1.0f32;
+        for _ in 0..8 {
+            let extra = (Y_TARGET / (mean(gain) + 0.001)).min(10.0);
+            gain *= extra;
+            if (extra - 1.0).abs() < 0.01 {
+                break;
             }
-            p.waited += 1;
-            // half the expected change in sRGB (about the 2.2 root of the linear factor), in log
-            let half = p.factor.powf(0.5 / 2.2);
-            let seen = if p.factor < 1.0 { mean < p.mean0 * half } else { mean > p.mean0 * half };
-            if seen || p.waited > WAIT_FRAMES {
-                self.log_gain = -p.factor.log2();
-                self.pending = None;
+        }
+        // the top 2%'s inter-quantile mean: at least HI_LOWER, at most HI_UPPER
+        let iqm = top_mean(hist, Q_LO, &y);
+        gain = gain.max(HI_LOWER / iqm.max(1e-4)).min(HI_UPPER / iqm.max(1e-4));
+        if self.clipped > self.params.clip_pct {
+            gain = gain.min(0.99); // at white over the limit: never brighter
+        }
+        self.want = gain.log2();
+        let blown = iqm > HI_UPPER || self.clipped > self.params.clip_pct;
+        if !self.searching {
+            let out = self.want < -0.5 || (blown && self.want < -0.1) || self.want >= 1.5;
+            self.changed = if out { self.changed + 1 } else { 0 };
+            if self.changed < CHANGE_FRAMES {
+                return None;
             }
-            return None;
+            (self.searching, self.changed) = (true, 0);
         }
-        self.log_gain =
-            if self.log_gain > 0.0 { (self.log_gain - EASE).max(0.0) } else { (self.log_gain + EASE).min(0.0) };
-        if self.log_gain != 0.0 {
-            return None;
-        }
-        let limit = self.params.clip_pct / 100.0;
-        self.over = if share(CLIP) > limit { self.over + 1 } else { 0 };
-        // what one stop up would clip
-        self.under = if share(srgb(lin(CLIP) / 2.0)) < limit / 2.0 { self.under + 1 } else { 0 };
-        let face_after_down = face.map(|m| srgb(lin(((m - off) / range).clamp(0.0, 1.0)) / 2.0));
-        let step = if self.since < DWELL_FRAMES {
-            return None;
-        } else if self.over >= OVER_FRAMES
-            && self.exp > self.params.min
-            && face_after_down.is_none_or(|f| f >= self.params.face_floor)
-        {
-            -1
-        } else if self.under >= UNDER_FRAMES && self.exp < self.params.max {
-            1
+        // whole stops: darker when the mean is over by more than half a stop, or by any whole stop's worth once the
+        // highlights pass their bound (a blown wall); brighter only by whole stops that stay at or under the gain
+        let d = if self.want < -0.5 || (blown && self.want < -0.1) {
+            self.want.floor() as i32
         } else {
-            return None;
+            self.want.floor().max(0.0) as i32
         };
-        self.exp += step;
+        let next = (self.exp + d).clamp(self.params.min, self.params.max);
+        if next == self.exp {
+            self.searching = false;
+            return None;
+        }
+        (self.exp, self.settle) = (next, SETTLE_FRAMES);
         self.steps += 1;
-        self.since = 0;
-        (self.over, self.under) = (0, 0);
-        self.pending = Some(Pending { factor: 2f32.powi(step), waited: 0, mean0: mean });
-        Some(self.exp)
+        Some(next)
     }
+}
+
+/// The mean of `y` over the samples between quantile `q` and the top (the AGC's inter-quantile mean).
+fn top_mean(hist: &[u32; 256], q: f32, y: &dyn Fn(f32) -> f32) -> f32 {
+    let n = hist.iter().sum::<u32>();
+    let mut left = (n as f32 * (1.0 - q)).ceil().max(1.0) as u32;
+    let (mut s, mut k) = (0.0, 0u32);
+    for c in (0..256).rev() {
+        let take = hist[c].min(left);
+        s += y(c as f32) * take as f32;
+        k += take;
+        left -= take;
+        if left == 0 {
+            break;
+        }
+    }
+    if k == 0 { 0.0 } else { s / k as f32 }
 }
 
 /// The histogram `Ae::frame` takes, of a tight luma plane `w` wide: every 4th pixel of every 4th row.
@@ -164,45 +189,45 @@ mod tests {
 
     const W: usize = 64;
 
-    fn frame(level: u8, clipped_rows: usize) -> Vec<u8> {
+    /// A frame at `level` with its top `rows` at `bright`.
+    fn hist(level: u8, rows: usize, bright: u8) -> [u32; 256] {
         let mut y = vec![level; W * 64];
-        y[..W * clipped_rows].fill(255);
-        y
+        y[..W * rows].fill(bright);
+        luma_hist(&y, W)
+    }
+
+    /// Runs frames until `ae` asks for something (or `max` frames).
+    fn run(ae: &mut Ae, h: &[u32; 256], face: Option<f32>, max: usize) -> Option<i32> {
+        (0..max).find_map(|_| ae.frame(h, true, face))
     }
 
     #[test]
-    fn steps_down_on_clipping_hides_it_and_steps_back_up() {
-        let (mut ae, first) = Ae::new(-4, AeParams::default());
-        assert_eq!(first, -5, "capped at -5");
-        // the cap's step: seen when the frame darkens, then hidden by the inverse gain
-        assert_eq!(ae.frame(&luma_hist(&frame(120, 0), W), true, None), None);
-        assert_eq!(ae.frame(&luma_hist(&frame(90, 0), W), true, None), None);
-        assert!((ae.gain() - 2.0).abs() < 1e-5);
-        for _ in 0..15 {
-            ae.frame(&luma_hist(&frame(90, 0), W), true, None);
-        }
-        assert_eq!(ae.gain(), 1.0, "eased out in 15 frames");
-        // a quarter of the frame clipped: down a stop after OVER_FRAMES
-        let clipped = luma_hist(&frame(90, 16), W);
-        let asks: Vec<_> = (0..OVER_FRAMES).map(|_| ae.frame(&clipped, true, None)).collect();
-        assert_eq!(asks.last(), Some(&Some(-6)));
-        assert!(asks[..OVER_FRAMES as usize - 1].iter().all(Option::is_none));
-        // a dim frame with nothing near clipping: back up after UNDER_FRAMES (step not seen: taken as done by then)
-        let dim = luma_hist(&frame(60, 0), W);
-        let ups: Vec<_> = (0..300).filter_map(|i| ae.frame(&dim, true, None).map(|e| (i, e))).collect();
-        assert_eq!(ups.len(), 1, "up one stop, never past max: {ups:?}");
-        assert_eq!(ups[0].1, -5);
-        assert!(ups[0].0 + 1 >= DWELL_FRAMES as usize, "not within 3 s of the last step: {ups:?}");
+    fn a_wall_flat_under_255_counts_as_blown() {
+        // the camera's white is 240 here: a quarter of the frame sits flat there
+        let (mut ae, first) = Ae::new(-5, AeParams::default());
+        assert_eq!(first, -5);
+        assert_eq!(run(&mut ae, &hist(120, 16, 240), None, 20), Some(-6));
+        assert!(ae.clipped > 20.0, "{}", ae.clipped);
     }
 
     #[test]
-    fn a_dark_face_holds_the_exposure() {
-        let (mut ae, _) = Ae::new(-6, AeParams::default());
-        let clipped = luma_hist(&frame(40, 16), W);
-        assert!(
-            (0..20).all(|_| ae.frame(&clipped, true, Some(40.0)).is_none()),
-            "face at 40 would fall under the floor"
-        );
-        assert!((0..20).any(|_| ae.frame(&clipped, true, Some(160.0)).is_some()), "a bright face lets it step down");
+    fn finds_the_exposure_then_holds_it() {
+        let (mut ae, _) = Ae::new(-5, AeParams::default());
+        assert_eq!(run(&mut ae, &hist(120, 16, 250), None, 20), Some(-6));
+        // the wall comes back under white (top 2% at 200: about 0.6 linear) and the room is grey: it lands
+        assert_eq!(run(&mut ae, &hist(80, 16, 200), None, 20), None);
+        // a brief change does nothing; 5 s of a blown wall searches again
+        assert_eq!(run(&mut ae, &hist(80, 16, 250), None, 100), None);
+        assert_eq!(run(&mut ae, &hist(80, 16, 200), None, 5), None);
+        assert_eq!(run(&mut ae, &hist(80, 16, 250), None, 170), Some(-7));
+    }
+
+    #[test]
+    fn a_dark_scene_jumps_straight_up() {
+        // grey 30 (about 0.013 linear) and nothing bright: several stops up at once, capped at max, then holds
+        let (mut ae, first) = Ae::new(-10, AeParams::default());
+        assert_eq!(first, -10);
+        assert_eq!(run(&mut ae, &hist(30, 0, 30), None, 20), Some(-5));
+        assert_eq!(run(&mut ae, &hist(90, 0, 90), None, 300), None);
     }
 }

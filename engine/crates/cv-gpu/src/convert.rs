@@ -265,8 +265,6 @@ pub struct Nv12In {
     /// The optional low-resolution correction (`set_delta`) and its size (0: none).
     delta: Buffer,
     dsize: [u32; 2],
-    /// `set_gain`'s linear exposure gain (1: none).
-    gain: f32,
     img: Image,
     fmt: Nv12Format,
     w: u32,
@@ -277,11 +275,10 @@ impl Nv12In {
     pub fn new(gpu: &Gpu, w: u32, h: u32, fmt: Nv12Format) -> Result<Nv12In> {
         ensure!(w.is_multiple_of(4) && h.is_multiple_of(2), "NV12 needs w % 4 == 0 and an even height, got {w}x{h}");
         Ok(Nv12In {
-            pipe: gpu.pipeline(&spirv_words(shaders::NV12_TO_RGBA), &[Bind::StorageBuffer, Bind::StorageImage, Bind::StorageBuffer], 52)?,
+            pipe: gpu.pipeline(&spirv_words(shaders::NV12_TO_RGBA), &[Bind::StorageBuffer, Bind::StorageImage, Bind::StorageBuffer], 48)?,
             src: gpu.buffer(w as usize * h as usize * 3 / 2, Mem::Upload)?,
             delta: gpu.buffer(16, Mem::Upload)?,
             dsize: [0, 0],
-            gain: 1.0,
             img: gpu.image(w, h, Fmt::Rgba16f)?,
             fmt,
             w,
@@ -306,12 +303,6 @@ impl Nv12In {
         Ok(())
     }
 
-    /// An exposure gain in linear light, applied after the correction from the next `record` (1: none, the output
-    /// unchanged): the engine's auto exposure eases it out after each camera exposure step.
-    pub fn set_gain(&mut self, gain: f32) {
-        self.gain = gain;
-    }
-
     /// A correction added to the next conversions (until changed): planar RGB `[3][dh][dw]` floats in 8-bit code
     /// values, upsampled bilinearly to the frame; None: none. The denoiser's low-band change (clearvideo::denoise).
     pub fn set_delta(&mut self, gpu: &Gpu, delta: Option<(&[f32], u32, u32)>) -> Result<()> {
@@ -334,8 +325,7 @@ impl Nv12In {
     /// The conversion of the loaded frame into `image()`, recorded into `cmd` (the frame's own submission).
     pub fn record<'a>(&'a self, cmd: &mut crate::Cmd<'a>) {
         let p = self.fmt.push(self.w, self.h);
-        let words: [u32; 13] =
-            std::array::from_fn(|i| if i < 10 { p[i] } else if i < 12 { self.dsize[i - 10] } else { self.gain.to_bits() });
+        let words: [u32; 12] = std::array::from_fn(|i| if i < 10 { p[i] } else { self.dsize[i - 10] });
         cmd.dispatch(
             &self.pipe,
             &[Res::Buffer(&self.src), Res::Image(&self.img), Res::Buffer(&self.delta)],

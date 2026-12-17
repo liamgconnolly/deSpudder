@@ -153,6 +153,8 @@ fn main() -> Result<()> {
     // input and output.
     let mut still: Option<[usize; 4]> = fixed_box;
     let mut series: [Vec<Vec<f64>>; 2] = Default::default();
+    // settings `ae = engine`: what AE1 would ask for on this take (the exposure is the recording's, fixed)
+    let mut ae = settings.ae().map(|p| clearvideo::ae::Ae::new(p.max, p).0);
     while i < frames {
         match src.read_exact(&mut frame) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -169,6 +171,18 @@ fn main() -> Result<()> {
             }
             None => None,
         };
+        if let Some(a) = &mut ae {
+            let fm = pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| {
+                let (w0, x0, y0) = (WIDTH as usize, x as usize, y as usize);
+                let rows = (y0..(y0 + h as usize).min(HEIGHT as usize)).step_by(4);
+                let px: Vec<f32> = rows.flat_map(|r| frame[r * w0 + x0..r * w0 + (x0 + w as usize).min(w0)].iter().step_by(4).map(|&v| v as f32)).collect();
+                px.iter().sum::<f32>() / px.len().max(1) as f32
+            });
+            a.frame(&clearvideo::ae::luma_hist(&frame[..(WIDTH * HEIGHT) as usize], WIDTH as usize), fmt.full_range, fm);
+            if i % 300 == 299 {
+                eprintln!("render: ae at frame {i}: at white {:.2}%, wanted {:+.2} stops", a.clipped, a.want);
+            }
+        }
         nv12_in.set_delta(&gpu, None)?;
         let img = nv12_in.convert(&gpu, &frame)?;
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix

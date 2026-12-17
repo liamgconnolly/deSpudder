@@ -57,10 +57,9 @@ pub struct Settings {
     /// AE1: "engine" (vcamctl sets the webcam's exposure itself, `crate::ae`, backlight compensation 0 unless
     /// `cam_backlight` says otherwise) or "camera" (the default: the camera's own AE; switching back restores it).
     pub ae_engine: Option<bool>,
-    /// Its knobs: the clipped share allowed (%), the longest exposure (log2 s) and the face floor (sRGB).
+    /// Its knobs: the share at the camera's white allowed (%) and the longest exposure (log2 s).
     pub ae_clip: Option<f32>,
     pub ae_max: Option<i32>,
-    pub ae_face: Option<f32>,
     /// How long `label`'s card shows, in seconds (vcamctl; default 1).
     pub label_secs: Option<f32>,
     /// Webcam controls set mid-stream by vcamctl serve's capture thread and put back when its session ends:
@@ -81,7 +80,6 @@ impl Settings {
         (self.ae_engine == Some(true)).then(|| crate::ae::AeParams {
             clip_pct: self.ae_clip.unwrap_or(d.clip_pct),
             max: self.ae_max.unwrap_or(d.max),
-            face_floor: self.ae_face.unwrap_or(d.face_floor),
             ..d
         })
     }
@@ -172,14 +170,9 @@ impl Settings {
                     "engine" | "camera" => s.ae_engine = Some(v == "engine"),
                     _ => warn.push(format!("line {}: ae takes engine or camera, got {v}", n + 1)),
                 },
-                "ae_clip" | "ae_face" => match v.parse::<f32>() {
-                    Ok(x) if k == "ae_clip" && (0.01..=10.0).contains(&x) => s.ae_clip = Some(x),
-                    Ok(x) if k == "ae_face" && (0.0..=1.0).contains(&x) => s.ae_face = Some(x),
-                    _ => warn.push(format!(
-                        "line {}: {k} takes {}, got {v}",
-                        n + 1,
-                        if k == "ae_clip" { "0.01..10" } else { "0..1" }
-                    )),
+                "ae_clip" => match v.parse::<f32>() {
+                    Ok(x) if (0.01..=10.0).contains(&x) => s.ae_clip = Some(x),
+                    _ => warn.push(format!("line {}: ae_clip takes 0.01..10, got {v}", n + 1)),
                 },
                 "ae_max" => match v.parse::<i32>() {
                     Ok(x) if (-12..=-3).contains(&x) => s.ae_max = Some(x),

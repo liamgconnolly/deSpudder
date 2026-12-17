@@ -74,3 +74,10 @@ THE WEIGHTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WEIGHTS OR THE USE OR OTHER DEALINGS IN THE WEIGHTS.
+
+--------------------------------------------------------------------------------
+Auto exposure (engine/crates/clearvideo/src/ae.rs)
+
+The exposure controller follows the logic of the Raspberry Pi AGC in libcamera
+(src/ipa/rpi/controller/rpi/agc_channel.cpp; mean target and the "highlight" constraint mode's quantile bounds). No
+code is copied. That file is Copyright (C) 2023, Raspberry Pi Ltd, under the BSD-2-Clause licence.

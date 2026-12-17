@@ -1133,7 +1133,7 @@ mod win {
             // its correction goes into the input pass (GPU); none when off or while it fills
             let (mut delta, mut failed) = (None, false);
             if self.ms.len() % 300 == 299 && let Some(s) = self.pipe.scalars() {
-                let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (steps {}, clipped {:.2}%)", a.exp, a.steps, a.clipped));
+                let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (changes {}, at white {:.2}%, wanted {:+.2} stops)", a.exp, a.steps, a.clipped, a.want));
                 eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}{}", s.scene_p95, s.light, s.face_fade, ae.unwrap_or_default());
             }
             let face = self.pipe.scalars().and_then(|s| s.face);
@@ -1175,15 +1175,12 @@ mod win {
                     self.ae = Some((session, a));
                 }
             }
-            let mut gain = 1.0;
-            if let Some((_, a)) = &mut self.ae {
-                if let Some(e) = a.frame(&raw_stats.2, fmt.full_range, raw_stats.1) {
-                    eprintln!("ae: exposure {e} (step {}, clipped {:.2}%)", a.steps, a.clipped);
-                    CAM_EXPOSURE.store(e, Ordering::Relaxed);
-                }
-                gain = a.gain();
+            if let Some((_, a)) = &mut self.ae
+                && let Some(e) = a.frame(&raw_stats.2, fmt.full_range, raw_stats.1)
+            {
+                eprintln!("ae: exposure {e} (change {}, at white {:.2}%, wanted {:+.2} stops)", a.steps, a.clipped, a.want);
+                CAM_EXPOSURE.store(e, Ordering::Relaxed);
             }
-            input.set_gain(gain);
             input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);
             if self.bypass {
