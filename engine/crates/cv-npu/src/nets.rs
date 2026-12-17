@@ -96,19 +96,19 @@ const YUNET_OUTS: [&str; 9] =
 impl Nets {
     /// Compiles the prepared models listed in `<models_dir>/manifest.json` (`win/prep_models.py`) for `device`
     /// ("NPU", "CPU", ...): LATENCY hint, FP16 (f32 on the CPU, where the reference precision is wanted), compiled
-    /// blobs cached in `<models_dir>/cache`. NPU_TURBO is never set (lowest power first). YuNet is the 640x640
-    /// reference variant.
+    /// blobs cached in [`blob_cache_dir`](crate::blob_cache_dir). NPU_TURBO is never set (lowest power first). YuNet
+    /// is the 640x640 reference variant.
     pub fn open(models_dir: &Path, device: &str) -> Result<Nets> {
         let path = models_dir.join("manifest.json");
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let manifest: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let mut core = Core::new()?;
+        let mut core = crate::ov_core()?;
         let d = DeviceType::from(device);
         core.set_property(&d, &RwPropertyKey::HintPerformanceMode, "LATENCY")?;
         let precision = if device == "CPU" { "f32" } else { "f16" };
         core.set_property(&d, &RwPropertyKey::HintInferencePrecision, precision)?;
-        let cache = models_dir.join("cache");
+        let cache = crate::blob_cache_dir(models_dir);
         core.set_property(&d, &RwPropertyKey::CacheDir, cache.to_str().context("non-UTF-8 models path")?)?;
         let mut net = |file: &str, shape: [i64; 4], outs: &[&str], reqs: usize| -> Result<Net> {
             let entry = &manifest[file];

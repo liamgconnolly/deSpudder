@@ -10,6 +10,7 @@
 | vkprobe v2 | `vkprobe` |
 | Round 2 Stage A | `vcamctl run --webcam`: the real webcam through the virtual camera |
 | Q1 before/after look | `beforeafter.py` |
+| Release installer (MSI) | `win/installer/`, `.github/workflows/release.yml`: build, install, uninstall |
 
 These recipes were written for round 1 (`plans/R1-PLAN.md`, now closed) and later rounds. Everything here stays out of
 `bench/` and the engine.
@@ -34,6 +35,7 @@ Every install and state change is listed under "State changes and undo" below, w
 | Camera properties (exposure priority, sharpness, ...) | `mftool intervals --exposure-priority off --sharpness0` | restored by the tool on exit; `mftool camprops restore $D\results\camprops.txt` |
 | vcamsrc.dll in `C:\Program Files\deSpudder`, its COM class (HKLM), `C:\ProgramData\deSpudder\logs` (LocalService may write) | `vcam.ps1 install` (admin) | `vcam.ps1 undo` (admin; keeps the log in `$D\results`) |
 | The "deSpudder probe" virtual camera (this session only) | `vcamctl run` | gone when vcamctl exits; `vcam.ps1 undo` removes a leftover |
+| `C:\Program Files\deSpudder` (vcamctl, vcamsrc.dll, OpenVINO, VC++ runtime), the COM class, `C:\ProgramData\deSpudder` (logs, models), the "deSpudder" logon task | the release MSI (admin) | `msiexec /x deSpudder-<version>.msi` (admin; also deletes the models and logs) |
 | `$D\snapshots` (before/after text: registry key, files, ACL, camera devices) | `vcam.ps1` | `Remove-Item -Recurse $D\snapshots` |
 | Studio Effects toggles (manual) | nobody: checklist below | restore what was recorded |
 | Camera enhancements (manual) | nobody: checklist below | restore what was recorded |
@@ -630,3 +632,31 @@ named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`)
   `%USERPROFILE%\Projects\deSpudder\recordings\private\snaps`, opens the picture, and prints per version the face's
   and frame's L*, C*, C*/L*, b*, CIEDE2000 from raw, grain, blotch and clipped %. Snaps are webcam images: they stay
   in that private folder (never committed, uploaded or shared).
+
+## Release installer (MSI; R5 step 1, unsigned)
+
+The `release` workflow (`.github/workflows/release.yml`, run on demand or on a change under `win/installer/`) builds
+`deSpudder-0.1.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`). One per-machine MSI, one admin prompt.
+Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
+
+- `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
+  runtime of the pinned wheel (NPU and GPU plugins only; vcamctl loads it from beside itself, so no PATH change), the
+  VC++ runtime OpenVINO needs, LICENSE, NOTICE, and the installer's `task.xml` and `msi.ps1`.
+- `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
+- The logon task "deSpudder": `vcamctl serve --enhance` for each user who signs in, with no window.
+
+The models are not in the MSI (a pinned, sha256-checked release asset later). Until then copy the prepared models
+(`$D\models\prepared\*`: `manifest.json`, the nets, `svdlut_ppr10k_b_heads.bin`, the FastDVDnet stages) into
+`C:\ProgramData\deSpudder\models` from an elevated shell. vcamctl uses `$D\models\prepared` while that has a
+`manifest.json` (or `$DESPUDDER_DATA`), else the ProgramData folder, and then keeps OpenVINO's compiled-model cache in
+`%LOCALAPPDATA%\deSpudder\cache`.
+
+       gh run download <run id> -n msi -D $D\bin\msi; Get-FileHash $D\bin\msi\*.msi   # compare with SHA256.txt
+       msiexec /i $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
+       msiexec /x $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
+
+Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
+FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes
+both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder` (settings) and
+`%LOCALAPPDATA%\deSpudder` (cache, camera-restore.json); delete them by hand. Do not mix with `vcam.ps1`: run
+`vcam.ps1 undo` before installing the MSI, since both use the same DLL path and COM class.

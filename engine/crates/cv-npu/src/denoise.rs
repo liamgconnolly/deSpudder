@@ -59,11 +59,11 @@ pub struct VideoDenoiser {
 impl VideoDenoiser {
     /// Compiles `fastdvdnet_s1_480x272.onnx` and `_s2_` in `models_dir` for `device` (LATENCY, f16 off the CPU).
     pub fn open(models_dir: &Path, device: &str) -> Result<VideoDenoiser> {
-        let mut core = Core::new()?;
+        let mut core = crate::ov_core()?;
         let d = DeviceType::from(device);
         core.set_property(&d, &RwPropertyKey::HintPerformanceMode, "LATENCY")?;
         core.set_property(&d, &RwPropertyKey::HintInferencePrecision, if device == "CPU" { "f32" } else { "f16" })?;
-        let cache = models_dir.join("cache");
+        let cache = crate::blob_cache_dir(models_dir);
         core.set_property(&d, &RwPropertyKey::CacheDir, cache.to_str().context("non-UTF-8 models path")?)?;
         let mut stage = |n: u32| -> Result<Stage> {
             let p = models_dir.join(format!("fastdvdnet_s{n}_{DN_W}x{DN_H}.onnx"));

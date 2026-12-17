@@ -10,7 +10,6 @@ description = "The five nets through OpenVINO (Intel NPU), their float decoders,
 [dependencies]
 anyhow.workspace = true
 openvino = { version = "0.11.2", features = ["runtime-linking"] }
-serde_json.workspace = true
-
-[dev-dependencies]
+# load_from: an installed vcamctl finds OpenVINO beside its exe
 openvino-sys = { version = "0.11.2", features = ["runtime-linking"] }
+serde_json.workspace = true
