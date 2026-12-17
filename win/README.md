@@ -509,7 +509,10 @@ largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise hist
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
 net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
-threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `bypass = true`
+threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = npu` (DN1 K5: FastDVDnet
+denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
+`npu`, `gpu`, `cpu` or `off`; the video lags two frames more; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
+(its noise level in code values), `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
 returns to its default (tonemap and tone_mid keep their last value).

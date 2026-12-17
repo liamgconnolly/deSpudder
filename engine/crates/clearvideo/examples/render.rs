@@ -77,6 +77,15 @@ fn main() -> Result<()> {
         }
     };
     ensure!(settings.bypass != Some(true), "bypass is vcamctl's: the input half of a side-by-side is the bypass");
+    let mut dn = match settings.dn_device() {
+        None => None,
+        Some(d) => {
+            let mut l = clearvideo::denoise::LowBand::open_default(d)?;
+            l.sigma = settings.dn_sigma.unwrap_or(8.0);
+            eprintln!("render: denoiser on {d}, sigma {} (the output lags the input by 2 frames)", l.sigma);
+            Some(l)
+        }
+    };
     let (p, d) = settings.apply(&mut pipe);
     pipe.settle();
     let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.0);
@@ -148,6 +157,13 @@ fn main() -> Result<()> {
         let img = nv12_in.convert(&gpu, &frame)?;
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
         left.copy_from_slice(nv12_out.convert(&gpu, img)?);
+        let img = match &mut dn {
+            Some(l) => {
+                l.process(&mut frame, fmt)?;
+                nv12_in.convert(&gpu, &frame)?
+            }
+            None => img,
+        };
         let done = pipe.process_image(&gpu, img, frame_ns(i as u64))?;
         let right = nv12_out.convert(&gpu, done)?;
         // live serve rides out an NPU loss on the last tables; a render's numbers would be void

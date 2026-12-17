@@ -1002,6 +1002,8 @@ mod win {
         /// `bypass = true`: the webcam through the NV12 passes only (made at the first use).
         raw: Option<clearvideo::pipeline::Pipeline>,
         bypass: bool,
+        /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
+        dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
     }
 
     impl Engine {
@@ -1025,6 +1027,7 @@ mod win {
                 card: None,
                 raw: None,
                 bypass: false,
+                dn: None,
             })
         }
 
@@ -1046,6 +1049,20 @@ mod win {
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
                 eprintln!("settings: bypass {}", self.bypass);
+                match s.dn_device() {
+                    None => self.dn = None,
+                    Some(d) if self.dn.as_ref().is_some_and(|(o, _)| *o == d) => {}
+                    Some(d) => {
+                        self.dn = clearvideo::denoise::LowBand::open_default(d)
+                            .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
+                            .ok()
+                            .map(|l| (d, l));
+                    }
+                }
+                if let Some((d, l)) = &mut self.dn {
+                    l.sigma = s.dn_sigma.unwrap_or(8.0);
+                    eprintln!("settings: denoiser on {d}, sigma {}", l.sigma);
+                }
                 self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }
             if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
@@ -1065,6 +1082,12 @@ mod win {
                 self.input = Some((fmt, cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?));
             }
             unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
+            if let Some((d, l)) = &mut self.dn
+                && let Err(e) = l.process(&mut self.frame, fmt)
+            {
+                eprintln!("engine: denoiser on {d}: {e:#} (off)");
+                self.dn = None;
+            }
             let input = &mut self.input.as_mut().unwrap().1;
             input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);

@@ -30,6 +30,11 @@ pub struct Settings {
     pub net_ema: Option<f32>,
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
+    /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu", "gpu" or "cpu"; "off" or unset:
+    /// none. The caller owns it (it delays the frames by two).
+    pub dn: Option<String>,
+    /// Its noise map, the noise SD in 8-bit code values (default 8).
+    pub dn_sigma: Option<f32>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -85,6 +90,14 @@ impl Settings {
                     Ok(x) if (0.001..=0.95).contains(&x) => s.mctf = Some(x),
                     _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
                 },
+                "dn" => match v {
+                    "npu" | "gpu" | "cpu" | "off" => s.dn = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: dn takes npu, gpu, cpu or off, got {v}", n + 1)),
+                },
+                "dn_sigma" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=60.0).contains(&x) => s.dn_sigma = Some(x),
+                    _ => warn.push(format!("line {}: dn_sigma takes 0..60, got {v}", n + 1)),
+                },
                 "sharpen_thr" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=20.0).contains(&x) => s.sharpen_thr = Some(x),
                     _ => warn.push(format!("line {}: sharpen_thr takes 0..20, got {v}", n + 1)),
@@ -126,6 +139,16 @@ impl Settings {
         let mut d = look.denoise_params();
         d.a_max = s.mctf.unwrap_or(d.a_max);
         (look, p, d)
+    }
+
+    /// The denoiser's OpenVINO device ("NPU", "GPU", "CPU"), None when off.
+    pub fn dn_device(&self) -> Option<&'static str> {
+        match self.dn.as_deref() {
+            Some("npu") => Some("NPU"),
+            Some("gpu") => Some("GPU"),
+            Some("cpu") => Some("CPU"),
+            _ => None,
+        }
     }
 
     /// Applies the look, its overrides and the anchor's to `pipe` (from the next frame); the tone map is the caller's
