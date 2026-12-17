@@ -31,22 +31,13 @@ pub struct Settings {
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
     /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu", "gpu" or "cpu"; "off" or unset:
-    /// none; "vebox": the GPU media engine's noise reduction instead (vcamctl only, Windows). The caller owns it
-    /// (FastDVDnet delays the frames by three).
+    /// none. The caller owns it (it delays the frames by three).
     pub dn: Option<String>,
     /// Its noise map, the noise SD in 8-bit code values (default 8).
     pub dn_sigma: Option<f32>,
-    /// `dn = vebox`'s level on the driver's scale (default the driver's default; clamped to its range).
-    pub dn_level: Option<i32>,
     /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
     /// (a light change; default 3, 0 = never).
     pub dn_reset: Option<f32>,
-    /// DN1 K6a: the low band's long-window recursion (`crate::denoise::LowRec`), its history cap a (0 or unset: off;
-    /// 0.95 averages slow drift over about 20 frames). No delay.
-    pub lowrec: Option<f32>,
-    /// Its rejection threshold in sigmas of the low band's own frame-to-frame noise (default 3): changes above it
-    /// pass as motion.
-    pub lowrec_k: Option<f32>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -103,8 +94,8 @@ impl Settings {
                     _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
                 },
                 "dn" => match v {
-                    "npu" | "gpu" | "cpu" | "vebox" | "off" => s.dn = Some(v.to_string()),
-                    _ => warn.push(format!("line {}: dn takes npu, gpu, cpu, vebox or off, got {v}", n + 1)),
+                    "npu" | "gpu" | "cpu" | "off" => s.dn = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: dn takes npu, gpu, cpu or off, got {v}", n + 1)),
                 },
                 "dn_sigma" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=60.0).contains(&x) => s.dn_sigma = Some(x),
@@ -113,18 +104,6 @@ impl Settings {
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),
                     _ => warn.push(format!("line {}: dn_reset takes 0..50, got {v}", n + 1)),
-                },
-                "dn_level" => match v.parse::<i32>() {
-                    Ok(x) if (0..=100).contains(&x) => s.dn_level = Some(x),
-                    _ => warn.push(format!("line {}: dn_level takes 0..100, got {v}", n + 1)),
-                },
-                "lowrec" => match v.parse::<f32>() {
-                    Ok(x) if (0.0..=0.99).contains(&x) => s.lowrec = Some(x),
-                    _ => warn.push(format!("line {}: lowrec takes 0..0.99, got {v}", n + 1)),
-                },
-                "lowrec_k" => match v.parse::<f32>() {
-                    Ok(x) if (0.5..=20.0).contains(&x) => s.lowrec_k = Some(x),
-                    _ => warn.push(format!("line {}: lowrec_k takes 0.5..20, got {v}", n + 1)),
                 },
                 "sharpen_thr" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=20.0).contains(&x) => s.sharpen_thr = Some(x),
@@ -170,11 +149,6 @@ impl Settings {
     }
 
     /// The denoiser's OpenVINO device ("NPU", "GPU", "CPU"), None when off.
-    /// The K6a recursion these settings ask for, if any.
-    pub fn lowrec(&self) -> Option<crate::denoise::LowRec> {
-        self.lowrec.filter(|&a| a > 0.0).map(|a| crate::denoise::LowRec::new(a, self.lowrec_k.unwrap_or(3.0)))
-    }
-
     pub fn dn_device(&self) -> Option<&'static str> {
         match self.dn.as_deref() {
             Some("npu") => Some("NPU"),
@@ -207,13 +181,12 @@ fn raw_line(text: &str, n: usize) -> &str {
 #[test]
 fn settings_parse() {
     let (s, w) = Settings::parse(
-        "# look\ntonemap = 0.4 # live\n\ntone_mid=true\ndenoise = -2\ntonemap = 2\nbad line\nlabel = C: tm 0.5 #2\nnet = 0\nlowrec = 0.95\n",
+        "# look\ntonemap = 0.4 # live\n\ntone_mid=true\ndenoise = -2\ntonemap = 2\nbad line\nlabel = C: tm 0.5 #2\nnet = 0\n",
     );
     let want = Settings {
         tonemap: Some(0.4),
         tone_mid: Some(true),
         net: Some(0.0),
-        lowrec: Some(0.95),
         label: Some("C: tm 0.5 #2".into()),
         look: "denoise = -2\n".into(),
         ..Settings::default()
@@ -221,5 +194,4 @@ fn settings_parse() {
     assert_eq!(s, want);
     assert_eq!(w.len(), 2, "{w:?}");
     assert_eq!(s.look().1.net.strength, 0.0);
-    assert_eq!(s.lowrec().map(|r| (r.a, r.k)), Some((0.95, 3.0)));
 }

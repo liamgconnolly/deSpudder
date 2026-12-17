@@ -87,13 +87,6 @@ fn main() -> Result<()> {
             Some(l)
         }
     };
-    let mut rec = settings.lowrec();
-    // lowrec's change to each 4x4 luma mean, per frame (p99, max): noise removal stays near sigma, a ghost of
-    // motion the gate kept shows as a large tail
-    let mut ghost: Vec<(f64, f64)> = Vec::new();
-    if let Some(r) = &rec {
-        eprintln!("render: lowrec a {} k {}", r.a, r.k);
-    }
     let (p, d) = settings.apply(&mut pipe);
     pipe.settle();
     let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.0);
@@ -162,32 +155,22 @@ fn main() -> Result<()> {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             r => r.with_context(|| format!("reading frame {i}"))?,
         }
+        // dn hands back an older frame (so in and out pair up) and its correction, which the input pass adds
+        let delta = match &mut dn {
+            Some(l) => {
+                if let Some(r) = l.report() {
+                    eprintln!("render: {r}");
+                }
+                l.process(&mut frame, fmt, i as i64)?.1.map(|(d, dw, dh)| (d.to_vec(), dw, dh))
+            }
+            None => None,
+        };
+        nv12_in.set_delta(&gpu, None)?;
         let img = nv12_in.convert(&gpu, &frame)?;
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
         left.copy_from_slice(nv12_out.convert(&gpu, img)?);
-        let img = match (&mut dn, &mut rec) {
-            (None, None) => img,
-            (dn, rec) => {
-                if let Some(l) = dn {
-                    l.process(&mut frame, fmt, i as i64)?;
-                    if let Some(r) = l.report() {
-                        eprintln!("render: {r}");
-                    }
-                    // the left half shows the same (delayed) frame, so in/out pair up
-                    let raw = nv12_in.convert(&gpu, l.raw().unwrap())?;
-                    left.copy_from_slice(nv12_out.convert(&gpu, raw)?);
-                }
-                if let Some(r) = rec {
-                    let before = luma_low(&frame[..w * h], w, h);
-                    r.process(&mut frame)?;
-                    let mut d: Vec<f64> = luma_low(&frame[..w * h], w, h).iter().zip(&before).map(|(a, b)| (a - b).abs()).collect();
-                    let n = d.len();
-                    d.sort_by(f64::total_cmp);
-                    ghost.push((d[n * 99 / 100], d[n - 1]));
-                }
-                nv12_in.convert(&gpu, &frame)?
-            }
-        };
+        nv12_in.set_delta(&gpu, delta.as_ref().map(|(d, dw, dh)| (&d[..], *dw, *dh)))?;
+        let img = nv12_in.convert(&gpu, &frame)?;
         let done = pipe.process_image(&gpu, img, frame_ns(i as u64))?;
         let right = nv12_out.convert(&gpu, done)?;
         // live serve rides out an NPU loss on the last tables; a render's numbers would be void
@@ -237,13 +220,6 @@ fn main() -> Result<()> {
     if let Some(l) = &dn {
         println!("dn: history restarted {} times (light or scene changes over {} codes)", l.resets, l.reset);
     }
-    if !ghost.is_empty() {
-        let mut p99: Vec<f64> = ghost.iter().map(|g| g.0).collect();
-        p99.sort_by(f64::total_cmp);
-        let worst = ghost.iter().map(|g| g.1).fold(0.0, f64::max);
-        let big = ghost.iter().filter(|g| g.1 > 8.0).count();
-        println!("lowrec change per 4x4 luma mean: p99 median {:.2}, worst {worst:.1}, frames with a change over 8: {big} of {}", p99[p99.len() / 2], ghost.len());
-    }
     for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
         type N = (f64, f64, f64);
         let mean = |v: &[N], f: fn(&N) -> f64| v.iter().map(f).sum::<f64>() / v.len().max(1) as f64;
@@ -285,17 +261,6 @@ fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) ->
 }
 
 /// The 32x32 block means of box [x, y, w, h] of a luma plane (whole blocks only; at least one).
-/// 4x4 block means of a luma plane.
-fn luma_low(p: &[u8], w: usize, h: usize) -> Vec<f64> {
-    let mut m = vec![0.0; (w / 4) * (h / 4)];
-    for y in 0..h / 4 * 4 {
-        for x in 0..w / 4 * 4 {
-            m[y / 4 * (w / 4) + x / 4] += p[y * w + x] as f64 / 16.0;
-        }
-    }
-    m
-}
-
 fn block_means(p: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> Vec<f64> {
     let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
     let (sx, sy) = (w.min(32), h.min(32));
