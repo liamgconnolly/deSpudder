@@ -151,6 +151,9 @@ fn main() -> Result<()> {
     let mut prev: [Option<Vec<u8>>; 2] = [None, None];
     // the whole frame's share of luma at 254 or more (clipped), input and output, summed over the frames
     let mut clipped = [0f64; 2];
+    // [face or box, frame][input, output]: summed CIELAB L*, a*, b*, C* means, and frames counted
+    let mut colour = [[[0f64; 4]; 2]; 2];
+    let mut colour_n = [0usize; 2];
     // The swirl measure's box (--box, else the first face box, then held still) and its 32x32 block means per frame,
     // input and output.
     let mut still: Option<[usize; 4]> = fixed_box;
@@ -202,6 +205,15 @@ fn main() -> Result<()> {
             still = Some(b);
             series[0].push(block_means(&left[..w * h], w, b));
             series[1].push(block_means(&right[..w * h], w, b));
+        }
+        for (j, b) in boxes.iter().enumerate() {
+            if let Some(b) = b {
+                for (k, f) in [&left[..], &right[..]].into_iter().enumerate() {
+                    let m = lab_means(f, w, h, *b);
+                    (0..4).for_each(|c| colour[j][k][c] += m[c]);
+                }
+                colour_n[j] += 1;
+            }
         }
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
             clipped[k] += plane.iter().filter(|&&v| v >= 254).count() as f64 / plane.len() as f64;
@@ -257,6 +269,13 @@ fn main() -> Result<()> {
             b.len()
         );
     }
+    for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
+        let m = |k: usize, c: usize| colour[j][k][c] / colour_n[j].max(1) as f64;
+        println!(
+            "colour {name}: L* in {:.1} out {:.1}, a* in {:.2} out {:.2}, b* in {:.2} out {:.2}, C* in {:.2} out {:.2}, C*/L* in {:.3} out {:.3} ({} frames)",
+            m(0, 0), m(1, 0), m(0, 1), m(1, 1), m(0, 2), m(1, 2), m(0, 3), m(1, 3), m(0, 3) / m(0, 0).max(1e-6), m(1, 3) / m(1, 0).max(1e-6), colour_n[j]
+        );
+    }
     println!("clipped (luma >= 254, whole frame): in {:.2}% out {:.2}%", 100.0 * clipped[0] / i.max(1) as f64, 100.0 * clipped[1] / i.max(1) as f64);
     Ok(())
 }
@@ -284,6 +303,48 @@ fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) ->
 }
 
 /// The 32x32 block means of box [x, y, w, h] of a luma plane (whole blocks only; at least one).
+/// Over box [x, y, w, h] of a BT.709 full-range NV12 frame (`w0` x `h0`), every 4th pixel: the means of CIELAB L*, a*,
+/// b* (D65) and of the chroma C*.
+fn lab_means(f: &[u8], w0: usize, h0: usize, [x, y, w, h]: [usize; 4]) -> [f64; 4] {
+    let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let ft = |t: f64| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
+    let (mut acc, mut n) = ([0f64; 4], 0usize);
+    for yy in (y..(y + h).min(h0)).step_by(4) {
+        for xx in (x..(x + w).min(w0)).step_by(4) {
+            let luma = f[yy * w0 + xx] as f64 / 255.0;
+            let c = w0 * h0 + (yy / 2) * w0 + (xx / 2) * 2;
+            let (cb, cr) = ((f[c] as f64 - 128.0) / 255.0, (f[c + 1] as f64 - 128.0) / 255.0);
+            let r = lin((luma + 1.5748 * cr).clamp(0.0, 1.0));
+            let g = lin((luma - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0));
+            let b = lin((luma + 1.8556 * cb).clamp(0.0, 1.0));
+            let (fx, fy, fz) = (
+                ft((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047),
+                ft(0.2126 * r + 0.7152 * g + 0.0722 * b),
+                ft((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883),
+            );
+            let (l, a, bb) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+            acc[0] += l;
+            acc[1] += a;
+            acc[2] += bb;
+            acc[3] += a.hypot(bb);
+            n += 1;
+        }
+    }
+    acc.map(|v| v / n.max(1) as f64)
+}
+
+#[test]
+fn lab_means_reads_grey_and_warm() {
+    let (w, h) = (16, 8);
+    let mut f = vec![128u8; w * h * 3 / 2];
+    let g = lab_means(&f, w, h, [0, 0, w, h]);
+    assert!((g[0] - 53.6).abs() < 0.5 && g[1].abs() < 0.2 && g[2].abs() < 0.2, "{g:?}");
+    // Cb below and Cr above neutral: warm (b* and a* up)
+    f[w * h..].chunks_mut(2).for_each(|c| (c[0], c[1]) = (110, 140));
+    let warm = lab_means(&f, w, h, [0, 0, w, h]);
+    assert!(warm[2] > 10.0 && warm[1] > 0.0 && warm[3] > 10.0, "{warm:?}");
+}
+
 fn block_means(p: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> Vec<f64> {
     let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
     let (sx, sy) = (w.min(32), h.min(32));

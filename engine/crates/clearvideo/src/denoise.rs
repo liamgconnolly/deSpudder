@@ -206,9 +206,8 @@ fn temporal_noise(a: &[f32], b: &[f32]) -> Option<f32> {
     (med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
 }
 
-/// Scales the correction by `w` over the face box (1080p pixels): fully inside the ellipse the box bounds, back to 1
-/// by 1.3 times its radius.
-/// Scales each `n`-long plane of `buf` (rows of DN_W) by `wt` over the face's soft ellipse, back to 1 outside it.
+/// Scales each `n`-long plane of `buf` (rows of DN_W) by `wt` over the face box's ellipse (1080p box), back to 1 by 1.3
+/// times its radius.
 fn weigh_face(buf: &mut [f32], n: usize, [x, y, w, h]: [u32; 4], wt: f32) {
     let (cx, cy) = ((x as f32 + w as f32 / 2.0) / 4.0, (y as f32 + h as f32 / 2.0) / 4.0);
     let (rx, ry) = ((w as f32 / 8.0).max(1.0), (h as f32 / 8.0).max(1.0));
