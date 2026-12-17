@@ -1,0 +1,15 @@
+# L2 (lighter touch on the DMFT-off camera), preset 3: L2-2 with a gentle shadow lift (tonemap 0.25, mid-anchored)
+# Base: adaptive denoise sized to the noise and raised over the face by its lift; the light fixes fade out in a
+# lit scene (tone_auto); the colour net keeps the frame's brightness. One knob changes from L2-2 in each other preset.
+dn = npu
+dn_sigma = 8
+dn_auto = 1
+dn_gain = true
+dn_reset = 3
+tone_auto = 0.6, 0.9
+net_level = true
+face_gain = 1.5
+tonemap = 0.25
+tone_mid = true
+sharpen = 0
+net = 1
