@@ -903,6 +903,8 @@ struct NpuLink {
     losses: u32,
     attempts: u32,
     reopens: u32,
+    /// When the last outage ended: a loss soon after keeps the backoff (a device that opens but fails to run).
+    back_at: Option<Instant>,
     /// This outage's start and the frames that ran without nets.
     down_at: Instant,
     lost_frames: u64,
@@ -940,6 +942,7 @@ impl NpuLink {
             losses: 0,
             attempts: 0,
             reopens: 0,
+            back_at: None,
             down_at: Instant::now(),
             lost_frames: 0,
         };
@@ -956,8 +959,12 @@ impl NpuLink {
         if let Some(rx) = &self.reopen {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
-                Ok(Ok(nets)) => {
+                Ok(Ok(mut nets)) => {
                     self.reopen = None;
+                    // `set_face_blaze` may have changed it while the reopen ran
+                    if let Err(e) = nets.set_face_blaze(self.blaze) {
+                        eprintln!("clearvideo: the reopened nets kept their face finder: {e:#}");
+                    }
                     eprintln!(
                         "clearvideo: the NPU is back after {:.1} s ({} frames without nets, reopen attempt {}; \
                          outage {}, reopens in all {})",
@@ -967,7 +974,8 @@ impl NpuLink {
                         self.losses,
                         self.reopens
                     );
-                    (self.nets, self.down, self.error, self.backoff) = (Some(nets), false, None, NPU_RETRY_FIRST);
+                    (self.nets, self.down, self.error) = (Some(nets), false, None);
+                    self.back_at = Some(Instant::now());
                 }
                 Ok(Err(e)) => {
                     self.reopen = None;
@@ -1020,9 +1028,15 @@ impl NpuLink {
                     self.losses,
                     NPU_RETRY_FIRST.as_secs()
                 );
-                (self.down, self.error, self.nets) = (true, Some(format!("{e:#}")), None);
+                (self.down, self.error) = (true, Some(format!("{e:#}")));
+                // OpenVINO's teardown on a lost device may block: not on the frame thread
+                if let Some(nets) = self.nets.take() {
+                    let _ = std::thread::Builder::new().name("npu-drop".into()).spawn(move || drop(nets));
+                }
                 (self.down_at, self.lost_frames, self.attempts) = (Instant::now(), 0, 0);
-                self.backoff = NPU_RETRY_FIRST;
+                if self.back_at.is_none_or(|t| t.elapsed() > NPU_RETRY_MAX) {
+                    self.backoff = NPU_RETRY_FIRST;
+                }
                 self.retry_later();
                 Ok(None)
             }

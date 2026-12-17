@@ -318,7 +318,7 @@ impl LowBand {
         Ok(())
     }
 
-    /// Every 30 frames (about a second), a line of the noise gate's inputs: the measured noise (smoothed), the low
+    /// Every 30 frames (1 s at 30 fps, 2 s at 15), a line of the noise gate's inputs: the measured noise (smoothed), the low
     /// band's green mean and p95 (0..1), the dark weight of `floor`, the mean sigma used and the idle share. None
     /// between.
     pub fn window(&mut self) -> Option<String> {
@@ -385,9 +385,6 @@ fn light_change(a: &[f32], b: &[f32], codes: f32) -> bool {
     (a[p..2 * p].iter().zip(&b[p..2 * p]).map(|(x, y)| x - y).sum::<f32>() / p as f32).abs() > codes / 255.0
 }
 
-/// The frame-to-frame noise SD of a low band, in code values: the lower quartile of green's absolute change between
-/// two frames (every 5th value) over 0.3186 sqrt 2, a Gaussian's. None when the frame moved: motion adds large changes,
-/// so the median runs more than 2.3 times the quartile (2.12 for noise alone), and the last estimate is kept.
 /// The dark weight's ramp: none at a low-band green mean of `DARK_FROM` and above, full at `DARK_FULL` and below.
 const DARK_FROM: f32 = 0.30;
 const DARK_FULL: f32 = 0.15;
@@ -401,14 +398,20 @@ fn green_level(low: &[f32]) -> (f32, f32) {
     (mean, *g.select_nth_unstable_by(k, f32::total_cmp).1)
 }
 
+/// The frame-to-frame noise SD of a low band, in code values: the lower quartile of green's absolute change between
+/// two frames (every 5th value) over 0.3186 sqrt 2, a Gaussian's. None when the frame moved: motion adds large changes,
+/// so the median runs more than 2.3 times the quartile (2.12 for noise alone), and the last estimate is kept.
+/// None too for a repeated frame (the camera below 30 fps in the dark): no measurement, not zero noise.
 fn temporal_noise(a: &[f32], b: &[f32]) -> Option<f32> {
     let p = DN_W * DN_H;
     let mut d: Vec<f32> = a[p..2 * p].iter().zip(&b[p..2 * p]).step_by(5).map(|(x, y)| (x - y).abs()).collect();
+    if d.iter().all(|&x| x == 0.0) {
+        return None;
+    }
     let (q, mid) = (d.len() / 4, d.len() / 2);
     let med = *d.select_nth_unstable_by(mid, f32::total_cmp).1;
     let quart = *d[..mid].select_nth_unstable_by(q, f32::total_cmp).1;
-    // a repeated frame (the camera below 30 fps in the dark) differs by nothing: no measurement, not zero noise
-    (med > 0.0 && med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
+    (med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
 }
 
 /// Scales each `n`-long plane of `buf` (rows of DN_W) by `wt` over the face box's ellipse (1080p box), back to 1 by 1.3

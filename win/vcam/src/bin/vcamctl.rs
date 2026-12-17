@@ -1295,6 +1295,8 @@ mod win {
                     None => (self.dn, self.dn_next) = (None, None),
                     Some(d) if self.dn.as_ref().is_some_and(|x| same(x, d)) => self.dn_next = None,
                     Some(d) if self.dn_next.as_ref().is_some_and(|x| same(x, d)) => {}
+                    // not on a device that is down: it reopens with the settings once the NPU is back
+                    Some("NPU") if self.pipe.npu_down() => eprintln!("settings: denoiser waits for the NPU"),
                     Some(d) => {
                         // compiled on its own thread: the running net keeps going until the new one is ready
                         let new = clearvideo::denoise::LowBand::open_default(d, causal, laver)
@@ -1473,10 +1475,11 @@ mod win {
                 }
                 if self.pipe.poll_npu() {
                     eprintln!("engine: NPU back: enhancing again (outages, reopens: {:?})", self.pipe.npu_counts());
+                    // the settings again: the denoiser reopens
                     self.watch.force();
                 }
             }
-            self.npu_was_down = npu_down;
+            self.npu_was_down = self.pipe.npu_down();
             let pass = self.bypass || self.pipe.npu_down();
             if pass {
                 if self.raw.is_none() {
@@ -1542,6 +1545,7 @@ mod win {
         /// correction is the live one (its own keys in a version are not applied).
         fn run_snap(&mut self, fmt: cv_gpu::Nv12Format, job: Snap, time: i64) -> anyhow::Result<String> {
             const SETTLE: u64 = 10;
+            anyhow::ensure!(!self.pipe.npu_down(), "the NPU is down (the webcam passes through): snap again once it is back");
             if self.snap_io.as_ref().is_none_or(|(f, ..)| *f != fmt) {
                 let i = cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?;
                 let o = cv_gpu::Nv12Out::new(&self.gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?;
