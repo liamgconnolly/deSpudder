@@ -27,7 +27,7 @@ pub struct LowBand {
     frames: VecDeque<(i64, Vec<u8>)>,
     low: Vec<f32>,
     prev: Vec<f32>,
-    /// The light-change reset's threshold: green's mean absolute change between frames, in code values (0: off).
+    /// The light-change reset's threshold: green's frame-mean change between frames, in code values (0: off).
     pub reset: f32,
     /// How many times the reset fired.
     pub resets: u32,
@@ -201,11 +201,11 @@ fn scales(fmt: Nv12Format) -> (f32, f32, f32) {
     if fmt.full_range { (255.0, 255.0, 0.0) } else { (219.0, 224.0, 16.0) }
 }
 
-/// Whether two low bands (planar RGB in [0, 1]) differ by a light or scene change: green's mean absolute change over
-/// `codes` code values (noise alone moves a 4x4 mean by about 1).
+/// Whether two low bands (planar RGB in [0, 1]) differ by a light change: green's frame mean moves by over `codes`
+/// code values. A signed mean, not a mean absolute change, so motion (which moves means both ways) does not fire it.
 fn light_change(a: &[f32], b: &[f32], codes: f32) -> bool {
     let p = DN_W * DN_H;
-    a[p..2 * p].iter().zip(&b[p..2 * p]).map(|(x, y)| (x - y).abs()).sum::<f32>() / p as f32 > codes / 255.0
+    (a[p..2 * p].iter().zip(&b[p..2 * p]).map(|(x, y)| x - y).sum::<f32>() / p as f32).abs() > codes / 255.0
 }
 
 /// The low band of `nv12` as planar RGB `[3][DN_H][DN_W]`, clipped to [0, 1] (the net's range: unclipped, its

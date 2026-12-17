@@ -38,8 +38,8 @@ pub struct Settings {
     pub dn_sigma: Option<f32>,
     /// `dn = vebox`'s level on the driver's scale (default the driver's default; clamped to its range).
     pub dn_level: Option<i32>,
-    /// FastDVDnet's history restarts when the low band's mean absolute change between frames exceeds this many code
-    /// values (a light or scene change; default 3, 0 = never).
+    /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
+    /// (a light change; default 3, 0 = never).
     pub dn_reset: Option<f32>,
     /// DN1 K6a: the low band's long-window recursion (`crate::denoise::LowRec`), its history cap a (0 or unset: off;
     /// 0.95 averages slow drift over about 20 frames). No delay.
