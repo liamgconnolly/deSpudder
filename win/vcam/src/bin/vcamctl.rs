@@ -1331,6 +1331,10 @@ mod win {
                 let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (changes {}, at white {:.2}%, wanted {:+.2} stops)", a.exp, a.steps, a.clipped, a.want));
                 eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}{}", s.scene_p95, s.light, s.face_fade, ae.unwrap_or_default());
             }
+            if self.ms.len() % 300 == 299 {
+                let [runs, found] = self.pipe.take_face_counts();
+                eprintln!("engine: faces: found in {found} of {runs} detections");
+            }
             let face = self.pipe.scalars().and_then(|s| s.face);
             if let Some((d, l)) = &mut self.dn {
                 if let Some(r) = l.report() {

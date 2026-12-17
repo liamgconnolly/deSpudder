@@ -76,6 +76,10 @@ struct Net {
 pub struct Nets {
     _core: Core,
     face: Net,
+    /// BlazeFace full range, when the manifest lists it (`win/prep_blazeface.py`), and whether it runs instead of
+    /// YuNet ([`Nets::set_face_blaze`]).
+    blaze: Option<Net>,
+    use_blaze: bool,
     backbone: Net,
     seg: Net,
     palm: Net,
@@ -86,6 +90,7 @@ pub struct Nets {
 
 /// The prepared files, and YuNet's outputs in graph order (its keypoints, last, are not read).
 const YUNET: &str = "yunet.u8.640x640.onnx";
+const BLAZE: &str = "blazeface_full.u8.360x640.xml";
 const BACKBONE: &str = "svdlut_ppr10k_b_backbone.u8.onnx";
 const SEG: &str = "medium_matting_landscape.u8.onnx";
 const PALM: &str = "palm_detection_mediapipe_2023feb.u8.onnx";
@@ -132,6 +137,8 @@ impl Nets {
             Ok(Net { _model: model, reqs })
         };
         let face = net(YUNET, [1, 640, 640, 1], &YUNET_OUTS, 1)?;
+        let blaze_outs = ["reshaped_regressor_face_4", "reshaped_classifier_face_4"];
+        let blaze = manifest[BLAZE].is_object().then(|| net(BLAZE, [1, 360, 640, 1], &blaze_outs, 1)).transpose()?;
         let backbone = net(BACKBONE, [1, 224, 224, 3], &["features"], 1)?;
         let seg = net(SEG, [1, SEG_H as i64, SEG_W as i64, 3], &["alpha"], 1)?;
         let palm = net(PALM, [1, 192, 192, 3], &["Identity", "Identity_1"], 1)?;
@@ -144,7 +151,7 @@ impl Nets {
             palm_logits: Box::new([0.0; PALM_ANCHORS]),
             landmarks: Default::default(),
         };
-        Ok(Nets { _core: core, face, backbone, seg, palm, landmarks, out })
+        Ok(Nets { _core: core, face, blaze, use_blaze: false, backbone, seg, palm, landmarks, out })
     }
 
     /// Runs the due nets of `inputs` (all at once: each starts as soon as its input is written, then one wait for
@@ -172,7 +179,8 @@ impl Nets {
                 let mut t = req.get_input_tensor()?;
                 let dst = t.get_data_mut::<u8>()?;
                 match i {
-                    // Rows 360..640 stay as create_infer_request zeroed them: the 640x360 image sits in the top rows.
+                    // Rows 360..640 stay as create_infer_request zeroed them: the 640x360 image sits in the top rows
+                    // (BlazeFace's input is the 640x360 image alone).
                     0 => dst[..FACE_LUMA_LEN].copy_from_slice(&input[..FACE_LUMA_LEN]),
                     // shortcut: strips X on the CPU (164 K pixels), until cv-pre's input pass writes packed RGB.
                     2 => {
@@ -231,7 +239,18 @@ impl Nets {
     /// The requests in the order of [`Inputs`]' fields.
     fn requests(&mut self) -> [&mut InferRequest; 6] {
         let [l0, l1] = &mut self.landmarks.reqs[..] else { unreachable!("two landmark requests") };
-        [&mut self.face.reqs[0], &mut self.backbone.reqs[0], &mut self.seg.reqs[0], &mut self.palm.reqs[0], l0, l1]
+        let face = match &mut self.blaze {
+            Some(b) if self.use_blaze => &mut b.reqs[0],
+            _ => &mut self.face.reqs[0],
+        };
+        [face, &mut self.backbone.reqs[0], &mut self.seg.reqs[0], &mut self.palm.reqs[0], l0, l1]
+    }
+
+    /// BlazeFace full range finds the faces instead of YuNet (`face_model = blaze`); an error if it was not prepared.
+    pub fn set_face_blaze(&mut self, on: bool) -> Result<()> {
+        ensure!(!on || self.blaze.is_some(), "{BLAZE} is not in the manifest: run win/prep_blazeface.py");
+        self.use_blaze = on;
+        Ok(())
     }
 
     /// The outputs of the last [`Nets::run`].
@@ -240,6 +259,11 @@ impl Nets {
     }
 
     fn decode_faces(&mut self) -> Result<()> {
+        if let Some(b) = self.blaze.as_ref().filter(|_| self.use_blaze) {
+            let (reg, logit) = (b.reqs[0].get_output_tensor_by_index(0)?, b.reqs[0].get_output_tensor_by_index(1)?);
+            self.out.faces = face::decode_blaze(reg.get_data::<f32>()?, logit.get_data::<f32>()?);
+            return Ok(());
+        }
         let req = &self.face.reqs[0];
         let mut t: [Option<Tensor>; 9] = Default::default();
         for (i, t) in t.iter_mut().enumerate() {

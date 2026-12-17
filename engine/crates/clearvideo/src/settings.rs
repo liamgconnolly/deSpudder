@@ -61,6 +61,8 @@ pub struct Settings {
     /// The denoiser's net: "fastdvdnet" (the default) or "laver" (LaverNet: causal, no noise input, so `dn_sigma` and
     /// `dn_auto`'s strength do not reach it; `dn_auto`'s idle, `dn_face` and `dn_reset` do).
     pub dn_model: Option<String>,
+    /// The face finder: "yunet" (the default) or "blaze" (BlazeFace full range, `win/prep_blazeface.py`).
+    pub face_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
     pub net_level: Option<bool>,
     /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 1, B-w7).
@@ -277,6 +279,10 @@ impl Settings {
                     "true" | "false" => s.dn_gain = Some(v == "true"),
                     _ => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
                 },
+                "face_model" => match v {
+                    "yunet" | "blaze" => s.face_model = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: face_model takes yunet or blaze, got {v}", n + 1)),
+                },
                 "dn_model" => match v {
                     "fastdvdnet" | "laver" => s.dn_model = Some(v.to_string()),
                     _ => warn.push(format!("line {}: dn_model takes fastdvdnet or laver, got {v}", n + 1)),
@@ -370,6 +376,9 @@ impl Settings {
         pipe.set_flow_gate(self.flow_gate.unwrap_or(cv_pre::FLOW_GATE_K));
         pipe.set_light_auto(self.tone_auto.unwrap_or(Some(TONE_AUTO)));
         pipe.set_net_rates(self.face_every.unwrap_or(crate::face::FACE_EVERY), self.net_every.unwrap_or(1));
+        if let Err(e) = pipe.set_face_blaze(self.face_model.as_deref() == Some("blaze")) {
+            eprintln!("settings: face_model blaze: {e:#} (YuNet)");
+        }
         (p, d)
     }
 }

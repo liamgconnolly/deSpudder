@@ -22,8 +22,7 @@ use anyhow::{Context, Result, anyhow};
 use cv_gpu::{Buffer, ExtNv12, Fmt, Gpu, Image, Mem, Nv12In, Nv12Out, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Faces, Inputs, Nets, Outputs, SEG_ALPHA_BYTES, SEG_IN_ROW, Svdlut};
 use cv_post::{
-    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState,
-    PostTimings,
+    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
 };
 use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
@@ -257,6 +256,21 @@ impl Pipeline {
         }
     }
 
+    /// BlazeFace full range finds the faces instead of YuNet (`face_model = blaze`, if `win/prep_blazeface.py` was
+    /// run before the engine started).
+    pub fn set_face_blaze(&mut self, on: bool) -> Result<()> {
+        if let Some(e) = &mut self.enhance {
+            e.link.nets.set_face_blaze(on)?;
+            e.link.blaze = on;
+        }
+        Ok(())
+    }
+
+    /// (face detections run, those that found a face) since the last call.
+    pub fn take_face_counts(&mut self) -> [u32; 2] {
+        self.enhance.as_mut().map_or([0; 2], |e| std::mem::take(&mut e.face_counts))
+    }
+
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1). A live diagnostic (DN1).
     pub fn set_sharpen_thr(&mut self, scale: f32) {
         if let Some(e) = &mut self.enhance {
@@ -466,6 +480,8 @@ struct Enhance {
     backbone_every: u32,
     /// `set_net_rates` with face 0: no face detection.
     face_off: bool,
+    /// Face detections run and those that found a face, since `take_face_counts`.
+    face_counts: [u32; 2],
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
     face_luma: Buffer,
@@ -533,6 +549,7 @@ impl Enhance {
             detection: None,
             backbone_ms: None,
             face_ms: None,
+            face_counts: [0; 2],
             bg: BgState::default(),
             masks: Masks::new(gpu)?,
             frames: 0,
@@ -639,7 +656,8 @@ impl Enhance {
         }
         let inputs = Inputs {
             face: detect.then(|| self.face_luma.mapped()),
-            backbone: (self.backbone_every > 0 && frame.is_multiple_of(self.backbone_every as u64)).then_some(pre.rgb224),
+            backbone: (self.backbone_every > 0 && frame.is_multiple_of(self.backbone_every as u64))
+                .then_some(pre.rgb224),
             seg: if self.seg_ran { Some(self.seg_input.mapped()) } else { None },
             palm,
             landmarks,
@@ -654,6 +672,8 @@ impl Enhance {
             self.backbone_ms = inputs.backbone.is_some().then_some(ms);
             if detect {
                 (found, self.face_ms) = (Some(nets.faces), Some(ms));
+                self.face_counts[0] += 1;
+                self.face_counts[1] += !nets.faces.is_empty() as u32;
             }
             if self.seg_ran {
                 self.seg_alpha.mapped_mut().copy_from_slice(&nets.alpha);
@@ -854,6 +874,8 @@ struct NpuLink {
     error: Option<String>,
     retry_at: Instant,
     backoff: Duration,
+    /// BlazeFace instead of YuNet (`Nets::set_face_blaze`), kept across a reopen.
+    blaze: bool,
 }
 
 impl NpuLink {
@@ -868,8 +890,15 @@ impl NpuLink {
         let (rgb224, luma) = (vec![0; RGB224_BYTES], vec![0; FACE_LUMA_LEN]);
         nets.run(&Inputs { face: Some(&luma), backbone: Some(&rgb224), ..Inputs::default() })
             .with_context(|| format!("the first run of the nets failed; {}", fix()))?;
-        let link =
-            NpuLink { nets, models, down: false, error: None, retry_at: Instant::now(), backoff: NPU_RETRY_FIRST };
+        let link = NpuLink {
+            nets,
+            models,
+            down: false,
+            error: None,
+            retry_at: Instant::now(),
+            backoff: NPU_RETRY_FIRST,
+            blaze: false,
+        };
         Ok((link, svdlut))
     }
 
@@ -881,7 +910,7 @@ impl NpuLink {
             if Instant::now() < self.retry_at {
                 return Ok(None);
             }
-            match Nets::open(&self.models, NPU_DEVICE) {
+            match Nets::open(&self.models, NPU_DEVICE).and_then(|mut n| n.set_face_blaze(self.blaze).map(|_| n)) {
                 Ok(nets) => self.nets = nets,
                 Err(_) => {
                     self.retry_later();

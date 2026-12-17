@@ -16,7 +16,7 @@ mod svdlut;
 use std::path::{Path, PathBuf};
 
 pub use denoise::{DN_H, DN_LEN, DN_W, VideoDenoiser};
-pub use face::{FACE_LUMA_LEN, Face, Faces, MAX_FACES, decode as decode_faces};
+pub use face::{FACE_LUMA_LEN, Face, Faces, MAX_FACES, decode as decode_faces, decode_blaze};
 pub use nets::{
     Inputs, LANDMARK_INPUT_BYTES, LandmarkOutput, Nets, Outputs, PALM_ANCHORS, PALM_INPUT_BYTES, SEG_ALPHA_BYTES,
     SEG_H, SEG_IN_ROW, SEG_W, decode_alpha,

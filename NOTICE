@@ -48,6 +48,11 @@ Copyright (c) 2026 XLearning Group
     TUD-Common weights (pinned by commit and sha256), then exports one recurrent step to ONNX; it runs with OpenVINO
     on the Intel NPU as the alternative low-band denoiser (dn_model = laver).
 
+MediaPipe BlazeFace full range (https://github.com/google-ai-edge/mediapipe), Apache License 2.0
+  - win/prep_blazeface.py downloads face_detection_full_range.tflite (sha256-pinned) and puts MediaPipe's input
+    scaling and letterbox in front of it as an OpenVINO IR; it runs on the Intel NPU as the alternative face finder
+    (face_model = blaze).
+
 Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font License 1.1
   - engine/setup/emoji_atlas.py renders four glyphs from the installed Noto Color Emoji font into reactions.atlas,
     outside the repository; no font file is bundled.
