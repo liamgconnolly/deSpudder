@@ -75,10 +75,14 @@ pub fn snap_request_with_ref(dir: &str, versions: &[(&str, &str)], reference: Op
     req
 }
 
-/// A snap request's reference (label, take); None without one or with a relative path.
+/// A snap request's reference (label, take); None without one, or unless the take is a `.nv12` file on a drive
+/// (`C:\...`): serve opens it in its frame loop, where a pipe, a device or a network share could block.
 pub fn parse_snap_ref(text: &str) -> Option<(String, String)> {
     text.lines().filter_map(|l| l.strip_prefix("ref\t")?.split_once('\t')).last().and_then(|(label, path)| {
-        std::path::Path::new(path).is_absolute().then(|| (label.to_string(), path.to_string()))
+        let b = path.as_bytes();
+        let on_drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+        let nv12 = std::path::Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("nv12"));
+        (on_drive && nv12).then(|| (label.to_string(), path.to_string()))
     })
 }
 
@@ -95,6 +99,9 @@ pub fn last_frame_offset(len: u64, frame: u64) -> Result<u64, String> {
 pub fn read_last_frame(path: &std::path::Path, w: usize, h: usize) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let frame = (w * h * 3 / 2) as u64;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(format!("{}: no such file", path.display()));
+    }
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let at = last_frame_offset(len, frame).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -324,12 +331,15 @@ mod tests {
     #[test]
     fn snap_request_reference() {
         let dir = if cfg!(windows) { r"C:\snaps" } else { "/snaps" };
-        let take = if cfg!(windows) { r"C:\rec\stock.nv12" } else { "/rec/stock.nv12" };
+        let take = r"C:\rec\stock.nv12";
         let r = snap_request_with_ref(dir, &[("live", "live")], Some(("stock", take)));
         assert_eq!(parse_snap_request(&r), (Some(dir.to_string()), vec![("live".into(), "live".into())]));
         assert_eq!(parse_snap_ref(&r), Some(("stock".into(), take.into())));
         assert_eq!(parse_snap_ref(&snap_request(dir, &[("live", "live")])), None);
-        assert_eq!(parse_snap_ref("ref\tstock\tstock.nv12\n"), None);
+        for bad in ["stock.nv12", r"\\.\pipe\x", r"\\h\s\x.nv12", r"C:\a.txt", r"\\.\C:\a.nv12", "/rec/a.nv12"] {
+            assert_eq!(parse_snap_ref(&format!("ref\tstock\t{bad}\n")), None, "{bad}");
+        }
+        assert!(parse_snap_ref("ref\tstock\tD:/r/S.NV12\n").is_some());
     }
 
     #[test]
@@ -348,6 +358,7 @@ mod tests {
         assert!(read_last_frame(&p, w, h).is_err());
         let _ = std::fs::remove_file(&p);
         assert!(read_last_frame(&p, w, h).is_err());
+        assert!(read_last_frame(&std::env::temp_dir(), w, h).is_err());
     }
 
     #[test]

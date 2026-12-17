@@ -21,7 +21,11 @@ fn main() -> eframe::Result {
     // a crash report then carries no heap (no frame in it); stacks may still go
     let _ = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
     // a GUI program has no console: a panic's message goes to ui.log, so an unexpected close can be told from a normal one
-    std::panic::set_hook(Box::new(|i| log_line(&format!("panic: {i}"))));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        log_line(&format!("panic: {i}"));
+        default_hook(i);
+    }));
     // one copy: two would be two preview clients and two writers of settings.txt
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
@@ -155,7 +159,10 @@ mod app {
         }
         let t = Instant::now();
         loop {
-            for l in std::fs::read_to_string(&rs).unwrap_or_default().lines() {
+            let text = std::fs::read_to_string(&rs).unwrap_or_default();
+            // serve's reason when the stock panel could not be shown (a missing or odd-sized take)
+            let stock_note: String = text.lines().filter_map(|l| l.strip_prefix("numbers\tstock\t")).map(|n| format!("; stock {n}")).collect();
+            for l in text.lines() {
                 match l.splitn(2, '\t').collect::<Vec<_>>()[..] {
                     ["error", e] => return format!("Snap failed in deSpudder: {e}"),
                     ["image", p] => {
@@ -164,7 +171,7 @@ mod app {
                         if pic && Path::new(p).is_file() {
                             let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
                         }
-                        return format!("Snap saved: {p}");
+                        return format!("Snap saved: {p}{stock_note}");
                     }
                     _ => {}
                 }
@@ -176,6 +183,8 @@ mod app {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    const BUSY: &str = "settings.txt is busy (another program has it open): try again";
 
     pub struct App {
         dir: Option<PathBuf>,
@@ -213,6 +222,8 @@ mod app {
         /// SetWindowDisplayAffinity is in force as asked (false: say so in the toolbar).
         affinity_ok: bool,
         focused: bool,
+        /// Refused reads of settings.txt in a row since the last good one.
+        busy_tries: u32,
         /// The stock reference take, when it exists (looked for at start and on focus, not per frame).
         stock: Option<PathBuf>,
         /// Red text for this theme.
@@ -270,6 +281,7 @@ mod app {
                 allow_capture: false,
                 affinity_ok,
                 focused: true,
+                busy_tries: 0,
                 stock: stock_take(),
                 err: rgb(DARK.error),
                 snapping: None,
@@ -282,19 +294,21 @@ mod app {
         }
 
         /// Reads the files again after the folder changed; an outside edit reloads the controls and is checked.
-        fn reload(&mut self) {
-            self.sync();
+        /// False when settings.txt could not be read just now (see `sync`).
+        fn reload(&mut self) -> bool {
             self.applied = self.file("applied.txt").and_then(|p| read_stamped(&p));
+            self.sync()
         }
 
         /// settings.txt read again: an outside edit reloads the controls and is checked; one that changes bypass
         /// makes Raw no longer the app's to drop on close.
-        fn sync(&mut self) {
-            // a read refused for a moment (a rename in flight, antivirus) is not an empty file: keep what we have, or an
-            // edit would be applied to "" and wipe every other line
+        /// False when the read was refused.
+        fn sync(&mut self) -> bool {
+            // a read refused for a moment (a rename in flight, antivirus) is not an empty file: keep what we have, and
+            // the caller neither edits the stale text nor forgets to read again
             let text = match self.file("settings.txt").map(std::fs::read_to_string) {
                 Some(Ok(t)) => t,
-                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return,
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return false,
                 _ => String::new(),
             };
             if text != self.text {
@@ -308,6 +322,7 @@ mod app {
                 }
                 self.text = text;
             }
+            true
         }
 
         /// Writes settings.txt whole when the edit `f` (applied to the file as it is now, so an outside write that
@@ -315,7 +330,11 @@ mod app {
         /// the controls.
         fn write(&mut self, f: impl FnOnce(&str) -> String) {
             self.last_write = Instant::now();
-            self.sync();
+            if !self.sync() {
+                // an edit of stale text would drop another writer's change
+                self.problem = Some(BUSY.into());
+                return;
+            }
             let new = f(&self.text);
             if new != self.text {
                 self.write_file(new);
@@ -696,7 +715,17 @@ mod app {
     impl eframe::App for App {
         fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
             if self.changed.swap(false, Ordering::AcqRel) {
-                self.reload();
+                if self.reload() {
+                    self.busy_tries = 0;
+                } else if self.busy_tries < 10 {
+                    // a bounded retry (at most 10 x 250 ms), not a standing timer
+                    self.busy_tries += 1;
+                    self.changed.store(true, Ordering::Release);
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.problem = Some(BUSY.into());
+                    self.changed.store(true, Ordering::Release);
+                }
             }
             // the presets folder is not watched: list it again when the window gets focus
             let focused = ctx.input(|i| i.viewport().focused) != Some(false);

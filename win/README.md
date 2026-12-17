@@ -691,11 +691,12 @@ screen capture unless "Allow screen capture" in the toolbar's Menu is ticked, fo
        gh run download $run -R liamgconnolly/deSpudder -n ui --dir $D\bin\ui   # the mftool workflow's `ui` artifact
        & $D\bin\ui\deSpudder.exe
 
-"Compare with stock" saves one snap with a fourth panel, the last frame of `$D\recordings\stock.nv12` (one take
+"Compare with stock" saves one snap with a third panel, the last frame of `$D\recordings\stock.nv12` (one take
 recorded with Realtek's processing on and Windows' default camera settings; the light may differ from now).
 
 Close it for runs of record (its preview is a second camera client). Don't run `vcamctl cycle` with it open: both
-write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets`.
+write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets` and its start,
+exit and panic lines in `%LOCALAPPDATA%\deSpudder\ui.log`.
 
 win/ui/Cargo.lock also pins the engine crates' dependencies: after changing them run `cargo update -p clearvideo` in
 win/ui, or the `ui` build fails `--locked`.
