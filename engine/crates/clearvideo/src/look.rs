@@ -327,6 +327,7 @@ impl Look {
             saturation: at(&COLOR, self.color),
             sharpen_amount: at(&SHARPNESS, self.sharpness),
             warmth: warmth_gains(self.warmth),
+            colour: Default::default(),
             edge: edge(self.edge),
             net: NetMix { strength: at(&NET_STRENGTH, self.net_strength), neutral: self.net_neutral == NetNeutral::On, level: false, chroma: 0.0, chroma_exp: 1.0 },
         }

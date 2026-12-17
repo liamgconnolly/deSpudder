@@ -51,6 +51,11 @@ pub struct Settings {
     pub net_chroma: Option<f32>,
     /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default 1).
     pub net_chroma_exp: Option<f32>,
+    /// C1 K2, the colour step (`cv_post::ColourStep`, each 0..1, default 0 = off): auto white balance strength, the
+    /// S-curve's contrast, vibrance.
+    pub wb_auto: Option<f32>,
+    pub contrast: Option<f32>,
+    pub vibrance: Option<f32>,
     /// Adaptive denoise (`LowBand::auto`; default 0, off): sigma = this x the measured noise, at most `dn_sigma`.
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
@@ -176,9 +181,15 @@ impl Settings {
                             .push(format!("line {}: tone_auto takes off or lo,hi (0 <= lo < hi <= 1), got {v}", n + 1)),
                     }
                 }
-                "net_chroma" | "net_chroma_exp" => match v.parse::<f32>() {
+                "net_chroma" | "net_chroma_exp" | "wb_auto" | "contrast" | "vibrance" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=1.0).contains(&x) => {
-                        *if k == "net_chroma" { &mut s.net_chroma } else { &mut s.net_chroma_exp } = Some(x)
+                        *match k {
+                            "net_chroma" => &mut s.net_chroma,
+                            "net_chroma_exp" => &mut s.net_chroma_exp,
+                            "wb_auto" => &mut s.wb_auto,
+                            "contrast" => &mut s.contrast,
+                            _ => &mut s.vibrance,
+                        } = Some(x)
                     }
                     _ => warn.push(format!("line {}: {k} takes 0..1, got {v}", n + 1)),
                 },
@@ -285,6 +296,9 @@ impl Settings {
         p.net.level = s.net_level.unwrap_or(false);
         p.net.chroma = s.net_chroma.unwrap_or(0.0);
         p.net.chroma_exp = s.net_chroma_exp.unwrap_or(1.0);
+        p.colour.wb_auto = s.wb_auto.unwrap_or(p.colour.wb_auto);
+        p.colour.contrast = s.contrast.unwrap_or(p.colour.contrast);
+        p.colour.vibrance = s.vibrance.unwrap_or(p.colour.vibrance);
         p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
         p.saturation = s.saturation.unwrap_or(p.saturation);
         let mut d = look.denoise_params();

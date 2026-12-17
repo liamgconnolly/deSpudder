@@ -118,6 +118,8 @@ pub struct LookParams {
     /// Linear-light white-balance gains (r, g, b) applied after the face lift, before sRGB and saturation, with or
     /// without a face; (1, 1, 1) is bit-identical to no stage.
     pub warmth: [f32; 3],
+    /// The colour step in the same pass (all 0: off, bit-identical to no stage).
+    pub colour: ColourStep,
     /// The background matte's edge.
     pub edge: Edge,
     /// How the colour net's output is used.
@@ -141,6 +143,17 @@ pub struct NetMix {
     /// How that kept colour's chroma follows the net's luma change r: scaled by r^chroma_exp (1: chroma per luma
     /// kept; 0: the absolute chroma kept; 0.5 between).
     pub chroma_exp: f32,
+}
+
+/// The fused pass's colour step (C1 K2), each 0..1 and 0 = off: `wb_auto`, how much of the auto white balance applies
+/// (grey-world over near-neutral, unclipped pixels of the pass's own input, EMA'd over about a second; the chain's
+/// pass only); `contrast`, a filmic S on the sRGB luma about mid-grey; `vibrance`, a chroma boost that is largest on
+/// dull colours and mostly spares skin hues.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColourStep {
+    pub wb_auto: f32,
+    pub contrast: f32,
+    pub vibrance: f32,
 }
 
 impl Default for NetMix {
@@ -177,6 +190,7 @@ impl Default for LookParams {
             saturation: 1.0,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
+            colour: ColourStep::default(),
             edge: Edge::default(),
             net: NetMix::default(),
         }
@@ -425,6 +439,7 @@ impl PostChain {
         self.look.anchor_floor = self.anchor.1.unwrap_or(look.anchor_floor);
         self.facetone.set_saturation(look.saturation);
         self.facetone.set_warmth(look.warmth);
+        self.facetone.set_colour(look.colour);
         self.sharpen.set_amount(look.sharpen_amount);
     }
 
@@ -655,6 +670,7 @@ impl PostChain {
             background: CompositorTimings::read(&t),
         };
         (self.state, self.face_median) = PostState::load(self.gpu_state.mapped());
+        self.facetone.update_wb();
         Ok(())
     }
 

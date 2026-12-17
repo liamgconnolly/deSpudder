@@ -2,7 +2,7 @@
 
 use crate::opencv::{fill_ellipse, gaussian_kernel, gaussian_ksize};
 use crate::svdlut::SvdlutTables;
-use crate::{FACE_SLOTS, LookParams, check_size, groups, put_f32, shaders};
+use crate::{ColourStep, FACE_SLOTS, LookParams, check_size, groups, put_f32, shaders};
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
@@ -81,6 +81,11 @@ pub struct FaceTone {
     chroma: [f32; 4],
     /// Linear white-balance gains (`set_warmth`).
     warmth: [f32; 3],
+    /// The colour step (`set_colour`), the auto white balance's sums from the chain's pass (linear r, g, b x 1024 and
+    /// the pixels counted; read and cleared after each frame) and its EMA'd gains.
+    colour: ColourStep,
+    wb_sums: Buffer,
+    wb: [f32; 3],
 }
 
 impl FaceTone {
@@ -101,11 +106,12 @@ impl FaceTone {
         };
         // src, dst, the four masks; the chain's pass also the SVDLUT tables and the toe's histogram, and with the state
         // the GPU state (post_state.glsl).
-        let mut binds = [Bind::StorageBuffer; 9];
+        let mut binds = [Bind::StorageBuffer; 10];
         binds[..2].fill(Bind::StorageImage);
         Ok(FaceTone {
             pipe: gpu.pipeline(&spirv_words(shaders::FACETONE), &binds[..6], PUSH_BYTES)?,
             pre: gpu.pipeline(&spirv_words(shaders::FACETONE_PRE), &binds[..8], PUSH_BYTES)?,
+            // and the auto white balance's sums (binding 9)
             state: gpu.pipeline(&spirv_words(shaders::FACETONE_STATE), &binds, PUSH_BYTES)?,
             blur: gpu.pipeline(
                 &spirv_words(shaders::FACE_MASK_BLUR),
@@ -123,6 +129,13 @@ impl FaceTone {
             max_ksize,
             chroma: chroma_gains(LookParams::default().saturation),
             warmth: LookParams::default().warmth,
+            colour: ColourStep::default(),
+            wb_sums: {
+                let mut b = gpu.buffer(16, Mem::Readback)?;
+                b.mapped_mut().fill(0);
+                b
+            },
+            wb: [1.0; 3],
         })
     }
 
@@ -134,6 +147,29 @@ impl FaceTone {
     /// The linear white-balance gains applied after the face lift (the look's warmth); take effect at once.
     pub fn set_warmth(&mut self, gains: [f32; 3]) {
         self.warmth = gains;
+    }
+
+    /// The colour step (white balance strength, contrast, vibrance); takes effect at once.
+    pub fn set_colour(&mut self, c: ColourStep) {
+        self.colour = c;
+    }
+
+    /// After a frame of the chain's pass: the auto white balance's grey-world gains from its sums (green kept, the
+    /// gains' luma 1, each within 0.67..1.5), EMA'd at 0.03 a frame; the sums cleared. Nothing with too few greys.
+    pub(crate) fn update_wb(&mut self) {
+        let m = self.wb_sums.mapped_mut();
+        let v: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(m[4 * i..4 * i + 4].try_into().unwrap()));
+        m.fill(0);
+        if let Some(t) = wb_target(v) {
+            for k in 0..3 {
+                self.wb[k] += 0.03 * (t[k] - self.wb[k]);
+            }
+        }
+    }
+
+    /// The white-balance gains the pass applies: the look's warmth times the auto gains to the power `wb_auto`.
+    fn warm(&self) -> [f32; 3] {
+        std::array::from_fn(|k| self.warmth[k] * self.wb[k].powf(self.colour.wb_auto))
     }
 
     /// The CPU half of a mask rebuild of `slot` for `face`: None when the mask built last is the one this box gives,
@@ -200,6 +236,7 @@ impl FaceTone {
         let scale = |m: u32, n: u32| (m as f64 / n as f64) as f32;
         let active = lift.iter().enumerate().fold(0u32, |bits, (i, g)| bits | (g.is_some() as u32) << i);
         let lg = lift.map(|g| g.unwrap_or(0.0).to_bits());
+        let warm = self.warm();
         [
             self.w,
             self.h,
@@ -217,9 +254,11 @@ impl FaceTone {
             self.chroma[1].to_bits(),
             self.chroma[2].to_bits(),
             self.chroma[3].to_bits(),
-            self.warmth[0].to_bits(),
-            self.warmth[1].to_bits(),
-            self.warmth[2].to_bits(),
+            warm[0].to_bits(),
+            warm[1].to_bits(),
+            warm[2].to_bits(),
+            self.colour.contrast.to_bits(),
+            self.colour.vibrance.to_bits(),
         ]
     }
 
@@ -271,6 +310,7 @@ impl FaceTone {
             Res::Buffer(tables.buffer()),
             Res::Buffer(self.toe_hist.buffer()),
             Res::Buffer(state),
+            Res::Buffer(&self.wb_sums),
         ];
         // the push constants' gains, lit slots and exposure are not read
         let push = self.push([None; FACE_SLOTS], 0.0);
@@ -326,7 +366,28 @@ impl FaceTone {
 }
 
 /// The shader's push constants.
-const PUSH_WORDS: usize = 19;
+const PUSH_WORDS: usize = 21;
+
+/// Grey-world gains from the pass's sums (linear r, g, b x 1024, count): green kept, scaled so the gains' luma is 1,
+/// each within 0.67..1.5; None under 500 grey pixels.
+fn wb_target([r, g, b, n]: [u32; 4]) -> Option<[f32; 3]> {
+    if n < 500 || r == 0 || b == 0 {
+        return None;
+    }
+    let raw = [g as f32 / r as f32, 1.0, g as f32 / b as f32];
+    let luma = 0.2126 * raw[0] + 0.7152 * raw[1] + 0.0722 * raw[2];
+    Some(raw.map(|x| (x / luma).clamp(0.67, 1.5)))
+}
+
+#[cfg(test)]
+#[test]
+fn wb_target_balances_a_warm_grey() {
+    // greys that came out warm (r high, b low): red down, blue up, luma kept
+    let t = wb_target([1200 * 1000, 1000 * 1000, 800 * 1000, 1000]).unwrap();
+    assert!(t[0] < 1.0 && t[2] > 1.0, "{t:?}");
+    assert!((0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2] - 1.0).abs() < 1e-5);
+    assert_eq!(wb_target([1, 1, 1, 10]), None);
+}
 const PUSH_BYTES: u32 = PUSH_WORDS as u32 * 4;
 
 /// The face core of the box `face` (`[x, y, w, h]`) in a `w x h` frame, the inner 60 %

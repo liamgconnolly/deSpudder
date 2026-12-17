@@ -522,7 +522,10 @@ light; the `dn ms` line every 300 frames prints the measured noise, the level us
 out as bright as it went in, keeping its colour and contrast changes; default false), `net_chroma = 1` (0..1, default 0: how much of the camera's
 colour the colour net's output keeps; 1 scales the input's RGB to the net's luma, so the net changes brightness only), `net_chroma_exp = 0.5`
 (0..1, default 1: the kept colour's chroma grows with the net's brightening r as r^exp; 1 keeps chroma per luma, 0
-keeps the camera's absolute chroma), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.3` / `vibrance = 0.4` (the colour
+step in the fused tone pass, each 0..1, default 0 = off: auto white balance strength (grey-world over near-neutral,
+unclipped pixels, EMA'd over about a second), a filmic S-curve on the luma about mid-grey, and a chroma boost that is
+largest on dull colours and mostly spares skin hues), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
 `dn_gain = true` (default false: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
 `tone_auto = 0.6,0.9` (default `off`: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
@@ -607,3 +610,17 @@ several windows each gives one still. Windows must not overlap. It replaces `--s
 at 100 % (each half is full 1080p), or the screen's scaling hides denoise and sharpen differences. A failed run leaves no
 partial video. Undo: remove the run's folder,
 named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`); never `q1-orig-d541558`.
+
+## Live comparison tools (serve must be running with an app streaming the camera)
+
+- `vcamctl set key=value ...` changes those keys in the live settings file and prints serve's echo of every line it
+  applied (and any it ignored), from `%APPDATA%\deSpudder\applied.txt`.
+- `vcamctl preset NAME` makes a preset (`win\presets\NAME.txt`, or `%APPDATA%\deSpudder\presets\NAME.txt`, or a
+  path) the live settings, with its name as the title card.
+- `vcamctl cycle a,b,c --secs 6 --rounds 2` shows each preset live in turn, then puts the settings from before back.
+- `vcamctl snap --presets a,b,c [--no-live] [--out DIR]` runs one live moment through the settings in force and each
+  preset (the look's averages settled on the frame first; the denoiser's correction is the live one), writes a
+  labelled side-by-side picture (raw first) and a numbers file to
+  `%USERPROFILE%\Projects\deSpudder\recordings\private\snaps`, opens the picture, and prints per version the face's
+  and frame's L*, C*, C*/L*, b*, CIEDE2000 from raw, grain, blotch and clipped %. Snaps are webcam images: they stay
+  in that private folder (never committed, uploaded or shared).

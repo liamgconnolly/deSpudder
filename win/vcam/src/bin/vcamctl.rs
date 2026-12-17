@@ -102,7 +102,8 @@ mod win {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
         }
-        let out: Option<String> = arg(&args, "--out")?;
+        // snap's --out is its picture folder, not the JSON file
+        let out: Option<String> = if args.first().is_some_and(|a| a == "snap") { None } else { arg(&args, "--out")? };
         let (json, code) = match args.first().map(String::as_str).filter(|_| !args.iter().any(|a| a == "--help" || a == "-h")) {
             Some("run") | Some("serve") if arg::<i32>(&args, "--backlight")?.is_some_and(|b| b < 0) => {
                 return Err("--backlight takes a value of 0 or more (the webcam's range: mftool controls)".into());
@@ -157,9 +158,13 @@ mod win {
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
+            Some("set") => (live_set(&args[1..])?, 0),
+            Some("preset") => (live_preset(args.get(1).ok_or("preset NAME")?)?, 0),
+            Some("cycle") => (live_cycle(args.get(1).ok_or("cycle a,b,c [--secs 6] [--rounds 2]")?, arg(&args, "--secs")?.unwrap_or(6.0), arg(&args, "--rounds")?.unwrap_or(2))?, 0),
+            Some("snap") => (snap(arg(&args, "--presets")?, arg(&args, "--out")?, args.iter().any(|a| a == "--no-live"))?, 0),
             Some("restore-camera") => (restore_camera(arg(&args, "--device")?.unwrap_or(0))?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json] | restore-camera [--device N]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json] | restore-camera [--device N] | set key=value ... | preset NAME | cycle a,b,c [--secs 6] [--rounds 2] | snap [--presets a,b,c] [--no-live] [--out DIR]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -765,7 +770,7 @@ mod win {
         let scale = (w * 9 / 10 / (6 * n)).clamp(4, 24);
         let (x0, y0) = ((w.saturating_sub(n * 6 * scale - scale)) / 2, (h - 7 * scale) / 2);
         for (i, &c) in chars.iter().enumerate() {
-            for (r, bits) in glyph(c).iter().enumerate() {
+            for (r, bits) in clearvideo::snap::glyph(c).iter().enumerate() {
                 for col in 0..5 {
                     if bits >> (4 - col) & 1 == 1 {
                         let x = x0 + (i * 6 + col) * scale;
@@ -778,60 +783,6 @@ mod win {
                     }
                 }
             }
-        }
-    }
-
-    /// A 5x7 glyph, one row per byte (bit 4 is the left column); blank for what the font lacks.
-    fn glyph(c: char) -> [u8; 7] {
-        match c {
-            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-            'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-            'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
-            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
-            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-            '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-            '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-            ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-            '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-            ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
-            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-            '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
-            _ => [0; 7],
         }
     }
 
@@ -927,16 +878,36 @@ mod win {
         path: Option<std::path::PathBuf>,
         stamp: Option<std::time::SystemTime>,
         checked: Option<Instant>,
+        /// When the snap request file was last looked for.
+        snap_checked: Option<Instant>,
     }
 
     impl Watch {
         fn new() -> Watch {
             let path = std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("settings.txt"));
-            Watch { path, stamp: None, checked: None }
+            Watch { path, stamp: None, checked: None, snap_checked: None }
         }
 
-        /// The file's settings when it changed since the last call (checked at most every 200 ms).
-        fn poll(&mut self) -> Option<Settings> {
+        /// Reads the file again at the next poll (after a snap ran other settings through the engine).
+        fn force(&mut self) {
+            (self.stamp, self.checked) = (None, None);
+        }
+
+        /// A pending `vcamctl snap` request (looked for at most every 200 ms; taken: the file is removed).
+        fn snap_request(&mut self) -> Option<String> {
+            if self.snap_checked.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+                return None;
+            }
+            self.snap_checked = Some(Instant::now());
+            let p = app_file("snap-request.txt")?;
+            let text = std::fs::read_to_string(&p).ok()?;
+            let _ = std::fs::remove_file(&p);
+            Some(text)
+        }
+
+        /// The file's settings when it changed since the last call (checked at most every 200 ms), with its text and
+        /// the lines ignored.
+        fn poll(&mut self) -> Option<(Settings, String, Vec<String>)> {
             if self.checked.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
                 return None;
             }
@@ -949,11 +920,138 @@ mod win {
             self.stamp = Some(stamp);
             let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
             let (s, warn) = Settings::parse(&text);
-            for w in warn {
-                eprintln!("settings: {w} (ignored)");
-            }
-            Some(s)
+            Some((s, text, warn))
         }
+    }
+
+    // ------------------------------------------------------------ live tools (M2): set, preset, cycle, snap
+
+    /// A preset's file: `name` itself when it is a path, else NAME.txt in %APPDATA%\deSpudder\presets or in the repo's
+    /// win\presets (found from this program's folder upwards, then from the working folder).
+    fn find_preset(name: &str) -> Res<std::path::PathBuf> {
+        let file = format!("{name}.txt");
+        let mut c: Vec<std::path::PathBuf> = vec![name.into()];
+        c.extend(app_file("presets").map(|d| d.join(&file)));
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            c.extend(start.ancestors().flat_map(|a| [a.join("win").join("presets").join(&file), a.join("presets").join(&file)]));
+        }
+        c.into_iter().find(|p| p.is_file()).ok_or(format!("no preset {name:?} (looked for {file} in %APPDATA%\\deSpudder\\presets and win\\presets)"))
+    }
+
+    /// Writes the live settings file and waits up to 3 s for serve's echo of it (applied.txt).
+    fn write_settings(text: &str) -> Res<String> {
+        let path = app_file("settings.txt").ok_or("no APPDATA")?;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let since = std::time::SystemTime::now();
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let echo = app_file("applied.txt").ok_or("no APPDATA")?;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            if std::fs::metadata(&echo).and_then(|m| m.modified()).is_ok_and(|m| m >= since) {
+                return std::fs::read_to_string(&echo).map_err(|e| e.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok("written; no echo from serve in 3 s (serve applies settings while an app streams the camera)\n".into())
+    }
+
+    /// `vcamctl set key=value ...`: those keys changed in the live settings, the rest kept.
+    fn live_set(kvs: &[String]) -> Res<Vec<(&'static str, String)>> {
+        let pairs: Vec<(&str, &str)> = kvs
+            .iter()
+            .map(|a| a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).ok_or(format!("{a}: expected key=value")))
+            .collect::<Res<_>>()?;
+        let old = app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let echo = write_settings(&clearvideo::snap::set_keys(&old, &pairs))?;
+        eprint!("{echo}");
+        Ok(vec![("echo", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl preset NAME`: the live settings become the preset's, with its name as the title card.
+    fn live_preset(name: &str) -> Res<Vec<(&'static str, String)>> {
+        let path = find_preset(name)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let label = path.file_stem().map_or(name.into(), |s| s.to_string_lossy().to_string());
+        let echo = write_settings(&clearvideo::snap::set_keys(&text, &[("label", &label)]))?;
+        eprint!("{echo}");
+        Ok(vec![("preset", q(&path.display().to_string())), ("echo", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl cycle a,b,c --secs 6 --rounds 2`: each preset live in turn (its title card first), then the settings
+    /// from before put back.
+    fn live_cycle(list: &str, secs: f32, rounds: u32) -> Res<Vec<(&'static str, String)>> {
+        let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+        for n in &names {
+            find_preset(n)?;
+        }
+        let before = app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        for r in 0..rounds {
+            for n in &names {
+                eprintln!("cycle {}/{rounds}: {n}", r + 1);
+                live_preset(n)?;
+                std::thread::sleep(Duration::from_secs_f32(secs.max(1.0)));
+            }
+        }
+        let echo = write_settings(&before)?;
+        Ok(vec![("shown", names.len().to_string()), ("rounds", rounds.to_string()), ("restored", q(echo.trim_end()))])
+    }
+
+    /// `vcamctl snap [--presets a,b,c] [--no-live] [--out DIR]`: serve runs one live moment through the settings in
+    /// force and each preset, writes the labelled picture (raw first) and its numbers to DIR (default the private
+    /// %USERPROFILE%\Projects\deSpudder\recordings\private\snaps) and opens it. Webcam images: they stay there.
+    fn snap(presets: Option<String>, dir: Option<String>, no_live: bool) -> Res<Vec<(&'static str, String)>> {
+        let dir = match dir {
+            Some(d) => std::path::PathBuf::from(d),
+            None => {
+                let home = std::env::var_os("USERPROFILE").ok_or("no USERPROFILE")?;
+                ["Projects", "deSpudder", "recordings", "private", "snaps"].iter().fold(std::path::PathBuf::from(home), |p, c| p.join(c))
+            }
+        };
+        let mut req = format!("dir\t{}\n", dir.display());
+        if !no_live {
+            req += "version\tlive\tlive\n";
+        }
+        for n in presets.iter().flat_map(|p| p.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
+            req += &format!("version\t{n}\t{}\n", find_preset(n)?.display());
+        }
+        let (rq, rs) = (app_file("snap-request.txt").ok_or("no APPDATA")?, app_file("snap-result.txt").ok_or("no APPDATA")?);
+        let _ = std::fs::remove_file(&rs);
+        std::fs::write(&rq, req).map_err(|e| format!("{}: {e}", rq.display()))?;
+        let t = Instant::now();
+        let text = loop {
+            if let Ok(t) = std::fs::read_to_string(&rs) {
+                break t;
+            }
+            if t.elapsed() > Duration::from_secs(15) {
+                let _ = std::fs::remove_file(&rq);
+                return Err("no snap from serve in 15 s (it snaps while an app streams the camera)".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut out = vec![("seconds", format!("{:.2}", t.elapsed().as_secs_f64()))];
+        for l in text.lines() {
+            let f: Vec<&str> = l.splitn(3, '\t').collect();
+            match f[..] {
+                ["error", e] => return Err(format!("snap failed in serve: {e}")),
+                ["image", p] => {
+                    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                    out.push(("image", q(p)));
+                }
+                ["numbers", name, n] => {
+                    eprintln!("{name}: {n}");
+                    out.push(("numbers", q(&format!("{name}: {n}"))));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// `%APPDATA%\deSpudder\<name>`: the live settings and the files the live tools hand over.
+    fn app_file(name: &str) -> Option<std::path::PathBuf> {
+        std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join(name))
     }
 
     #[cfg(test)]
@@ -1050,6 +1148,37 @@ mod win {
         /// session it started in (a new session starts it again from the camera's exposure).
         ae_want: Option<(clearvideo::ae::AeParams, i32)>,
         ae: Option<(u32, clearvideo::ae::Ae)>,
+        /// A `vcamctl snap` in progress (collecting its two frames) and the passes it reuses.
+        snap: Option<Snap>,
+        snap_io: Option<(cv_gpu::Nv12Format, cv_gpu::Nv12In, cv_gpu::Nv12Out)>,
+    }
+
+    /// A snap request: where the picture goes, the versions (label, settings text), and the two consecutive input
+    /// frames as the live engine had them (after the denoiser's delay) with the denoiser's correction for each.
+    struct Snap {
+        dir: std::path::PathBuf,
+        versions: Vec<(String, String)>,
+        frames: Vec<(Vec<u8>, Option<(Vec<f32>, u32, u32)>)>,
+    }
+
+    impl Snap {
+        /// The request file: "dir\t<folder>" then "version\t<label>\t<settings file>" lines ("live" for the
+        /// settings file in force).
+        fn parse(text: &str) -> Snap {
+            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], frames: vec![] };
+            for l in text.lines() {
+                let f: Vec<&str> = l.split('\t').collect();
+                match f[..] {
+                    ["dir", d] => s.dir = d.into(),
+                    ["version", name, path] => {
+                        let t = if path == "live" { app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()) } else { std::fs::read_to_string(path).ok() };
+                        s.versions.push((name.to_string(), t.unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+            s
+        }
     }
 
     impl Engine {
@@ -1078,6 +1207,8 @@ mod win {
                 dn_gain: false,
                 ae_want: None,
                 ae: None,
+                snap: None,
+                snap_io: None,
             })
         }
 
@@ -1085,9 +1216,27 @@ mod win {
         /// pipeline into the next ring slot, then published with sample time `time`.
         /// Applies the settings file when it changed; returns the label to show instead of the video, while it is up.
         fn settings(&mut self) -> Option<&str> {
-            if let Some(s) = self.watch.poll() {
+            if self.snap.is_none()
+                && let Some(req) = self.watch.snap_request()
+            {
+                self.snap = Some(Snap::parse(&req));
+            }
+            if let Some((s, text, warn)) = self.watch.poll() {
+                // every line as applied, and what was ignored: the log and applied.txt (`vcamctl set` prints it)
+                let lines: Vec<&str> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect();
+                let mut echo = format!("applied {}\n", lines.join("; "));
+                for w in &warn {
+                    echo += &format!("ignored: {w}\n");
+                }
+                eprint!("settings: {echo}");
+                if let Some(p) = app_file("applied.txt") {
+                    let _ = std::fs::write(p, &echo);
+                }
                 let (p, d) = s.apply(&mut self.pipe);
-                eprintln!("settings: sharpen {} net {} (level {}) face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.net.level, p.face_max_gain, p.saturation, d.a_max);
+                eprintln!(
+                    "settings: sharpen {} net {} (level {}, neutral {}, chroma {} exp {}) face_gain {} saturation {} warmth {:?} mctf {}",
+                    p.sharpen_amount, p.net.strength, p.net.level, p.net.neutral, p.net.chroma, p.net.chroma_exp, p.face_max_gain, p.saturation, p.warmth, d.a_max
+                );
                 if let Some(v) = s.tonemap {
                     TONEMAP.store(v.to_bits(), Ordering::Relaxed);
                 }
@@ -1194,6 +1343,9 @@ mod win {
                     }
                 }
             }
+            if let Some(job) = self.snap.as_mut().filter(|j| j.frames.len() < 2) {
+                job.frames.push((self.frame.clone(), delta.map(|(d, w, h)| (d.to_vec(), w, h))));
+            }
             input.set_delta(&self.gpu, delta)?;
             if failed {
                 self.dn = None;
@@ -1242,7 +1394,79 @@ mod win {
                     }
                 }
             }
+            if self.snap.as_ref().is_some_and(|j| j.frames.len() == 2) {
+                let job = self.snap.take().unwrap();
+                let t0 = Instant::now();
+                let result = self.run_snap(fmt, job, time).unwrap_or_else(|e| format!("error\t{e:#}\n"));
+                eprintln!("snap: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+                if let Some(p) = app_file("snap-result.txt") {
+                    let _ = std::fs::write(p, result);
+                }
+                // the live settings again from the next frame
+                self.watch.force();
+            }
             Ok(true)
+        }
+
+        /// The snap's two frames through each version: settings applied, the first frame run until the look's EMAs
+        /// settle, then both frames; writes the labelled picture and the numbers beside it and returns the result
+        /// file's text ("image\t<path>" then one "numbers\t<label>\t..." line per version, raw first). The denoiser's
+        /// correction is the live one (its own keys in a version are not applied).
+        fn run_snap(&mut self, fmt: cv_gpu::Nv12Format, job: Snap, time: i64) -> anyhow::Result<String> {
+            const SETTLE: u64 = 10;
+            if self.snap_io.as_ref().is_none_or(|(f, ..)| *f != fmt) {
+                let i = cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?;
+                let o = cv_gpu::Nv12Out::new(&self.gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?;
+                self.snap_io = Some((fmt, i, o));
+            }
+            let (w, h) = (W as usize, H as usize);
+            let (_, sin, sout) = self.snap_io.as_mut().unwrap();
+            let mut raw = vec![];
+            for (f, _) in &job.frames {
+                sin.set_delta(&self.gpu, None)?;
+                let img = sin.convert(&self.gpu, f)?;
+                raw.push(sout.convert(&self.gpu, img)?.to_vec());
+            }
+            let face0 = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
+            let mut lines = vec![format!("numbers\traw\t{}", clearvideo::snap::numbers(&raw[0], &raw[1], &raw[0], w, h, face0))];
+            let mut outs = vec![];
+            let mut ts = time as u64 * 100;
+            for (name, text) in &job.versions {
+                let (s, warn) = Settings::parse(text);
+                s.apply(&mut self.pipe);
+                let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP.load(Ordering::Relaxed)));
+                self.pipe.set_tonemap(tm, s.tone_mid.unwrap_or(TONE_MID.load(Ordering::Relaxed)));
+                let mut out = [vec![], vec![]];
+                for k in 0..SETTLE + 2 {
+                    let i = k.saturating_sub(SETTLE) as usize;
+                    let (frame, delta) = &job.frames[i];
+                    sin.set_delta(&self.gpu, delta.as_ref().map(|(d, dw, dh)| (&d[..], *dw, *dh)))?;
+                    let img = sin.convert(&self.gpu, frame)?;
+                    ts += 1_000_000; // 1 ms a pass: the live clock stays ahead
+                    let done = self.pipe.process_image(&self.gpu, img, ts)?;
+                    let bytes = sout.convert(&self.gpu, done)?;
+                    if k >= SETTLE {
+                        out[i] = bytes.to_vec();
+                    }
+                }
+                let face = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
+                let mut l = format!("numbers\t{name}\t{}", clearvideo::snap::numbers(&out[0], &out[1], &raw[0], w, h, face));
+                if !warn.is_empty() {
+                    l += &format!(" (ignored: {})", warn.join("; "));
+                }
+                lines.push(l);
+                outs.push((name.clone(), std::mem::take(&mut out[0])));
+            }
+            let mut panels = vec![("raw".to_string(), &raw[0][..])];
+            panels.extend(outs.iter().map(|(n, o)| (n.clone(), &o[..])));
+            let (rgb, ow, oh) = clearvideo::snap::compose(&panels, w, h);
+            std::fs::create_dir_all(&job.dir)?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let path = job.dir.join(format!("snap-{stamp}.bmp"));
+            std::fs::write(&path, clearvideo::snap::bmp(&rgb, ow, oh))?;
+            let numbers = lines.join("\n") + "\n";
+            std::fs::write(path.with_extension("txt"), &numbers)?;
+            Ok(format!("image\t{}\n{numbers}", path.display()))
         }
 
         /// The median and p95 of `v`, as "median/p95" (null when empty).
