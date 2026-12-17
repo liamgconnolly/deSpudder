@@ -143,9 +143,9 @@ fn main() -> Result<()> {
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
         left.copy_from_slice(nv12_out.convert(&gpu, img)?);
         let done = pipe.process_image(&gpu, img, frame_ns(i as u64))?;
+        let right = nv12_out.convert(&gpu, done)?;
         // live serve rides out an NPU loss on the last tables; a render's numbers would be void
         ensure!(!pipe.npu_down(), "frame {i}: the NPU failed (see above); the render is void");
-        let right = nv12_out.convert(&gpu, done)?;
         let face = pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
         let boxes = [fixed_box.or(face), Some([0, 0, w, h])];
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
