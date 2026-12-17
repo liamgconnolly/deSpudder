@@ -138,11 +138,14 @@ pub struct NetMix {
     /// How much of the input's colour the net's output keeps (0: the net's own; 1: the input's RGB ratios scaled to
     /// the net's luma, so the net changes brightness only and the chroma per luma stays the camera's).
     pub chroma: f32,
+    /// How that kept colour's chroma follows the net's luma change r: scaled by r^chroma_exp (1: chroma per luma
+    /// kept; 0: the absolute chroma kept; 0.5 between).
+    pub chroma_exp: f32,
 }
 
 impl Default for NetMix {
     fn default() -> NetMix {
-        NetMix { strength: 1.0, neutral: false, level: false, chroma: 0.0 }
+        NetMix { strength: 1.0, neutral: false, level: false, chroma: 0.0, chroma_exp: 1.0 }
     }
 }
 

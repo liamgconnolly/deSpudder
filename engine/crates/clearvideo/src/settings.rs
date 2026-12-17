@@ -49,6 +49,8 @@ pub struct Settings {
     pub net_level: Option<bool>,
     /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 0).
     pub net_chroma: Option<f32>,
+    /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default 1).
+    pub net_chroma_exp: Option<f32>,
     /// Adaptive denoise (`LowBand::auto`; default 0, off): sigma = this x the measured noise, at most `dn_sigma`.
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
@@ -174,9 +176,11 @@ impl Settings {
                             .push(format!("line {}: tone_auto takes off or lo,hi (0 <= lo < hi <= 1), got {v}", n + 1)),
                     }
                 }
-                "net_chroma" => match v.parse::<f32>() {
-                    Ok(x) if (0.0..=1.0).contains(&x) => s.net_chroma = Some(x),
-                    _ => warn.push(format!("line {}: net_chroma takes 0..1, got {v}", n + 1)),
+                "net_chroma" | "net_chroma_exp" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => {
+                        *if k == "net_chroma" { &mut s.net_chroma } else { &mut s.net_chroma_exp } = Some(x)
+                    }
+                    _ => warn.push(format!("line {}: {k} takes 0..1, got {v}", n + 1)),
                 },
                 "net_level" => match v.parse::<bool>() {
                     Ok(b) => s.net_level = Some(b),
@@ -280,6 +284,7 @@ impl Settings {
         p.net.strength = s.net.unwrap_or(p.net.strength);
         p.net.level = s.net_level.unwrap_or(false);
         p.net.chroma = s.net_chroma.unwrap_or(0.0);
+        p.net.chroma_exp = s.net_chroma_exp.unwrap_or(1.0);
         p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
         p.saturation = s.saturation.unwrap_or(p.saturation);
         let mut d = look.denoise_params();
