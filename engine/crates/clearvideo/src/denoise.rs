@@ -40,6 +40,8 @@ pub struct LowBand {
     pub reset: f32,
     /// How many times the reset fired.
     pub resets: u32,
+    /// Set by the caller while a jump is its own exposure step (the engine AE): the reset does not fire then.
+    pub hold_reset: bool,
     /// The noise map: the noise SD in 8-bit code values (the net's sigma x 255); with `auto`, the most it goes to.
     pub sigma: f32,
     /// Adaptive strength (0: off, `sigma` always): sigma = min(auto x the measured noise, `sigma`), where the noise is
@@ -90,7 +92,7 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 6.0, auto: 0.0, noise: None, idle: false, face: None, face_w: 1.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, face: None, face_w: 1.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -109,7 +111,7 @@ impl LowBand {
         let t1 = std::time::Instant::now();
         // a light change: the net's 5-frame window would blend across it (ghosts), so it starts again and the next
         // frames pass unfiltered while it refills
-        let restart = self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
+        let restart = self.reset > 0.0 && !self.hold_reset && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
         self.resets += restart as u32;
         if !restart && self.prev.len() == DN_LEN {
             if let Some(n) = temporal_noise(&self.prev, &self.low) {

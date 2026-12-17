@@ -79,6 +79,11 @@ impl Ae {
         (Ae { params, exp, pending, log_gain: 0.0, over: 0, under: 0, since: DWELL_FRAMES, steps: 0, clipped: 0.0 }, exp)
     }
 
+    /// A step asked for and not yet seen in the frames (the denoiser's light-change reset should ignore its jump).
+    pub fn stepping(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The input pass's gain for this frame (`Nv12In::set_gain`), linear.
     pub fn gain(&self) -> f32 {
         2f32.powf(self.log_gain)

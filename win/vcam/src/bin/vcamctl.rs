@@ -954,9 +954,10 @@ mod win {
     #[test]
     fn restore_file_round_trips() {
         let old = [(true, 4, -6, 1), (false, 8, 1, 2)];
-        let text = format!("{{\"controls\": [{}]}}", old.map(|(c, p, v, f)| format!("[{}, {p}, {v}, {f}]", c as i32)).join(", "));
-        assert_eq!(parse_restore(&text), old);
-        assert!(parse_restore("").is_empty());
+        let rows = old.map(|(c, p, v, f)| format!("[{}, {p}, {v}, {f}]", c as i32)).join(", ");
+        let text = format!("{{\"device\": \"Laptop Webcam Module (2nd Gen)\", \"controls\": [{rows}]}}");
+        assert_eq!(parse_restore(&text), ("Laptop Webcam Module (2nd Gen)".to_string(), old.to_vec()));
+        assert!(parse_restore("").1.is_empty());
     }
 
     #[cfg(test)]
@@ -1141,6 +1142,8 @@ mod win {
                     eprintln!("engine: {r}");
                 }
                 l.face = face;
+                // an AE step's jump reaches the denoiser (undelayed frames) while the step is still pending
+                l.hold_reset = self.ae.as_ref().is_some_and(|(_, a)| a.stepping());
                 match l.process(&mut self.frame, fmt, time) {
                     Ok((t, c)) => {
                         time = t;
@@ -1486,7 +1489,7 @@ mod win {
             latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
             // Camera controls we change (--backlight N, live keys, the engine's AE) go back when this session ends, on
             // every exit (the guard's drop); a crash leaves the restore file, which is applied here first.
-            let mut cam = CamControls { vp: src.cast().ok(), cc: src.cast().ok(), old: load_restore() };
+            let mut cam = CamControls { dev: names[dev_n].clone(), vp: src.cast().ok(), cc: src.cast().ok(), old: load_restore(&names[dev_n]) };
             if !cam.old.is_empty() {
                 eprintln!("webcam: camera controls left changed by an earlier session ({}): restoring them", restore_path().map(|p| p.display().to_string()).unwrap_or_default());
                 cam.restore();
@@ -1571,6 +1574,8 @@ mod win {
     /// else IAMVideoProcAmp; property; value; flags). Saved to the restore file at each change, put back by `restore`
     /// and on drop (every exit of the capture thread, a panic included).
     struct CamControls {
+        /// The webcam's name: the restore file names it, and a file for another camera is left alone.
+        dev: String,
         vp: Option<IAMVideoProcAmp>,
         cc: Option<IAMCameraControl>,
         old: Vec<(bool, i32, i32, i32)>,
@@ -1609,7 +1614,7 @@ mod win {
             };
             if !self.old.iter().any(|o| o.0 == cc && o.1 == prop) {
                 self.old.push((cc, prop, v, f));
-                save_restore(&self.old);
+                save_restore(&self.dev, &self.old);
             }
             let (nv, nf) = match (want == CAM_AUTO, cc) {
                 (true, true) => (v, CameraControl_Flags_Auto.0),
@@ -1647,7 +1652,7 @@ mod win {
                     let _ = std::fs::remove_file(p);
                 }
             } else {
-                save_restore(&self.old);
+                save_restore(&self.dev, &self.old);
             }
         }
     }
@@ -1665,38 +1670,48 @@ mod win {
         std::env::var_os("LOCALAPPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("camera-restore.json"))
     }
 
-    fn save_restore(old: &[(bool, i32, i32, i32)]) {
+    fn save_restore(dev: &str, old: &[(bool, i32, i32, i32)]) {
         let Some(p) = restore_path() else { return };
         let rows: Vec<String> = old.iter().map(|&(cc, prop, v, f)| format!("[{}, {prop}, {v}, {f}]", cc as i32)).collect();
-        let text = format!("{{\"controls\": [{}]}}\n", rows.join(", "));
+        let name: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
+        let text = format!("{{\"device\": \"{name}\", \"controls\": [{}]}}\n", rows.join(", "));
         if let Err(e) = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, text)) {
             eprintln!("webcam: restore file {}: {e}", p.display());
         }
     }
 
-    /// The restore file's controls (none when absent): every integer in it, four per control.
-    fn load_restore() -> Vec<(bool, i32, i32, i32)> {
+    /// The restore file's controls for webcam `dev` (none when absent, or when the file names another camera).
+    fn load_restore(dev: &str) -> Vec<(bool, i32, i32, i32)> {
         let Some(text) = restore_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return vec![] };
-        parse_restore(&text)
+        let (name, old) = parse_restore(&text);
+        let mine: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
+        if name != mine {
+            eprintln!("webcam: the restore file is for {name:?}, not {dev:?}: left alone");
+            return vec![];
+        }
+        old
     }
 
-    fn parse_restore(text: &str) -> Vec<(bool, i32, i32, i32)> {
-        let nums: Vec<i32> = text.split(|c: char| !(c.is_ascii_digit() || c == '-')).filter_map(|t| t.parse().ok()).collect();
-        nums.chunks_exact(4).map(|c| (c[0] != 0, c[1], c[2], c[3])).collect()
+    /// The file's device name and controls: every integer after "controls", four per control.
+    fn parse_restore(text: &str) -> (String, Vec<(bool, i32, i32, i32)>) {
+        let name = text.split_once("\"device\": \"").and_then(|(_, r)| r.split_once('"')).map_or("", |(n, _)| n).to_string();
+        let rest = text.split_once("\"controls\"").map_or("", |(_, r)| r);
+        let nums: Vec<i32> = rest.split(|c: char| !(c.is_ascii_digit() || c == '-')).filter_map(|t| t.parse().ok()).collect();
+        (name, nums.chunks_exact(4).map(|c| (c[0] != 0, c[1], c[2], c[3])).collect())
     }
 
     /// `vcamctl restore-camera`: puts back what the restore file holds on webcam `dev_n`, for a crashed session.
     fn restore_camera(dev_n: usize) -> Res<Vec<(&'static str, String)>> {
-        let old = load_restore();
-        if old.is_empty() {
-            return Ok(vec![("restored", "0".into()), ("note", "\"no restore file: nothing to do\"".into())]);
-        }
         unsafe {
             let (names, devs) = webcams()?;
             let dev = devs.get(dev_n).ok_or(format!("no webcam {dev_n}; cameras seen: {names:?}"))?;
+            let old = load_restore(&names[dev_n]);
+            if old.is_empty() {
+                return Ok(vec![("restored", "0".into()), ("note", "\"no restore file for this webcam: nothing to do\"".into())]);
+            }
             let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
             let n = old.len();
-            let mut cam = CamControls { vp: src.cast().ok(), cc: src.cast().ok(), old };
+            let mut cam = CamControls { dev: names[dev_n].clone(), vp: src.cast().ok(), cc: src.cast().ok(), old };
             cam.restore();
             let left = cam.old.len();
             cam.old.clear(); // kept in the file; no second try on drop
