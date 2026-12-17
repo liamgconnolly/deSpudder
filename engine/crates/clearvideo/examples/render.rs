@@ -5,12 +5,19 @@
 //! (`--side-by-side`: 3840 wide, as the video). The output is processed webcam frames: it must go in the take's own
 //! folder (the private data folder).
 //!
-//!     render <take.nv12> <output.mp4|.nv12> [--start N] [--frames N] [--side-by-side]
-//!         [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]
+//! Without an output it only measures. Either way it prints the temporal noise, input and output, over the face's
+//! box (or `--box x,y,w,h`) and the whole frame: per frame pair, the SD of the luma difference (grain) and of its
+//! 32x32 block means (slow blotches), averaged over the pairs, in 8-bit code values of the BT.709 full-range output.
+//!
+//!     render <take.nv12> [<output.mp4|.nv12>] [--start N] [--frames N] [--side-by-side] [--settings FILE]
+//!         [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]
+//!
+//! `--settings` takes a settings.txt (`clearvideo::settings`: stage switches, look keys) applied before the flags.
 
 use anyhow::{Context, Result, bail, ensure};
 use clearvideo::face::frame_ns;
 use clearvideo::look::Look;
+use clearvideo::settings::Settings;
 use clearvideo::pipeline::{HEIGHT, Pipeline, WIDTH};
 use cv_gpu::{Gpu, Nv12Format, Nv12In, Nv12Out};
 use std::fs::File;
@@ -27,15 +34,27 @@ fn main() -> Result<()> {
         }
     };
     let paths: Vec<&String> = args.iter().take_while(|a| !a.starts_with("--")).collect();
-    let [input, output] = paths[..] else {
-        bail!("usage: render <take.nv12> <output.nv12> [--start N] [--frames N] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]")
+    let (input, output) = match paths[..] {
+        [i] => (PathBuf::from(i), None),
+        [i, o] => (PathBuf::from(i), Some(PathBuf::from(o))),
+        _ => bail!("usage: render <take.nv12> [<output.mp4|.nv12>] [--start N] [--frames N] [--settings FILE] [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]"),
     };
-    let (input, output) = (PathBuf::from(input), PathBuf::from(output));
     let dir = |p: &Path| -> Result<PathBuf> {
         let d = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         d.canonicalize().with_context(|| format!("{}", d.display()))
     };
-    ensure!(dir(&output)? == dir(&input)?, "{}: the output must be in the take's folder (webcam frames stay there)", output.display());
+    if let Some(o) = &output {
+        ensure!(dir(o)? == dir(&input)?, "{}: the output must be in the take's folder (webcam frames stay there)", o.display());
+    }
+    let text = |f: &str| args.iter().position(|a| a == f).map(|i| args.get(i + 1).with_context(|| format!("{f} needs a value"))).transpose();
+    let fixed_box = match text("--box")? {
+        None => None,
+        Some(b) => {
+            let v: Vec<usize> = b.split(',').map(str::parse).collect::<Result<_, _>>().context("--box takes x,y,w,h")?;
+            ensure!(v.len() == 4 && v[2] > 0 && v[3] > 0 && v[0] + v[2] <= WIDTH as usize && v[1] + v[3] <= HEIGHT as usize, "--box: x,y,w,h inside 1920x1080");
+            Some([v[0], v[1], v[2], v[3]])
+        }
+    };
 
     let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input.with_extension("json"))?)?;
     let get = |k: &str| meta[k].as_i64().unwrap_or(-1);
@@ -47,13 +66,34 @@ fn main() -> Result<()> {
     let gpu = Gpu::new()?;
     let mut pipe = Pipeline::new(&gpu, true)?;
     pipe.set_look(&Look::default());
+    let settings = match text("--settings")? {
+        None => Settings::default(),
+        Some(f) => {
+            let (s, warn) = Settings::parse(&std::fs::read_to_string(f).with_context(|| f.clone())?);
+            ensure!(warn.is_empty(), "{f}: {}", warn.join("; "));
+            s
+        }
+    };
+    ensure!(settings.bypass != Some(true), "bypass is vcamctl's: the input half of a side-by-side is the bypass");
+    let (p, d) = settings.apply(&mut pipe);
     pipe.settle();
-    let tonemap = value("--tonemap")?.unwrap_or(0.0) as f32;
+    let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.0);
     ensure!((0.0..=1.0).contains(&tonemap), "--tonemap takes 0..1");
-    pipe.set_tonemap(tonemap, flag("--tone-mid"));
-    let floor = value("--anchor-floor")?;
+    let mid = flag("--tone-mid") || settings.tone_mid == Some(true);
+    pipe.set_tonemap(tonemap, mid);
+    let floor = value("--anchor-floor")?.or(settings.anchor_floor);
     ensure!(floor.is_none_or(|f| f > 0.0 && f <= 1.0), "--anchor-floor takes (0, 1]");
-    pipe.set_anchor(Some(flag("--anchor-unclipped")), floor);
+    pipe.set_anchor(Some(flag("--anchor-unclipped") || settings.anchor_unclipped == Some(true)), floor);
+    eprintln!(
+        "render: tonemap {tonemap}{}, sharpen {} net {} face_gain {} saturation {} mctf {} motion {}",
+        if mid { " mid" } else { "" },
+        p.sharpen_amount,
+        p.net.strength,
+        p.face_max_gain,
+        p.saturation,
+        d.a_max,
+        settings.motion != Some(false)
+    );
 
     let mut nv12_in = Nv12In::new(&gpu, WIDTH, HEIGHT, fmt)?;
     let mut nv12_out = Nv12Out::new(&gpu, WIDTH, HEIGHT, Nv12Format::BT709_FULL)?;
@@ -62,7 +102,7 @@ fn main() -> Result<()> {
     let start = value("--start")?.unwrap_or(0.0) as u64;
     src.seek(SeekFrom::Start(start * bytes as u64))?;
     let frames = value("--frames")?.map_or(usize::MAX, |n| n as usize);
-    let mp4 = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    let mp4 = output.as_ref().is_some_and(|o| o.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")));
     let wide = mp4 || flag("--side-by-side");
     let ow = if wide { 2 * WIDTH } else { WIDTH };
     let mut ffmpeg = None;
@@ -72,15 +112,17 @@ fn main() -> Result<()> {
             .args(["-r", "30", "-color_range", "pc", "-colorspace", "bt709", "-i", "-", "-c:v", "libx264", "-crf", "16"])
             .args(["-pix_fmt", "yuv420p", "-vf", "scale=out_range=tv:out_color_matrix=bt709", "-color_range", "tv"])
             .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart"])
-            .arg(&output)
+            .arg(output.as_ref().unwrap())
             .stdin(std::process::Stdio::piped())
             .spawn()
             .context("starting ffmpeg (needed for .mp4 output)")?;
         let stdin = c.stdin.take().unwrap();
         ffmpeg = Some(c);
         Box::new(stdin)
+    } else if let Some(o) = &output {
+        Box::new(File::create(o)?)
     } else {
-        Box::new(File::create(&output)?)
+        Box::new(std::io::sink())
     };
     let mut out = BufWriter::with_capacity(1 << 22, sink);
     let (w, h) = (WIDTH as usize, HEIGHT as usize);
@@ -89,18 +131,31 @@ fn main() -> Result<()> {
     let mut frame = vec![0u8; bytes];
     let t = std::time::Instant::now();
     let mut i = 0usize;
+    // [face or box, frame][input, output]: (grain, blotch) per frame pair; the previous luma, input and output
+    let mut noise: [[Vec<(f64, f64)>; 2]; 2] = Default::default();
+    let mut prev: [Option<Vec<u8>>; 2] = [None, None];
     while i < frames {
         match src.read_exact(&mut frame) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             r => r.with_context(|| format!("reading frame {i}"))?,
         }
         let img = nv12_in.convert(&gpu, &frame)?;
-        if wide {
-            // the input through the same NV12 output pass, so both halves share range and matrix
-            left.copy_from_slice(nv12_out.convert(&gpu, img)?);
-        }
+        // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
+        left.copy_from_slice(nv12_out.convert(&gpu, img)?);
         let done = pipe.process_image(&gpu, img, frame_ns(i as u64))?;
         let right = nv12_out.convert(&gpu, done)?;
+        let face = pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
+        let boxes = [fixed_box.or(face), Some([0, 0, w, h])];
+        for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
+            for (j, b) in boxes.iter().enumerate() {
+                if let (Some(b), Some(p)) = (b, &prev[k]) {
+                    noise[j][k].push(temporal_noise(p, plane, w, *b));
+                }
+            }
+            let p = prev[k].get_or_insert_with(Vec::new);
+            p.clear();
+            p.extend_from_slice(plane);
+        }
         if wide {
             // Y rows, then UV rows (h / 2 of them, also w bytes each): left half then right half
             for y in 0..h * 3 / 2 {
@@ -119,5 +174,54 @@ fn main() -> Result<()> {
         ensure!(c.wait()?.success(), "ffmpeg failed");
     }
     eprintln!("render: {i} frames from {start} in {:.1} s ({fmt:?}, tonemap {tonemap})", t.elapsed().as_secs_f64());
+    for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
+        let mean = |v: &[(f64, f64)], f: fn(&(f64, f64)) -> f64| v.iter().map(f).sum::<f64>() / v.len().max(1) as f64;
+        let [a, b] = &noise[j];
+        println!(
+            "noise {name}: grain in {:.2} out {:.2}, blotch in {:.2} out {:.2} ({} pairs)",
+            mean(a, |x| x.0),
+            mean(b, |x| x.0),
+            mean(a, |x| x.1),
+            mean(b, |x| x.1),
+            b.len()
+        );
+    }
     Ok(())
+}
+
+/// Over box [x, y, w, h] of two luma planes (row pitch `pitch`): the SD of their difference, and the SD of its 32x32
+/// block means (whole blocks only; the box's own when it is smaller).
+fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> (f64, f64) {
+    let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
+    let (sx, sy) = (w.min(32), h.min(32));
+    let (mut s, mut s2, mut blocks) = (0.0, 0.0, vec![0.0; bw * bh]);
+    for r in 0..h {
+        for c in 0..w {
+            let d = b[(y + r) * pitch + x + c] as f64 - a[(y + r) * pitch + x + c] as f64;
+            s += d;
+            s2 += d * d;
+            if r / sy < bh && c / sx < bw {
+                blocks[r / sy * bw + c / sx] += d / (sx * sy) as f64;
+            }
+        }
+    }
+    let sd = |s: f64, s2: f64, n: f64| (s2 / n - (s / n).powi(2)).max(0.0).sqrt();
+    let (bs, bs2) = blocks.iter().fold((0.0, 0.0), |(s, s2), v| (s + v, s2 + v * v));
+    (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64))
+}
+
+#[test]
+fn temporal_noise_splits_grain_and_blotch() {
+    let (w, h) = (128, 64);
+    let a = vec![100u8; w * h];
+    // a flat +4 shift: no spread at all
+    assert_eq!(temporal_noise(&a, &vec![104u8; w * h], w, [0, 0, w, h]), (0.0, 0.0));
+    // checkerboard +-4: grain 4, the block means cancel
+    let b: Vec<u8> = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { 104 } else { 96 }).collect();
+    let (g, l) = temporal_noise(&a, &b, w, [0, 0, w, h]);
+    assert!((g - 4.0).abs() < 1e-9 && l < 1e-9, "{g} {l}");
+    // the left half +8: half the blocks move, grain and blotch both 4
+    let c: Vec<u8> = (0..w * h).map(|i| if i % w < 64 { 108 } else { 100 }).collect();
+    let (g, l) = temporal_noise(&a, &c, w, [0, 0, w, h]);
+    assert!((g - 4.0).abs() < 1e-9 && (l - 4.0).abs() < 1e-9, "{g} {l}");
 }

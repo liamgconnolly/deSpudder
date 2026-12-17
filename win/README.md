@@ -511,9 +511,12 @@ title card in the camera's video for 3 s after the file changes, then the video 
 returns to its default (tonemap and tone_mid keep their last value).
 
 **GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
-[--frames N] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]` runs a recorded take through the engine
+[--frames N] [--settings FILE] [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]`
+(the output is optional; `--settings` takes a settings.txt, live keys included) runs a recorded take through the engine
 on the Arc and writes the webcam (left) beside the engine's output (right) as H.264 (ffmpeg on PATH); `.nv12` output
-writes the raw frames instead. The output must be in the take's folder. Use it for look comparisons; beforeafter.py
+writes the raw frames instead. The output must be in the take's folder. It prints the frame-to-frame noise, webcam
+and output, over the face box (or `--box`) and the whole frame: grain (SD of the luma difference) and blotch (SD of its
+32x32 block means), in 8-bit code values. Use it for look comparisons; beforeafter.py
 stays the CPU reference for stage-by-stage checks. beforeafter takes the same
 `--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
