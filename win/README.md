@@ -527,7 +527,9 @@ frames prints the scene p95 and the weight), `face_every = 3` (T1 K1: face detec
 `label_secs = 0.5` (how long a `label` card shows, default 1 s; the file is checked every 200 ms),
 `cam_backlight = 0` / `cam_exposure = -7` (webcam controls set mid-stream by `serve`'s capture session: backlight
 compensation, and exposure in log2 seconds, `auto` for the camera's own; removing the key leaves the camera as it is
-until the session ends), `ae = engine` (AE1 trial, default `camera`: the engine sets the webcam's exposure itself,
+until the session ends), `cam_exposure_priority = 0` (AE2: 0 keeps the frame rate, 1 lets the exposure slow it;
+over IKsControl) and `cam_face_detect = 0` (AE2: the camera's own face detection flags, which ships at 3 and drives
+its AE's face metering; 0 turns it off), both through the same restore file, `ae = engine` (AE1 trial, default `camera`: the engine sets the webcam's exposure itself,
 backlight compensation 0 unless `cam_backlight` says otherwise. It is the Raspberry Pi AGC's logic from libcamera:
 the gain that brings the mean (face weighted half) to 0.16 linear, bounded so the top 2% of the frame lands between 0.5
 and 0.8, taken in whole stops at once, no smoothing; once found it holds until the wanted gain stays half a stop darker

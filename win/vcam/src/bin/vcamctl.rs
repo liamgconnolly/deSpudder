@@ -74,6 +74,11 @@ mod win {
         CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual, IAMCameraControl, IAMVideoProcAmp,
         VideoProcAmp_BacklightCompensation, VideoProcAmp_Flags_Auto, VideoProcAmp_Flags_Manual,
     };
+    use windows::Win32::Media::KernelStreaming::{
+        IKsControl, KSIDENTIFIER_0_0, KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
+        KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION, KSPROPERTY_CAMERACONTROL_S, KSPROPERTY_TYPE_GET,
+        KSPROPERTY_TYPE_SET, PROPSETID_VIDCAP_CAMERACONTROL,
+    };
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Memory::*;
@@ -953,8 +958,8 @@ mod win {
     #[cfg(test)]
     #[test]
     fn restore_file_round_trips() {
-        let old = [(true, 4, -6, 1), (false, 8, 1, 2)];
-        let rows = old.map(|(c, p, v, f)| format!("[{}, {p}, {v}, {f}]", c as i32)).join(", ");
+        let old = [(1, 4, -6, 1), (0, 8, 1, 2), (3, 7, 3, 0)];
+        let rows = old.map(|(c, p, v, f)| format!("[{c}, {p}, {v}, {f}]")).join(", ");
         let text = format!("{{\"device\": \"Laptop Webcam Module (2nd Gen)\", \"controls\": [{rows}]}}");
         assert_eq!(parse_restore(&text), ("Laptop Webcam Module (2nd Gen)".to_string(), old.to_vec()));
         assert!(parse_restore("").1.is_empty());
@@ -1097,6 +1102,12 @@ mod win {
                 }
                 if let Some(e) = s.cam_exposure {
                     CAM_EXPOSURE.store(e, Ordering::Relaxed);
+                }
+                if let Some(p) = s.cam_exposure_priority {
+                    CAM_EXP_PRIORITY.store(p, Ordering::Relaxed);
+                }
+                if let Some(f) = s.cam_face_detect {
+                    CAM_FACE_DETECT.store(f, Ordering::Relaxed);
                 }
                 // AE1: off puts the camera's own exposure and backlight compensation back
                 self.ae_want = s.ae().map(|p| (p, s.cam_backlight.unwrap_or(0)));
@@ -1382,6 +1393,9 @@ mod win {
     use clearvideo::settings::CAM_AUTO;
     static CAM_BACKLIGHT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
     static CAM_EXPOSURE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    /// AE2: exposure priority (`cam_exposure_priority`) and the camera's face detection flags (`cam_face_detect`).
+    static CAM_EXP_PRIORITY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
+    static CAM_FACE_DETECT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
     /// The webcam's exposure now (log2 s; `CAM_NONE`: unknown), a request to put every changed control back, and
     /// the capture session's count (the engine's AE starts again in a new session).
     static CAM_EXPOSURE_NOW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
@@ -1486,16 +1500,16 @@ mod win {
             latest.lock().unwrap_or_else(|p| p.into_inner()).yuv = yuv;
             // Camera controls we change (--backlight N, live keys, the engine's AE) go back when this session ends, on
             // every exit (the guard's drop); a crash leaves the restore file, which is applied here first.
-            let mut cam = CamControls { dev: names[dev_n].clone(), vp: src.cast().ok(), cc: src.cast().ok(), old: load_restore(&names[dev_n]) };
+            let mut cam = CamControls::open(&names[dev_n], &src, load_restore(&names[dev_n]));
             if !cam.old.is_empty() {
                 eprintln!("webcam: camera controls left changed by an earlier session ({}): restoring them", restore_path().map(|p| p.display().to_string()).unwrap_or_default());
                 cam.restore();
             }
             let backlight = BACKLIGHT.load(Ordering::Relaxed);
             if backlight >= 0 {
-                cam.set(false, VideoProcAmp_BacklightCompensation.0, backlight);
+                cam.set(PROCAMP, VideoProcAmp_BacklightCompensation.0, backlight);
             }
-            CAM_EXPOSURE_NOW.store(cam.get(true, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
+            CAM_EXPOSURE_NOW.store(cam.get(CAMERA, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
             CAM_SESSION.fetch_add(1, Ordering::Relaxed);
             let _ = ready.send(Ok((names[dev_n].clone(), names.clone())));
             let bytes = W as usize * H as usize * 3 / 2;
@@ -1504,12 +1518,17 @@ mod win {
                 while !stop.load(Ordering::Relaxed) {
                     if CAM_RESTORE.swap(false, Ordering::Relaxed) {
                         cam.restore();
-                        CAM_EXPOSURE_NOW.store(cam.get(true, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
+                        CAM_EXPOSURE_NOW.store(cam.get(CAMERA, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
                     }
-                    for (req, cc, prop) in [(&CAM_BACKLIGHT, false, VideoProcAmp_BacklightCompensation.0), (&CAM_EXPOSURE, true, CameraControl_Exposure.0)] {
+                    for (req, kind, prop) in [
+                        (&CAM_BACKLIGHT, PROCAMP, VideoProcAmp_BacklightCompensation.0),
+                        (&CAM_EXPOSURE, CAMERA, CameraControl_Exposure.0),
+                        (&CAM_EXP_PRIORITY, KS_PRIO, 0),
+                        (&CAM_FACE_DETECT, EXT_FLAGS, KSPROPERTY_CAMERACONTROL_EXTENDED_FACEDETECTION.0),
+                    ] {
                         let want = req.swap(CAM_NONE, Ordering::Relaxed);
                         if want != CAM_NONE {
-                            cam.set(cc, prop, want);
+                            cam.set(kind, prop, want);
                         }
                     }
                     let (mut f, mut t) = (0u32, 0i64);
@@ -1567,78 +1586,132 @@ mod win {
         }
     }
 
-    /// The webcam controls this capture session changed, each with its value and flags before (cc: IAMCameraControl,
-    /// else IAMVideoProcAmp; property; value; flags). Saved to the restore file at each change, put back by `restore`
-    /// and on drop (every exit of the capture thread, a panic included).
+    /// Which interface a camera control goes through (the restore file's first number; 0 and 1 as before).
+    const PROCAMP: i32 = 0; // IAMVideoProcAmp
+    const CAMERA: i32 = 1; // IAMCameraControl
+    const KS_PRIO: i32 = 2; // exposure priority over IKsControl (no IAMCameraControl entry)
+    const EXT_FLAGS: i32 = 3; // an extended control's flags (IMFExtendedCameraController); value = flags
+
+    fn kind_name(kind: i32) -> &'static str {
+        ["procamp", "camera", "ks", "extended"].get(kind as usize).copied().unwrap_or("?")
+    }
+
+    /// Exposure priority over IKsControl: (value, flags) get, or set.
+    unsafe fn ks_prio(ks: &IKsControl, set: Option<(i32, u32)>) -> windows::core::Result<(i32, u32)> {
+        unsafe {
+            let mut p = KSPROPERTY_CAMERACONTROL_S::default();
+            p.Property.Anonymous.Anonymous = KSIDENTIFIER_0_0 {
+                Set: PROPSETID_VIDCAP_CAMERACONTROL,
+                Id: KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY.0 as u32,
+                Flags: if set.is_some() { KSPROPERTY_TYPE_SET } else { KSPROPERTY_TYPE_GET },
+            };
+            if let Some((v, f)) = set {
+                (p.Value, p.Flags) = (v, f);
+            }
+            let (ptr, len) = (&mut p as *mut _ as *mut core::ffi::c_void, size_of::<KSPROPERTY_CAMERACONTROL_S>() as u32);
+            let mut ret = 0u32;
+            ks.KsProperty(&p.Property, len, ptr, len, &mut ret)?;
+            Ok((p.Value, p.Flags))
+        }
+    }
+
+    /// The webcam controls this capture session changed, each with its value and flags before (kind: `PROCAMP`,
+    /// `CAMERA`, `KS_PRIO`, `EXT_FLAGS`; property; value; flags). Saved to the restore file at each change, put back by
+    /// `restore` and on drop (every exit of the capture thread, a panic included).
     struct CamControls {
         /// The webcam's name: the restore file names it, and a file for another camera is left alone.
         dev: String,
         vp: Option<IAMVideoProcAmp>,
         cc: Option<IAMCameraControl>,
-        old: Vec<(bool, i32, i32, i32)>,
+        ks: Option<IKsControl>,
+        ext: Option<IMFExtendedCameraController>,
+        old: Vec<(i32, i32, i32, i32)>,
     }
 
     impl CamControls {
-        fn get(&self, cc: bool, prop: i32) -> Option<(i32, i32)> {
-            let (mut v, mut f) = (0, 0);
-            let ok = unsafe {
-                match (cc, &self.vp, &self.cc) {
-                    (true, _, Some(c)) => c.Get(prop, &mut v, &mut f).is_ok(),
-                    (false, Some(p), _) => p.Get(prop, &mut v, &mut f).is_ok(),
-                    _ => false,
-                }
-            };
-            ok.then_some((v, f))
+        fn open(dev: &str, src: &IMFMediaSource, old: Vec<(i32, i32, i32, i32)>) -> CamControls {
+            let ext = src.cast::<IMFGetService>().ok().and_then(|g| unsafe { g.GetService(&GUID::zeroed()) }.ok());
+            CamControls { dev: dev.to_string(), vp: src.cast().ok(), cc: src.cast().ok(), ks: src.cast().ok(), ext, old }
         }
 
-        fn put(&self, cc: bool, prop: i32, v: i32, f: i32) -> std::result::Result<(), String> {
+        /// An extended control, filter level first, then the first stream (pin-level controls).
+        fn ext_control(&self, id: i32) -> Option<IMFExtendedCameraControl> {
+            let ext = self.ext.as_ref()?;
+            [MF_CAPTURE_ENGINE_MEDIASOURCE.0, 0].into_iter().find_map(|at| unsafe { ext.GetExtendedCameraControl(at, id as u32) }.ok())
+        }
+
+        fn get(&self, kind: i32, prop: i32) -> Option<(i32, i32)> {
+            let (mut v, mut f) = (0, 0);
+            unsafe {
+                match kind {
+                    CAMERA => self.cc.as_ref()?.Get(prop, &mut v, &mut f).ok()?,
+                    PROCAMP => self.vp.as_ref()?.Get(prop, &mut v, &mut f).ok()?,
+                    KS_PRIO => return ks_prio(self.ks.as_ref()?, None).ok().map(|(v, f)| (v, f as i32)),
+                    EXT_FLAGS => return Some((self.ext_control(prop)?.GetFlags() as i32, 0)),
+                    _ => return None,
+                }
+            }
+            Some((v, f))
+        }
+
+        fn put(&self, kind: i32, prop: i32, v: i32, f: i32) -> std::result::Result<(), String> {
+            let missing = || "no such control interface on this source".to_string();
             let r = unsafe {
-                match (cc, &self.vp, &self.cc) {
-                    (true, _, Some(c)) => c.Set(prop, v, f),
-                    (false, Some(p), _) => p.Set(prop, v, f),
-                    _ => return Err("no such control interface on this source".into()),
+                match kind {
+                    CAMERA => self.cc.as_ref().ok_or_else(missing)?.Set(prop, v, f),
+                    PROCAMP => self.vp.as_ref().ok_or_else(missing)?.Set(prop, v, f),
+                    KS_PRIO => ks_prio(self.ks.as_ref().ok_or_else(missing)?, Some((v, f as u32))).map(|_| ()),
+                    EXT_FLAGS => {
+                        let c = self.ext_control(prop).ok_or_else(missing)?;
+                        c.SetFlags(v as u32 as u64).and_then(|_| c.CommitSettings())
+                    }
+                    _ => return Err(missing()),
                 }
             };
             r.map_err(|e| e.to_string())
         }
 
-        /// Sets a control to `want` (`CAM_AUTO`: auto mode at its current value), first saving its value before.
-        fn set(&mut self, cc: bool, prop: i32, want: i32) {
-            let kind = if cc { "camera" } else { "procamp" };
-            let Some((v, f)) = self.get(cc, prop) else {
-                eprintln!("webcam: {kind} control {prop} not available on this source");
+        /// Sets a control to `want` (`CAM_AUTO`: auto mode at its current value; for `EXT_FLAGS`, the flags), first
+        /// saving its value before.
+        fn set(&mut self, kind: i32, prop: i32, want: i32) {
+            let name = kind_name(kind);
+            let Some((v, f)) = self.get(kind, prop) else {
+                eprintln!("webcam: {name} control {prop} not available on this source");
                 return;
             };
-            if !self.old.iter().any(|o| o.0 == cc && o.1 == prop) {
-                self.old.push((cc, prop, v, f));
+            if !self.old.iter().any(|o| o.0 == kind && o.1 == prop) {
+                self.old.push((kind, prop, v, f));
                 save_restore(&self.dev, &self.old);
             }
-            let (nv, nf) = match (want == CAM_AUTO, cc) {
-                (true, true) => (v, CameraControl_Flags_Auto.0),
-                (true, false) => (v, VideoProcAmp_Flags_Auto.0),
-                (false, true) => (want, CameraControl_Flags_Manual.0),
-                (false, false) => (want, VideoProcAmp_Flags_Manual.0),
+            let auto = want == CAM_AUTO;
+            let (nv, nf) = match kind {
+                CAMERA if auto => (v, CameraControl_Flags_Auto.0),
+                CAMERA => (want, CameraControl_Flags_Manual.0),
+                PROCAMP if auto => (v, VideoProcAmp_Flags_Auto.0),
+                PROCAMP => (want, VideoProcAmp_Flags_Manual.0),
+                KS_PRIO => (want, 2), // KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL
+                _ => (want, 0),
             };
-            match self.put(cc, prop, nv, nf) {
+            match self.put(kind, prop, nv, nf) {
                 Ok(()) => {
-                    eprintln!("webcam: {kind} control {prop}: {v} -> {}", if want == CAM_AUTO { "auto".into() } else { nv.to_string() });
-                    if cc && prop == CameraControl_Exposure.0 {
+                    eprintln!("webcam: {name} control {prop}: {v} -> {}", if auto { "auto".into() } else { nv.to_string() });
+                    if kind == CAMERA && prop == CameraControl_Exposure.0 {
                         CAM_EXPOSURE_NOW.store(nv, Ordering::Relaxed);
                     }
                 }
-                Err(e) => eprintln!("webcam: {kind} control {prop} not set to {want}: {e}"),
+                Err(e) => eprintln!("webcam: {name} control {prop} not set to {want}: {e}"),
             }
         }
 
         /// Puts every changed control back (last changed first) and removes the restore file once all went back.
         fn restore(&mut self) {
             let mut failed = vec![];
-            for &(cc, prop, v, f) in self.old.iter().rev() {
-                match self.put(cc, prop, v, f) {
-                    Ok(()) => eprintln!("webcam: {} control {prop} restored to {v} (flags {f})", if cc { "camera" } else { "procamp" }),
+            for &(kind, prop, v, f) in self.old.iter().rev() {
+                match self.put(kind, prop, v, f) {
+                    Ok(()) => eprintln!("webcam: {} control {prop} restored to {v} (flags {f})", kind_name(kind)),
                     Err(e) => {
-                        eprintln!("webcam: {} control {prop} NOT restored to {v} ({e}): kept in the restore file", if cc { "camera" } else { "procamp" });
-                        failed.push((cc, prop, v, f));
+                        eprintln!("webcam: {} control {prop} NOT restored to {v} ({e}): kept in the restore file", kind_name(kind));
+                        failed.push((kind, prop, v, f));
                     }
                 }
             }
@@ -1667,9 +1740,9 @@ mod win {
         std::env::var_os("LOCALAPPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("camera-restore.json"))
     }
 
-    fn save_restore(dev: &str, old: &[(bool, i32, i32, i32)]) {
+    fn save_restore(dev: &str, old: &[(i32, i32, i32, i32)]) {
         let Some(p) = restore_path() else { return };
-        let rows: Vec<String> = old.iter().map(|&(cc, prop, v, f)| format!("[{}, {prop}, {v}, {f}]", cc as i32)).collect();
+        let rows: Vec<String> = old.iter().map(|&(kind, prop, v, f)| format!("[{kind}, {prop}, {v}, {f}]")).collect();
         let name: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
         let text = format!("{{\"device\": \"{name}\", \"controls\": [{}]}}\n", rows.join(", "));
         if let Err(e) = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, text)) {
@@ -1678,7 +1751,7 @@ mod win {
     }
 
     /// The restore file's controls for webcam `dev` (none when absent, or when the file names another camera).
-    fn load_restore(dev: &str) -> Vec<(bool, i32, i32, i32)> {
+    fn load_restore(dev: &str) -> Vec<(i32, i32, i32, i32)> {
         let Some(text) = restore_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return vec![] };
         let (name, old) = parse_restore(&text);
         let mine: String = dev.chars().filter(|c| *c != '"' && *c != '\\').collect();
@@ -1690,11 +1763,11 @@ mod win {
     }
 
     /// The file's device name and controls: every integer after "controls", four per control.
-    fn parse_restore(text: &str) -> (String, Vec<(bool, i32, i32, i32)>) {
+    fn parse_restore(text: &str) -> (String, Vec<(i32, i32, i32, i32)>) {
         let name = text.split_once("\"device\": \"").and_then(|(_, r)| r.split_once('"')).map_or("", |(n, _)| n).to_string();
         let rest = text.split_once("\"controls\"").map_or("", |(_, r)| r);
         let nums: Vec<i32> = rest.split(|c: char| !(c.is_ascii_digit() || c == '-')).filter_map(|t| t.parse().ok()).collect();
-        (name, nums.chunks_exact(4).map(|c| (c[0] != 0, c[1], c[2], c[3])).collect())
+        (name, nums.chunks_exact(4).map(|c| (c[0], c[1], c[2], c[3])).collect())
     }
 
     /// `vcamctl restore-camera`: puts back what the restore file holds on webcam `dev_n`, for a crashed session.
@@ -1708,7 +1781,7 @@ mod win {
             }
             let src: IMFMediaSource = dev.ActivateObject().map_err(|e| format!("activate: {e}"))?;
             let n = old.len();
-            let mut cam = CamControls { dev: names[dev_n].clone(), vp: src.cast().ok(), cc: src.cast().ok(), old };
+            let mut cam = CamControls::open(&names[dev_n], &src, old);
             cam.restore();
             let left = cam.old.len();
             cam.old.clear(); // kept in the file; no second try on drop

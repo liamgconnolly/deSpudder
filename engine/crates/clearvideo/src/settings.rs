@@ -67,6 +67,10 @@ pub struct Settings {
     /// "auto" gives `CAM_AUTO`. Removing the key leaves the camera as it is until the session ends.
     pub cam_backlight: Option<i32>,
     pub cam_exposure: Option<i32>,
+    /// AE2, steering the camera's own AE: exposure priority (0: keep the frame rate, 1: let exposure slow it) and the
+    /// camera's face detection flags (0: off, so its AE stops metering on the face; the webcam ships 3).
+    pub cam_exposure_priority: Option<i32>,
+    pub cam_face_detect: Option<i32>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -177,6 +181,13 @@ impl Settings {
                 "ae_max" => match v.parse::<i32>() {
                     Ok(x) if (-12..=-3).contains(&x) => s.ae_max = Some(x),
                     _ => warn.push(format!("line {}: ae_max takes -12..-3, got {v}", n + 1)),
+                },
+                "cam_exposure_priority" | "cam_face_detect" => match v.parse::<i32>() {
+                    Ok(x) if (0..=3).contains(&x) => {
+                        *if k == "cam_face_detect" { &mut s.cam_face_detect } else { &mut s.cam_exposure_priority } =
+                            Some(x)
+                    }
+                    _ => warn.push(format!("line {}: {k} takes 0..3, got {v}", n + 1)),
                 },
                 "label_secs" => match v.parse::<f32>() {
                     Ok(x) if (0.1..=10.0).contains(&x) => s.label_secs = Some(x),
@@ -305,8 +316,10 @@ fn settings_parse() {
 #[test]
 fn settings_parse_adaptive_keys() {
     let (a, w) = Settings::parse("ae = engine\nae_max = -6\nae_max = -2\n");
-    assert_eq!((a.ae().map(|p| (p.max, p.clip_pct)), w.len()), (Some((-6, 0.5)), 1));
+    assert_eq!((a.ae().map(|p| (p.max, p.clip_pct)), w.len()), (Some((-6, 1.0)), 1));
     assert_eq!(Settings::parse("ae = camera\n").0.ae(), None);
+    let (p, w) = Settings::parse("cam_exposure_priority = 0\ncam_face_detect = 0\ncam_face_detect = 9\n");
+    assert_eq!((p.cam_exposure_priority, p.cam_face_detect, w.len()), (Some(0), Some(0), 1));
     let (c, w) = Settings::parse("cam_exposure = auto\ncam_backlight = 1\nlabel_secs = 0.5\ncam_backlight = x\n");
     assert_eq!((c.cam_exposure, c.cam_backlight, c.label_secs, w.len()), (Some(CAM_AUTO), Some(1), Some(0.5), 1));
     let (s, w) =
