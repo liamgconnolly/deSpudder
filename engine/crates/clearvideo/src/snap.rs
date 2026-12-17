@@ -1,16 +1,80 @@
-//! The live comparison tools' pure parts (vcamctl snap, set, preset, cycle): editing the settings file's keys, the
+//! The live comparison tools' pure parts (vcamctl snap, set, preset, cycle): editing the settings file's keys, writing
+//! the hand-over files whole, serve's echo and the snap request's lines, the
 //! side-by-side picture of one frame through several presets (BT.709 full-range NV12 in, a labelled 24-bit BMP out),
 //! the 5x7 font the title card shares, and one line of numbers per version.
 
 use crate::metrics::{distance, lab_means, spatial_grain, temporal_noise};
 
+/// A settings line's key: the part before `#`, before `=`, trimmed (None for comments, blanks and bad lines).
+fn line_key(l: &str) -> Option<String> {
+    l.split('#').next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_string())
+}
+
 /// `text` (a settings file) with each `(key, value)` set: earlier lines for that key dropped, `key = value` appended.
 pub fn set_keys(text: &str, kvs: &[(&str, &str)]) -> String {
-    let key = |l: &str| l.split('#').next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_string());
-    let mut out: Vec<&str> = text.lines().filter(|l| key(l).is_none_or(|k| !kvs.iter().any(|(q, _)| *q == k))).collect();
+    let mut out: Vec<&str> = text.lines().filter(|l| line_key(l).is_none_or(|k| !kvs.iter().any(|(q, _)| *q == k))).collect();
     let added: Vec<String> = kvs.iter().map(|(k, v)| format!("{k} = {v}")).collect();
     out.extend(added.iter().map(String::as_str));
     out.join("\n") + "\n"
+}
+
+/// `text` with every line setting one of `keys` dropped, comments and other lines kept: those keys back to default.
+pub fn drop_keys(text: &str, keys: &[&str]) -> String {
+    let out: Vec<&str> = text.lines().filter(|l| line_key(l).is_none_or(|k| !keys.contains(&k.as_str()))).collect();
+    if out.is_empty() { String::new() } else { out.join("\n") + "\n" }
+}
+
+/// Writes `text` to `path` through a temp file in the same folder renamed over it, so a reader (serve, the settings
+/// app, vcamctl) never sees half a file; a rename refused while another process has the file open is retried once.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
+    let r = std::fs::write(&tmp, text).and_then(|_| {
+        std::fs::rename(&tmp, path).or_else(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::rename(&tmp, path)
+        })
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// serve's applied.txt for a settings file's `text`: every line as applied, then what was ignored (`vcamctl set` and
+/// the settings app match its first line).
+pub fn render_applied(text: &str, warnings: &[String]) -> String {
+    let lines: Vec<&str> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect();
+    let mut echo = format!("applied {}\n", lines.join("; "));
+    for w in warnings {
+        echo += &format!("ignored: {w}\n");
+    }
+    echo
+}
+
+/// The snap request serve takes: "dir\t<folder>" then "version\t<label>\t<settings file or live>" per version.
+pub fn snap_request(dir: &str, versions: &[(&str, &str)]) -> String {
+    let mut req = format!("dir\t{dir}\n");
+    for (label, path) in versions {
+        req += &format!("version\t{label}\t{path}\n");
+    }
+    req
+}
+
+/// A snap request's folder (None when it names none: serve then refuses it) and its (label, settings file) versions.
+pub fn parse_snap_request(text: &str) -> (Option<String>, Vec<(String, String)>) {
+    let (mut dir, mut versions) = (None, vec![]);
+    for l in text.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        match f[..] {
+            ["dir", d] if !d.is_empty() => dir = Some(d.to_string()),
+            ["version", name, path] => versions.push((name.to_string(), path.to_string())),
+            _ => {}
+        }
+    }
+    (dir, versions)
 }
 
 /// RGB (row-major, 3 bytes a pixel) of an NV12 frame `w` x `h` (BT.709 full range), downscaled by 2.
@@ -190,6 +254,53 @@ mod tests {
         let t = "tonemap = 0.5\n# a note\nnet = 1 # full\nsharpen = 0\n";
         assert_eq!(set_keys(t, &[("net", "0.5"), ("warmth", "1")]), "tonemap = 0.5\n# a note\nsharpen = 0\nnet = 0.5\nwarmth = 1\n");
         assert_eq!(set_keys("", &[("a", "1")]), "a = 1\n");
+    }
+
+    #[test]
+    fn drop_keys_keeps_comments() {
+        let t = "# top\ntonemap = 0.5 # x\nnet = 1 # full\n# net = 2\n";
+        assert_eq!(drop_keys(t, &["net"]), "# top\ntonemap = 0.5 # x\n# net = 2\n");
+        assert_eq!(drop_keys("net = 1\n", &["net"]), "");
+        assert_eq!(drop_keys("a = 1\nnet = 1", &["net", "b"]), "a = 1\n");
+    }
+
+    #[test]
+    fn render_applied_echoes_lines_and_warnings() {
+        let e = render_applied("# c\ntonemap = 0.5 # x\n\nnet = 0\n", &["line 3: bad".into()]);
+        assert_eq!(e, "applied tonemap = 0.5; net = 0\nignored: line 3: bad\n");
+    }
+
+    #[test]
+    fn snap_request_round_trips() {
+        let r = snap_request(r"C:\Users\l\snaps", &[("live", "live"), ("b-w7", r"C:\p\b-w7.txt")]);
+        let (dir, v) = parse_snap_request(&r);
+        assert_eq!(dir.as_deref(), Some(r"C:\Users\l\snaps"));
+        assert_eq!(v, [("live".to_string(), "live".to_string()), ("b-w7".into(), r"C:\p\b-w7.txt".into())]);
+        assert_eq!(parse_snap_request("version\tlive\tlive\n").0, None);
+        assert_eq!(parse_snap_request("dir\t\n").0, None);
+    }
+
+    #[test]
+    fn write_atomic_two_writers() {
+        let dir = std::env::temp_dir().join(format!("despudder-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.txt");
+        let texts = ["a = 1\n".repeat(2000), "b = 2\n".repeat(3000)];
+        std::thread::scope(|s| {
+            for t in &texts {
+                let p = &p;
+                s.spawn(move || (0..50).for_each(|_| write_atomic(p, t).unwrap()));
+            }
+            s.spawn(|| {
+                for _ in 0..200 {
+                    if let Ok(r) = std::fs::read_to_string(&p) {
+                        assert!(texts.contains(&r), "half a file: {} bytes", r.len());
+                    }
+                }
+            });
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temp file was left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Builds the Windows tools in win/ (mftool, ovbench, vkprobe, vcam) so the laptop can download the .exe files without installing Rust:
+# Builds the Windows tools in win/ (mftool, ovbench, vkprobe, vcam, ui) so the laptop can download the .exe files without installing Rust:
 #   see win/README.md
 name: mftool
 on:
@@ -10,21 +10,21 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        tool: [mftool, ovbench, vkprobe, vcam]
+        tool: [mftool, ovbench, vkprobe, vcam, ui]
     defaults:
       run:
         working-directory: win/${{ matrix.tool }}
     steps:
       - uses: actions/checkout@v4
-      # glslc (shaderc) for the engine's shaders: vcamctl --enhance links the engine crates
-      - if: matrix.tool == 'vcam'
+      # glslc (shaderc) for the engine's shaders: vcamctl --enhance and ui link the engine crates
+      - if: matrix.tool == 'vcam' || matrix.tool == 'ui'
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: shaderc
           create-args: shaderc
           condarc: |
             channels: [conda-forge]
-      - if: matrix.tool == 'vcam'
+      - if: matrix.tool == 'vcam' || matrix.tool == 'ui'
         run: echo "$env:MAMBA_ROOT_PREFIX\envs\shaderc\Library\bin" >> $env:GITHUB_PATH
         shell: pwsh
       # rustup 1.28+ no longer installs a rust-toolchain.toml pin on demand: install it first (vcam pins one).

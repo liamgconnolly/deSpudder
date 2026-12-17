@@ -19,6 +19,13 @@ pub const CONTRAST_LOCAL: f32 = 0.15;
 pub const SHARPEN: f32 = 0.0;
 /// vcamctl's tone map strength when neither the file nor `--tonemap` sets it.
 pub const TONEMAP: f32 = 0.0;
+/// vcamctl's tone map keeps the midtones when neither the file nor `--tonemap` sets it (`--tonemap S` alone: off).
+pub const TONE_MID: bool = true;
+/// FastDVDnet's history restart threshold (`dn_reset`), in code values of frame mean.
+pub const DN_RESET: f32 = 3.0;
+/// The colour net's kept camera colour and its chroma exponent (`net_chroma`, `net_chroma_exp`; B-w7).
+pub const NET_CHROMA: f32 = 1.0;
+pub const NET_CHROMA_EXP: f32 = 0.5;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Settings {
@@ -55,7 +62,7 @@ pub struct Settings {
     /// Its noise map, the noise SD in 8-bit code values (with `dn_auto`: the cap; default `DN_SIGMA`).
     pub dn_sigma: Option<f32>,
     /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
-    /// (a light change; default 3, 0 = never).
+    /// (a light change; default `DN_RESET`, 0 = never).
     pub dn_reset: Option<f32>,
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
@@ -69,9 +76,9 @@ pub struct Settings {
     pub face_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
     pub net_level: Option<bool>,
-    /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 1, B-w7).
+    /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default `NET_CHROMA`, B-w7).
     pub net_chroma: Option<f32>,
-    /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default 0.5, B-w7).
+    /// How the kept colour's chroma follows the net's brightening (`NetMix::chroma_exp`, 0..1; default `NET_CHROMA_EXP`, B-w7).
     pub net_chroma_exp: Option<f32>,
     /// C1 K2, the colour step (`cv_post::ColourStep`, each 0..1, default 0 = off): auto white balance strength, the
     /// S-curve's contrast, vibrance.
@@ -346,8 +353,8 @@ impl Settings {
         p.sharpen_amount = s.sharpen.unwrap_or(SHARPEN);
         p.net.strength = s.net.unwrap_or(p.net.strength);
         p.net.level = s.net_level.unwrap_or(true);
-        p.net.chroma = s.net_chroma.unwrap_or(1.0);
-        p.net.chroma_exp = s.net_chroma_exp.unwrap_or(0.5);
+        p.net.chroma = s.net_chroma.unwrap_or(NET_CHROMA);
+        p.net.chroma_exp = s.net_chroma_exp.unwrap_or(NET_CHROMA_EXP);
         p.colour.wb_auto = s.wb_auto.unwrap_or(p.colour.wb_auto);
         p.colour.contrast = s.contrast.unwrap_or(p.colour.contrast);
         p.colour.vibrance = s.vibrance.unwrap_or(p.colour.vibrance);
@@ -358,6 +365,11 @@ impl Settings {
         let mut d = look.denoise_params();
         d.a_max = s.mctf.unwrap_or(d.a_max);
         (look, p, d)
+    }
+
+    /// `Look::parse`'s error for the look lines (which `look()` then drops, all of them), None when they parse.
+    pub fn look_error(&self) -> Option<String> {
+        Look::parse(&self.look).err().map(|e| format!("{e:#}"))
     }
 
     /// The denoiser's OpenVINO device ("NPU", "GPU", "CPU"), None when off.
@@ -373,7 +385,7 @@ impl Settings {
     }
 
     /// Applies the look, its overrides and the anchor's to `pipe` (from the next frame); the tone map is the caller's
-    /// (vcamctl keeps the last value when the file stops setting it). Returns what it applied.
+    /// (vcamctl: the file's value, else its `--tonemap` / `--tone-mid` start value). Returns what it applied.
     pub fn apply(&self, pipe: &mut Pipeline) -> (LookParams, DenoiseParams) {
         let (look, p, d) = self.look();
         pipe.set_look_params(&look, &p, d);
@@ -453,8 +465,20 @@ fn settings_parse_colour_keys() {
 #[test]
 fn empty_settings_are_b_w7() {
     let (_, p, _) = Settings::parse("").0.look();
-    assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, 1.0, 0.5, FACE_GAIN));
+    assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, NET_CHROMA, NET_CHROMA_EXP, FACE_GAIN));
     assert_eq!(p.colour.local, CONTRAST_LOCAL);
     assert_eq!(p.sharpen_amount, SHARPEN);
     assert_eq!(Settings::parse("tone_auto = off").0.tone_auto, Some(None));
+}
+
+#[test]
+fn default_consts_parse_clean() {
+    assert_eq!((NET_CHROMA, NET_CHROMA_EXP, DN_RESET, TONE_MID), (1.0, 0.5, 3.0, true));
+    let (s, w) = Settings::parse(&format!(
+        "tone_mid = {TONE_MID}\ndn_reset = {DN_RESET}\nnet_chroma = {NET_CHROMA}\nnet_chroma_exp = {NET_CHROMA_EXP}\n"
+    ));
+    assert!(w.is_empty() && s.look_error().is_none(), "{w:?}");
+    let ((_, p, _), (_, d, _)) = (s.look(), Settings::parse("").0.look());
+    assert_eq!((p.net.chroma, p.net.chroma_exp), (d.net.chroma, d.net.chroma_exp));
+    assert!(Settings::parse("denoise = loud\n").0.look_error().is_some());
 }
