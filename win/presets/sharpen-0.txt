@@ -1,0 +1,2 @@
+# The code defaults with the sharpen off (Rev 3: how much face grain the sharpen adds).
+sharpen = 0
