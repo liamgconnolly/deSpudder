@@ -1,5 +1,6 @@
 //! YuNet's face decode: `bench/camera_probe.decode_faces` on the float outputs of the 640x640 net, ported as is
-//! (float32 arithmetic where numpy's is float32, f64 where Python's is).
+//! (float32 arithmetic where numpy's is float32, f64 where Python's is); and BlazeFace full range's
+//! ([`decode_blaze`]), into the same boxes.
 
 /// The face-detection input: the 640x360 stretched luma (`cv-pre`'s face pass), the top rows of the 640x640 net input.
 pub const FACE_LUMA_LEN: usize = 640 * 360;
@@ -54,11 +55,11 @@ impl Faces {
     }
 }
 
+/// A cell over the threshold: its score and box (centre x, y, width, height in 640x360 pixels).
 #[derive(Clone, Copy, Default)]
 struct Candidate {
     score: f32,
-    stride: usize,
-    cell: usize,
+    b: [f32; 4],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -82,12 +83,16 @@ fn core_is_empty(w: i64, h: i64) -> bool {
     w.div_euclid(5) >= (4 * w).div_euclid(5) || h.div_euclid(5) >= (4 * h).div_euclid(5)
 }
 
+/// YuNet's box of a cell (`_face_box`'s centre and size).
+fn yunet_box(bbox: [&[f32]; 3], stride: usize, cell: usize) -> [f32; 4] {
+    let (st, cols) = (STRIDES[stride] as f32, COLS[stride]);
+    let b = &bbox[stride][4 * cell..][..4];
+    [((cell % cols) as f32 + b[0]) * st, ((cell / cols) as f32 + b[1]) * st, b[2].exp() * st, b[3].exp() * st]
+}
+
 /// `_face_box` of a candidate: None when its face core is empty.
-fn cell_box(bbox: [&[f32]; 3], c: &Candidate) -> Option<Boxed> {
-    let (st, cols) = (STRIDES[c.stride] as f32, COLS[c.stride]);
-    let b = &bbox[c.stride][4 * c.cell..][..4];
-    let (cx, cy) = (((c.cell % cols) as f32 + b[0]) * st, ((c.cell / cols) as f32 + b[1]) * st);
-    let (bw, bh) = (b[2].exp() * st, b[3].exp() * st);
+fn cell_box(c: &Candidate) -> Option<Boxed> {
+    let [cx, cy, bw, bh] = c.b;
     let (x0, y0) = ((cx - bw / 2.0).max(0.0), (cy - bh / 2.0).max(0.0));
     let (x1, y1) = ((cx + bw / 2.0).min(FRAME.0), (cy + bh / 2.0).min(FRAME.1));
     // int() truncates toward zero; the products are float32 as numpy has them.
@@ -106,39 +111,88 @@ fn cell_box(bbox: [&[f32]; 3], c: &Candidate) -> Option<Boxed> {
 /// with a better survivor is above [`NMS_IOU`], faces narrower than 2/5 of the widest survivor go, and the
 /// [`MAX_FACES`] best remain. Fixed arrays only: no allocation.
 pub fn decode(cls: [&[f32]; 3], obj: [&[f32]; 3], bbox: [&[f32]; 3]) -> Faces {
-    let mut cands = [Candidate::default(); SCRATCH];
-    let mut n = 0;
+    let mut top = Top::default();
     for k in 0..3 {
         for (cell, (&c, &o)) in cls[k].iter().zip(obj[k]).enumerate() {
-            let score = (c.clamp(0.0, 1.0) * o.clamp(0.0, 1.0)).sqrt();
-            // Not above the worst of a full scratch: later in the order than everything in it, so out.
-            if score < FACE_THRESHOLD || (n == SCRATCH && score <= cands[SCRATCH - 1].score) {
-                continue;
-            }
-            let mut at = n.min(SCRATCH - 1);
-            n = (n + 1).min(SCRATCH);
-            while at > 0 && cands[at - 1].score < score {
-                cands[at] = cands[at - 1];
-                at -= 1;
-            }
-            cands[at] = Candidate { score, stride: k, cell };
+            top.offer((c.clamp(0.0, 1.0) * o.clamp(0.0, 1.0)).sqrt(), || yunet_box(bbox, k, cell));
         }
     }
-    let mut kept = [Boxed::default(); SCRATCH];
-    let mut nk = 0;
-    for c in &cands[..n] {
-        let Some(b) = cell_box(bbox, c) else { continue };
-        if !kept[..nk].iter().any(|k| overlap_above_limit(&k.clip, &b.clip)) {
-            kept[nk] = b;
-            nk += 1;
+    top.faces()
+}
+
+/// BlazeFace full range's anchors per side (stride 4 on its 192x192 input; one fixed-size anchor a cell).
+const BLAZE_GRID: usize = 48;
+pub const BLAZE_ANCHORS: usize = BLAZE_GRID * BLAZE_GRID;
+/// The 640x360 frame letterboxed into BlazeFace's square: 640 pixels a side, 140 of them above the frame.
+const BLAZE_SIDE: f32 = 640.0;
+const BLAZE_TOP: f32 = 140.0;
+
+/// The faces of BlazeFace full range's outputs (`win/prep_blazeface.py`): `reg`, 16 values per anchor (box centre
+/// x, y and size w, h in 192-input pixels, then six keypoints, not read) and `logit`, one per anchor. As MediaPipe's
+/// face_detection graph: score = sigmoid(clamp(logit, ±100)), at least 0.6; the box is the anchor's centre plus
+/// the offset. Then as [`decode`] (its greedy NMS at IoU 0.3, where MediaPipe averages the overlapping boxes).
+pub fn decode_blaze(reg: &[f32], logit: &[f32]) -> Faces {
+    let mut top = Top::default();
+    for (a, (r, &l)) in reg.as_chunks::<16>().0.iter().zip(logit).take(BLAZE_ANCHORS).enumerate() {
+        let score = 1.0 / (1.0 + (-l.clamp(-100.0, 100.0)).exp());
+        top.offer(score, || {
+            let (ax, ay) = (
+                ((a % BLAZE_GRID) as f32 + 0.5) / BLAZE_GRID as f32,
+                ((a / BLAZE_GRID) as f32 + 0.5) / BLAZE_GRID as f32,
+            );
+            let s = BLAZE_SIDE / 192.0;
+            [(ax * 192.0 + r[0]) * s, (ay * 192.0 + r[1]) * s - BLAZE_TOP, r[2] * s, r[3] * s]
+        });
+    }
+    top.faces()
+}
+
+/// The [`SCRATCH`] best candidates, best first; ties keep the order offered.
+struct Top {
+    cands: [Candidate; SCRATCH],
+    n: usize,
+}
+
+impl Default for Top {
+    fn default() -> Top {
+        Top { cands: [Candidate::default(); SCRATCH], n: 0 }
+    }
+}
+
+impl Top {
+    fn offer(&mut self, score: f32, b: impl FnOnce() -> [f32; 4]) {
+        let (cands, n) = (&mut self.cands, &mut self.n);
+        // Not above the worst of a full scratch: later in the order than everything in it, so out.
+        if score < FACE_THRESHOLD || (*n == SCRATCH && score <= cands[SCRATCH - 1].score) {
+            return;
         }
+        let mut at = (*n).min(SCRATCH - 1);
+        *n = (*n + 1).min(SCRATCH);
+        while at > 0 && cands[at - 1].score < score {
+            cands[at] = cands[at - 1];
+            at -= 1;
+        }
+        cands[at] = Candidate { score, b: b() };
     }
-    let widest = kept[..nk].iter().map(|b| u64::from(b.rect[2])).max().unwrap_or(0);
-    let mut faces = Faces::default();
-    for b in kept[..nk].iter().filter(|b| 5 * u64::from(b.rect[2]) >= 2 * widest).take(MAX_FACES) {
-        faces.push(Face { rect: b.rect, score: b.score });
+
+    fn faces(&self) -> Faces {
+        let (cands, n) = (&self.cands, self.n);
+        let mut kept = [Boxed::default(); SCRATCH];
+        let mut nk = 0;
+        for c in &cands[..n] {
+            let Some(b) = cell_box(c) else { continue };
+            if !kept[..nk].iter().any(|k| overlap_above_limit(&k.clip, &b.clip)) {
+                kept[nk] = b;
+                nk += 1;
+            }
+        }
+        let widest = kept[..nk].iter().map(|b| u64::from(b.rect[2])).max().unwrap_or(0);
+        let mut faces = Faces::default();
+        for b in kept[..nk].iter().filter(|b| 5 * u64::from(b.rect[2]) >= 2 * widest).take(MAX_FACES) {
+            faces.push(Face { rect: b.rect, score: b.score });
+        }
+        faces
     }
-    faces
 }
 
 #[cfg(test)]
@@ -200,5 +254,25 @@ mod tests {
         let faces = out.decode();
         assert_eq!(faces.len(), MAX_FACES);
         assert_eq!(faces.as_slice()[0].score, 0.9);
+    }
+
+    #[test]
+    fn blaze_anchor_box_and_threshold() {
+        let (mut reg, mut logit) = (vec![0.0; 16 * BLAZE_ANCHORS], vec![-10.0; BLAZE_ANCHORS]);
+        // anchor (row 20, col 20): centre 20.5 x 4 input pixels, 273.3 in the 640 square, 133.3 below the
+        // frame's top; a 19.2-pixel box is 64 in 640x360, 192 at 1080p
+        let a = 20 * 48 + 20;
+        (logit[a], reg[16 * a + 2], reg[16 * a + 3]) = (2.0, 19.2, 19.2);
+        // just under 0.6 (sigmoid(0.4) = 0.599): never a candidate
+        logit[30 * 48 + 40] = 0.4;
+        let faces = decode_blaze(&reg, &logit);
+        assert_eq!(faces.len(), 1);
+        let [x, y, w, h] = faces.as_slice()[0].rect;
+        assert!(
+            x.abs_diff(724) <= 1 && y.abs_diff(304) <= 1 && w.abs_diff(192) <= 1 && h.abs_diff(192) <= 1,
+            "{:?}",
+            faces
+        );
+        assert!((faces.as_slice()[0].score - 0.8808).abs() < 1e-3);
     }
 }

@@ -1,0 +1,3 @@
+# The code defaults (B-w7 with contrast_local 0.15) with LaverNet as the low-band denoiser instead of FastDVDnet:
+# causal (one frame of lag, not three), one net run a frame, no noise input (dn_sigma and dn_auto's level do not reach it).
+dn_model = laver

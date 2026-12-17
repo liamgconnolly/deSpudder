@@ -81,11 +81,13 @@ fn main() -> Result<()> {
     let mut dn = match settings.dn_device() {
         None => None,
         Some(d) => {
-            let mut l = clearvideo::denoise::LowBand::open_default(d, settings.dn_causal == Some(true))?;
+            let mut l = clearvideo::denoise::LowBand::open_default(d, settings.dn_causal == Some(true), settings.dn_model.as_deref() == Some("laver"))?;
             l.sigma = settings.dn_sigma.unwrap_or(6.0);
             l.reset = settings.dn_reset.unwrap_or(3.0);
             l.auto = settings.dn_auto.unwrap_or(0.0);
             l.face_w = settings.dn_face.unwrap_or(1.0);
+            l.mix = settings.dn_mix.unwrap_or(1.0);
+            l.wait_open()?;
             eprintln!("render: denoiser on {d}, sigma {}, reset {}, causal {} (the output lags the input by {} frames)", l.sigma, l.reset, l.causal, if l.causal { 1 } else { 3 });
             Some(l)
         }

@@ -873,10 +873,11 @@ mod win {
     /// How long a settings label stays on screen by default (`label_secs`).
     const CARD_S: f32 = 1.0;
 
-    /// The settings file watch: its path, the modification time last read, and when it was last checked.
+    /// The settings file watch: its path, the modification time last read (Some(None): read as missing), and when it
+    /// was last checked.
     struct Watch {
         path: Option<std::path::PathBuf>,
-        stamp: Option<std::time::SystemTime>,
+        stamp: Option<Option<std::time::SystemTime>>,
         checked: Option<Instant>,
         /// When the snap request file was last looked for.
         snap_checked: Option<Instant>,
@@ -913,12 +914,16 @@ mod win {
             }
             self.checked = Some(Instant::now());
             let path = self.path.as_ref()?;
-            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            // no file (a fresh install) is the code defaults, applied once; so is a file that is deleted later
+            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             if self.stamp == Some(stamp) {
                 return None;
             }
             self.stamp = Some(stamp);
-            let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
+            let text = match stamp {
+                None => String::new(),
+                Some(_) => std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?,
+            };
             let (s, warn) = Settings::parse(&text);
             Some((s, text, warn))
         }
@@ -1142,6 +1147,8 @@ mod win {
         bypass: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
+        /// A new denoiser compiling on its thread after a switch; `dn` keeps running until it is ready.
+        dn_next: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// settings `dn_gain`: the noise map follows the face lift (`LowBand::face_gain`).
         dn_gain: bool,
         /// settings `dn_early` (T1 K3): the denoiser's send in the middle of the frame, with the other nets.
@@ -1160,6 +1167,8 @@ mod win {
     struct Snap {
         dir: std::path::PathBuf,
         versions: Vec<(String, String)>,
+        /// Versions whose settings file could not be read: not run (an empty text would silently be the defaults).
+        unread: Vec<String>,
         frames: Vec<(Vec<u8>, Option<(Vec<f32>, u32, u32)>)>,
     }
 
@@ -1167,14 +1176,20 @@ mod win {
         /// The request file: "dir\t<folder>" then "version\t<label>\t<settings file>" lines ("live" for the
         /// settings file in force).
         fn parse(text: &str) -> Snap {
-            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], frames: vec![] };
+            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], unread: vec![], frames: vec![] };
             for l in text.lines() {
                 let f: Vec<&str> = l.split('\t').collect();
                 match f[..] {
                     ["dir", d] => s.dir = d.into(),
                     ["version", name, path] => {
-                        let t = if path == "live" { app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()) } else { std::fs::read_to_string(path).ok() };
-                        s.versions.push((name.to_string(), t.unwrap_or_default()));
+                        let p = if path == "live" { app_file("settings.txt") } else { Some(path.into()) };
+                        match p.map(|p| (std::fs::read_to_string(&p), p)) {
+                            Some((Ok(t), _)) => s.versions.push((name.to_string(), t)),
+                            // no settings file in force: the defaults are what runs live
+                            None => s.versions.push((name.to_string(), String::new())),
+                            Some((Err(_), p)) if path == "live" && !p.exists() => s.versions.push((name.to_string(), String::new())),
+                            Some((Err(e), p)) => s.unread.push(format!("numbers\t{name}\tnot run: could not read {}: {e}", p.display())),
+                        }
                     }
                     _ => {}
                 }
@@ -1206,6 +1221,7 @@ mod win {
                 raw: None,
                 bypass: false,
                 dn: None,
+                dn_next: None,
                 dn_gain: false,
                 dn_early: false,
                 ae_want: None,
@@ -1251,23 +1267,30 @@ mod win {
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
                 eprintln!("settings: bypass {}, light auto {:?}", self.bypass, s.tone_auto);
+                let (laver, causal) = (s.dn_model.as_deref() == Some("laver"), s.dn_causal == Some(true));
+                let same = |(o, l): &(&str, clearvideo::denoise::LowBand), d: &str| {
+                    *o == d && l.laver == laver && (laver || l.causal == causal)
+                };
                 match s.dn_device() {
-                    None => self.dn = None,
-                    Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
+                    None => (self.dn, self.dn_next) = (None, None),
+                    Some(d) if self.dn.as_ref().is_some_and(|x| same(x, d)) => self.dn_next = None,
+                    Some(d) if self.dn_next.as_ref().is_some_and(|x| same(x, d)) => {}
                     Some(d) => {
-                        self.dn = None; // one net open at a time
-                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true))
+                        // compiled on its own thread: the running net keeps going until the new one is ready
+                        let new = clearvideo::denoise::LowBand::open_default(d, causal, laver)
                             .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
                             .ok()
                             .map(|l| (d, l));
+                        if self.dn.is_some() { self.dn_next = new } else { self.dn = new }
                     }
                 }
-                if let Some((d, l)) = &mut self.dn {
+                for (d, l) in self.dn.iter_mut().chain(self.dn_next.iter_mut()) {
                     l.sigma = s.dn_sigma.unwrap_or(clearvideo::settings::DN_SIGMA);
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
+                    l.mix = s.dn_mix.unwrap_or(1.0);
+                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, face {}, mix {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.face_w, l.mix, s.dn_gain != Some(false));
                 }
                 self.dn_gain = s.dn_gain != Some(false);
                 self.dn_early = s.dn_early == Some(true);
@@ -1327,7 +1350,24 @@ mod win {
                 let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (changes {}, at white {:.2}%, wanted {:+.2} stops)", a.exp, a.steps, a.clipped, a.want));
                 eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}{}", s.scene_p95, s.light, s.face_fade, ae.unwrap_or_default());
             }
+            if self.ms.len() % 300 == 299 {
+                let [runs, found] = self.pipe.take_face_counts();
+                eprintln!("engine: faces: found in {found} of {runs} detections");
+            }
             let face = self.pipe.scalars().and_then(|s| s.face);
+            if let Some((d, n)) = &mut self.dn_next {
+                match n.poll_open() {
+                    Ok(true) => {
+                        eprintln!("engine: denoiser on {d}: the new net takes over");
+                        self.dn = self.dn_next.take();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("engine: new denoiser on {d}: {e:#} (keeping the running one)");
+                        self.dn_next = None;
+                    }
+                }
+            }
             if let Some((d, l)) = &mut self.dn {
                 if let Some(r) = l.report() {
                     eprintln!("engine: {r}");
@@ -1476,6 +1516,7 @@ mod win {
             }
             let face0 = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
             let mut lines = vec![format!("numbers\traw\t{}", clearvideo::snap::numbers(&raw[0], &raw[1], &raw[0], w, h, face0))];
+            lines.extend(job.unread.iter().cloned());
             let mut outs = vec![];
             let mut ts = time as u64 * 100;
             let mut spent = vec![];
@@ -1502,6 +1543,9 @@ mod win {
                 let mut l = format!("numbers\t{name}\t{}", clearvideo::snap::numbers(&out[0], &out[1], &raw[0], w, h, face));
                 if !warn.is_empty() {
                     l += &format!(" (ignored: {})", warn.join("; "));
+                }
+                if [s.dn.is_some(), s.dn_model.is_some(), s.dn_mix.is_some(), s.dn_sigma.is_some()].contains(&true) {
+                    l += " (dn keys are not applied in a snap: every version gets the live denoiser's correction)";
                 }
                 lines.push(l);
                 outs.push((name.clone(), std::mem::take(&mut out[0])));

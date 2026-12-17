@@ -1,0 +1,2 @@
+# The code defaults (B-w7 with contrast_local 0.15) with BlazeFace full range finding the face instead of YuNet.
+face_model = blaze

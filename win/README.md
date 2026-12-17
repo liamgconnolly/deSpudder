@@ -119,6 +119,8 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
        uv run --project win python win\fetch_models.py
        uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_b_backbone.onnx; prints its sha256
        uv run --project win python win\export_fastdvdnet.py   # DN1 K5b candidate: FastDVDnet stages -> $D\models\fastdvdnet_s{1,2}_480x272.onnx
+       uv run --project win python win\export_lavernet.py   # optional, dn_model = laver: LaverNet's recurrent step -> $D\models\lavernet_480x272.onnx
+       uv run --project win python win\prep_blazeface.py   # optional, face_model = blaze: BlazeFace full range -> $D\models\prepared\blazeface_full.u8.360x640.xml (after prep_models.py)
        $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared   # its heads -> svdlut_ppr10k_b_heads.bin (the engine reads both; the file names carry the retoucher)
 
 `export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
@@ -506,7 +508,7 @@ is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies 
 reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
 sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
 0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
-`sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
+`sharpen = 0.6` (unsharp amount; default 0, off, since RC1), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
 largest gain; 1 is off; default 1.1), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
@@ -517,6 +519,13 @@ denoises the frame's 480x272 low band and the change is added back to the full f
 (its noise level in code values; with `dn_auto` the cap; default 8), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`dn_model = laver` (the denoiser's net: `fastdvdnet`, the default, or LaverNet, a recurrent net with no lookahead: the
+video lags one frame, one run a frame; it has no noise input, so `dn_sigma` and `dn_auto`'s level do not reach it, while
+`dn_auto`'s idle, `dn_face` and `dn_reset` do; needs `export_lavernet.py`'s model), `dn_mix = 0.6` (how much of the denoiser's correction is added back, 0..1,
+default 1: LaverNet's strength knob; works for FastDVDnet too),
+`face_model = blaze` (the face finder: `yunet`, the default, or MediaPipe's BlazeFace full range on the same 640x360
+luma; needs `prep_blazeface.py`'s model before the engine starts; the `faces:` line every 300 frames counts detections
+that found a face),
 `dn_auto = 1` (adaptive denoise, default 1; 0 = off: its noise level follows the noise measured in the low band frame to
 frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
 light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
@@ -637,7 +646,8 @@ named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`)
 ## Release installer (MSI; R5 step 1, unsigned)
 
 The `release` workflow (`.github/workflows/release.yml`, run on demand or on a change under `win/installer/`) builds
-`deSpudder-0.1.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`). One per-machine MSI, one admin prompt.
+`deSpudder-0.0.<run>.msi` with WiX 5 and its `SHA256.txt` (artifact `msi`); a tag `vX.Y.Z[-rc.N]` builds
+`deSpudder-X.Y.Z[-rc.N].msi` (ProductVersion X.Y.Z) and the models zip, and makes a draft GitHub release of both. One per-machine MSI, one admin prompt.
 Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
 
 - `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
@@ -654,8 +664,8 @@ NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shel
 `%LOCALAPPDATA%\deSpudder\cache`.
 
        gh run download <run id> -n msi -D $D\bin\msi; Get-FileHash $D\bin\msi\*.msi   # compare with SHA256.txt
-       msiexec /i $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
-       msiexec /x $D\bin\msi\deSpudder-0.1.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
+       msiexec /i $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
+       msiexec /x $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
 
 Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
 FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes

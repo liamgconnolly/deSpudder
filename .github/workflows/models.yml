@@ -5,8 +5,10 @@
 name: models
 on:
   push:
+    branches: ["**"] # not on tags: a release tag builds the models through release.yml
     paths: [".github/workflows/models.yml", "win/fetch_models.py", "win/export_*.py", "win/prep_models.py", "bench/export_heads.py"]
   workflow_dispatch:
+  workflow_call: # release.yml, on a release tag
 jobs:
   build:
     runs-on: windows-latest
@@ -34,6 +36,18 @@ jobs:
           Copy-Item "$m\prepared\*" $stage -Exclude cache -Recurse
           Copy-Item "$m\fastdvdnet_s*_480x272.onnx" "pack\models"
           Copy-Item NOTICE, LICENSE "pack\models"
+          # Exactly these files: every net comes from its pinned public source (fetch_models.py, the export scripts'
+          # sha256 pins), none trained or tuned on webcam images; anything else (a fine-tune, a stray export) fails.
+          $allowed = @("NOTICE", "LICENSE", "fastdvdnet_s1_480x272.onnx", "fastdvdnet_s2_480x272.onnx",
+            "prepared\manifest.json", "prepared\svdlut_ppr10k_b_heads.bin", "prepared\svdlut_ppr10k_b_backbone.u8.onnx",
+            "prepared\yunet.u8.640x640.onnx", "prepared\yunet.u8.384x640.onnx", "prepared\yunet.u8.192x320.onnx",
+            "prepared\medium_matting_landscape.u8.onnx", "prepared\palm_detection_mediapipe_2023feb.u8.onnx",
+            "prepared\handpose_estimation_mediapipe_2023feb.u8.onnx")
+          $root = (Resolve-Path pack\models).Path
+          $got = Get-ChildItem -Recurse -File pack\models | ForEach-Object { $_.FullName.Substring($root.Length + 1) }
+          $extra = $got | Where-Object { $_ -notin $allowed }
+          $missing = $allowed | Where-Object { $_ -notin $got }
+          if ($extra -or $missing) { throw "models zip contents: unexpected [$($extra -join ', ')], missing [$($missing -join ', ')]" }
           New-Item -ItemType Directory dist | Out-Null
           Compress-Archive -Path "pack\models\*" -DestinationPath dist\models.zip
           Get-ChildItem -Recurse -File pack\models | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.FullName.Substring((Resolve-Path pack\models).Path.Length + 1))" } | Set-Content dist\CONTENTS.txt

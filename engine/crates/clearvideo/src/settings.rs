@@ -15,6 +15,8 @@ pub const FACE_GAIN: f64 = 1.1;
 pub const TONE_AUTO: (f32, f32) = (0.6, 0.9);
 /// Local contrast on the tone map's base (Liam, 2026-12-17: between B-w7 and B-w7 with 0.3).
 pub const CONTRAST_LOCAL: f32 = 0.15;
+/// The sharpen's amount (RC1, 2026-12-17: off; face grain rose about 1 after the denoiser with it at the look's 0.6).
+pub const SHARPEN: f32 = 0.0;
 /// vcamctl's tone map strength when neither the file nor `--tonemap` sets it.
 pub const TONEMAP: f32 = 0.0;
 
@@ -58,6 +60,13 @@ pub struct Settings {
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
     pub dn_causal: Option<bool>,
+    /// The denoiser's net: "fastdvdnet" (the default) or "laver" (LaverNet: causal, no noise input, so `dn_sigma` and
+    /// `dn_auto`'s strength do not reach it; `dn_auto`'s idle, `dn_face` and `dn_reset` do).
+    pub dn_model: Option<String>,
+    /// How much of the denoiser's correction is added back (`LowBand::mix`, 0..1; default 1): LaverNet's strength.
+    pub dn_mix: Option<f32>,
+    /// The face finder: "yunet" (the default) or "blaze" (BlazeFace full range, `win/prep_blazeface.py`).
+    pub face_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
     pub net_level: Option<bool>,
     /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 1, B-w7).
@@ -274,6 +283,18 @@ impl Settings {
                     "true" | "false" => s.dn_gain = Some(v == "true"),
                     _ => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
                 },
+                "face_model" => match v {
+                    "yunet" | "blaze" => s.face_model = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: face_model takes yunet or blaze, got {v}", n + 1)),
+                },
+                "dn_model" => match v {
+                    "fastdvdnet" | "laver" => s.dn_model = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: dn_model takes fastdvdnet or laver, got {v}", n + 1)),
+                },
+                "dn_mix" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => s.dn_mix = Some(x),
+                    _ => warn.push(format!("line {}: dn_mix takes 0..1, got {v}", n + 1)),
+                },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),
                     _ => warn.push(format!("line {}: dn_reset takes 0..50, got {v}", n + 1)),
@@ -322,7 +343,7 @@ impl Settings {
             Look::default()
         });
         let mut p = look.params();
-        p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
+        p.sharpen_amount = s.sharpen.unwrap_or(SHARPEN);
         p.net.strength = s.net.unwrap_or(p.net.strength);
         p.net.level = s.net_level.unwrap_or(true);
         p.net.chroma = s.net_chroma.unwrap_or(1.0);
@@ -363,6 +384,9 @@ impl Settings {
         pipe.set_flow_gate(self.flow_gate.unwrap_or(cv_pre::FLOW_GATE_K));
         pipe.set_light_auto(self.tone_auto.unwrap_or(Some(TONE_AUTO)));
         pipe.set_net_rates(self.face_every.unwrap_or(crate::face::FACE_EVERY), self.net_every.unwrap_or(1));
+        if let Err(e) = pipe.set_face_blaze(self.face_model.as_deref() == Some("blaze")) {
+            eprintln!("settings: face_model blaze: {e:#} (YuNet)");
+        }
         (p, d)
     }
 }
@@ -431,5 +455,6 @@ fn empty_settings_are_b_w7() {
     let (_, p, _) = Settings::parse("").0.look();
     assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, 1.0, 0.5, FACE_GAIN));
     assert_eq!(p.colour.local, CONTRAST_LOCAL);
+    assert_eq!(p.sharpen_amount, SHARPEN);
     assert_eq!(Settings::parse("tone_auto = off").0.tone_auto, Some(None));
 }

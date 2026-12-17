@@ -1,0 +1,3 @@
+# LaverNet as the low-band denoiser at 60% strength: 0.6 of its correction added back.
+dn_model = laver
+dn_mix = 0.6
