@@ -205,6 +205,13 @@ impl Pipeline {
         }
     }
 
+    /// Motion compensation of the temporal denoise on or off (off: the history blends unwarped). A live diagnostic.
+    pub fn set_motion(&mut self, on: bool) {
+        if let Some(e) = &mut self.enhance {
+            e.pre.set_motion(on);
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();

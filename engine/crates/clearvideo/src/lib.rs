@@ -4,5 +4,6 @@ pub mod face;
 pub mod hands;
 pub mod look;
 pub mod pipeline;
+pub mod settings;
 pub mod state;
 pub mod stats;

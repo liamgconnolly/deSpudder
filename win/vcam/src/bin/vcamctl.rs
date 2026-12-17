@@ -60,6 +60,7 @@ mod win {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
+    use clearvideo::settings::Settings;
     use vcamsrc::keyed_acquire;
     use vcamsrc::proto::*;
     use vcamsrc::sec::{Sa, current_user_sid};
@@ -908,118 +909,8 @@ mod win {
         (hi as f32 * 100.0 / n as f32, mean)
     }
 
-    /// Live settings from the settings file (M1): each key the file sets.
-    #[derive(Debug, Default, PartialEq)]
-    struct Settings {
-        tonemap: Option<f32>,
-        tone_mid: Option<bool>,
-        anchor_unclipped: Option<bool>,
-        anchor_floor: Option<f64>,
-        /// Raw overrides of the look's parameters, for switching stages off live: the unsharp amount (0: off), the
-        /// colour net's strength (0: off), FaceTone's largest gain (1: off) and the saturation (1: unchanged).
-        sharpen: Option<f32>,
-        net: Option<f32>,
-        face_gain: Option<f64>,
-        saturation: Option<f32>,
-        /// The MCTF temporal denoise's history cap a_max (look default 0.85; 0.001 leaves almost no history).
-        mctf: Option<f32>,
-        /// Shown as a full title card in the camera's video for [`CARD_S`] after the file changes.
-        label: Option<String>,
-        /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
-        look: String,
-    }
-
     /// How long a settings label stays on screen.
     const CARD_S: f32 = 3.0;
-
-    /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one warning
-    /// per line it skipped (unknown key, bad value).
-    fn parse_settings(text: &str) -> (Settings, Vec<String>) {
-        let (mut s, mut warn) = (Settings::default(), Vec::new());
-        for (n, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            // The label keeps its `#` and spacing: everything after the first `=`.
-            if let Some(v) = raw_line(text, n).strip_prefix("label").and_then(|r| r.trim_start().strip_prefix('=')) {
-                s.label = Some(v.trim().to_string());
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
-                warn.push(format!("line {}: expected key = value", n + 1));
-                continue;
-            };
-            match k {
-                "tonemap" => match v.parse::<f32>() {
-                    Ok(x) if (0.0..=1.0).contains(&x) => s.tonemap = Some(x),
-                    _ => warn.push(format!("line {}: tonemap takes 0..1, got {v}", n + 1)),
-                },
-                "tone_mid" | "anchor_unclipped" => match v.parse::<bool>() {
-                    Ok(b) if k == "tone_mid" => s.tone_mid = Some(b),
-                    Ok(b) => s.anchor_unclipped = Some(b),
-                    Err(_) => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
-                },
-                "anchor_floor" => match v.parse::<f64>() {
-                    Ok(x) if x > 0.0 && x <= 1.0 => s.anchor_floor = Some(x),
-                    _ => warn.push(format!("line {}: anchor_floor takes (0, 1], got {v}", n + 1)),
-                },
-                "sharpen" | "net" | "saturation" => match v.parse::<f32>() {
-                    Ok(x) if (0.0..=4.0).contains(&x) => *match k {
-                        "sharpen" => &mut s.sharpen,
-                        "net" => &mut s.net,
-                        _ => &mut s.saturation,
-                    } = Some(x),
-                    _ => warn.push(format!("line {}: {k} takes 0..4, got {v}", n + 1)),
-                },
-                "mctf" => match v.parse::<f32>() {
-                    Ok(x) if (0.001..=0.95).contains(&x) => s.mctf = Some(x),
-                    _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
-                },
-                "face_gain" => match v.parse::<f64>() {
-                    Ok(x) if (1.0..=4.0).contains(&x) => s.face_gain = Some(x),
-                    _ => warn.push(format!("line {}: face_gain takes 1..4, got {v}", n + 1)),
-                },
-                _ => {
-                    s.look.push_str(line);
-                    s.look.push('\n');
-                }
-            }
-        }
-        (s, warn)
-    }
-
-    /// Line `n` of `text`, trimmed, comments kept.
-    fn raw_line(text: &str, n: usize) -> &str {
-        text.lines().nth(n).unwrap_or("").trim()
-    }
-
-    /// The look the settings ask for: their look.toml lines (the default look when they fail to parse, with a warning)
-    /// and its post-chain parameters with the raw overrides.
-    fn settings_look(s: &Settings) -> (clearvideo::look::Look, clearvideo::look::LookParams, clearvideo::look::DenoiseParams) {
-        let look = clearvideo::look::Look::parse(&s.look).unwrap_or_else(|e| {
-            eprintln!("settings: look keys ignored: {e:#}");
-            clearvideo::look::Look::default()
-        });
-        let mut p = look.params();
-        p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
-        p.net.strength = s.net.unwrap_or(p.net.strength);
-        p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
-        p.saturation = s.saturation.unwrap_or(p.saturation);
-        let mut d = look.denoise_params();
-        d.a_max = s.mctf.unwrap_or(d.a_max);
-        (look, p, d)
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn settings_parse() {
-        let (s, w) = parse_settings("# look\ntonemap = 0.4 # live\n\ntone_mid=true\ndenoise = -2\ntonemap = 2\nbad line\nlabel = C: tm 0.5 #2\nnet = 0\n");
-        let want = Settings { tonemap: Some(0.4), tone_mid: Some(true), net: Some(0.0), label: Some("C: tm 0.5 #2".into()), look: "denoise = -2\n".into(), ..Settings::default() };
-        assert_eq!(s, want);
-        assert_eq!(w.len(), 2, "{w:?}");
-        assert_eq!(settings_look(&s).1.net.strength, 0.0);
-    }
 
     /// The settings file watch: its path, the modification time last read, and when it was last checked.
     struct Watch {
@@ -1047,7 +938,7 @@ mod win {
             }
             self.stamp = Some(stamp);
             let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
-            let (s, warn) = parse_settings(&text);
+            let (s, warn) = Settings::parse(&text);
             for w in warn {
                 eprintln!("settings: {w} (ignored)");
             }
@@ -1108,6 +999,9 @@ mod win {
         watch: Watch,
         /// The settings label on screen and when it went up.
         card: Option<(String, Instant)>,
+        /// `bypass = true`: the webcam through the NV12 passes only (made at the first use).
+        raw: Option<clearvideo::pipeline::Pipeline>,
+        bypass: bool,
     }
 
     impl Engine {
@@ -1129,6 +1023,8 @@ mod win {
                 face_y: [vec![], vec![]],
                 watch: Watch::new(),
                 card: None,
+                raw: None,
+                bypass: false,
             })
         }
 
@@ -1137,8 +1033,7 @@ mod win {
         /// Applies the settings file when it changed; returns the label to show instead of the video, while it is up.
         fn settings(&mut self) -> Option<&str> {
             if let Some(s) = self.watch.poll() {
-                let (look, p, d) = settings_look(&s);
-                self.pipe.set_look_params(&look, &p, d);
+                let (p, d) = s.apply(&mut self.pipe);
                 eprintln!("settings: sharpen {} net {} face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.face_max_gain, p.saturation, d.a_max);
                 if let Some(v) = s.tonemap {
                     TONEMAP.store(v.to_bits(), Ordering::Relaxed);
@@ -1148,8 +1043,9 @@ mod win {
                 }
                 let (v, m) = (f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
                 self.pipe.set_tonemap(v, m);
-                self.pipe.set_anchor(s.anchor_unclipped, s.anchor_floor);
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
+                self.bypass = s.bypass == Some(true);
+                eprintln!("settings: bypass {}", self.bypass);
                 self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }
             if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
@@ -1172,7 +1068,14 @@ mod win {
             let input = &mut self.input.as_mut().unwrap().1;
             input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);
-            self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            if self.bypass {
+                if self.raw.is_none() {
+                    self.raw = Some(clearvideo::pipeline::Pipeline::new(&self.gpu, false)?);
+                }
+                self.raw.as_mut().unwrap().process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            } else {
+                self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);

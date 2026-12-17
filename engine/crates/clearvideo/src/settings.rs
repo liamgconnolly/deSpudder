@@ -1,0 +1,145 @@
+//! Live settings (M1): `%APPDATA%\deSpudder\settings.txt` as vcamctl watches it, and `render --settings`. `key = value`
+//! lines, `#` comments: the L1 light keys, stage switches for live comparisons, a label, and any look.toml key.
+
+use crate::look::{DenoiseParams, Look, LookParams};
+use crate::pipeline::Pipeline;
+
+/// Live settings from the settings file (M1): each key the file sets.
+#[derive(Debug, Default, PartialEq)]
+pub struct Settings {
+    pub tonemap: Option<f32>,
+    pub tone_mid: Option<bool>,
+    pub anchor_unclipped: Option<bool>,
+    pub anchor_floor: Option<f64>,
+    /// Raw overrides of the look's parameters, for switching stages off live: the unsharp amount (0: off), the
+    /// colour net's strength (0: off), FaceTone's largest gain (1: off) and the saturation (1: unchanged).
+    pub sharpen: Option<f32>,
+    pub net: Option<f32>,
+    pub face_gain: Option<f64>,
+    pub saturation: Option<f32>,
+    /// The MCTF temporal denoise's history cap a_max (look default 0.85; 0.001 leaves almost no history).
+    pub mctf: Option<f32>,
+    /// The webcam through the same NV12 in and out passes with no processing at all (vcamctl only).
+    pub bypass: Option<bool>,
+    /// `motion = false`: the temporal denoise blends the history without the optical flow's warp.
+    pub motion: Option<bool>,
+    /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
+    pub label: Option<String>,
+    /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
+    pub look: String,
+}
+
+impl Settings {
+    /// Parses the settings file: `key = value` lines, `#` comments, blank lines. Returns the settings and one
+    /// warning per line it skipped (unknown key, bad value).
+    pub fn parse(text: &str) -> (Settings, Vec<String>) {
+        let (mut s, mut warn) = (Settings::default(), Vec::new());
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            // The label keeps its `#` and spacing: everything after the first `=`.
+            if let Some(v) = raw_line(text, n).strip_prefix("label").and_then(|r| r.trim_start().strip_prefix('=')) {
+                s.label = Some(v.trim().to_string());
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+                warn.push(format!("line {}: expected key = value", n + 1));
+                continue;
+            };
+            match k {
+                "tonemap" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => s.tonemap = Some(x),
+                    _ => warn.push(format!("line {}: tonemap takes 0..1, got {v}", n + 1)),
+                },
+                "tone_mid" | "anchor_unclipped" | "bypass" | "motion" => match v.parse::<bool>() {
+                    Ok(b) if k == "tone_mid" => s.tone_mid = Some(b),
+                    Ok(b) if k == "bypass" => s.bypass = Some(b),
+                    Ok(b) if k == "motion" => s.motion = Some(b),
+                    Ok(b) => s.anchor_unclipped = Some(b),
+                    Err(_) => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
+                },
+                "anchor_floor" => match v.parse::<f64>() {
+                    Ok(x) if x > 0.0 && x <= 1.0 => s.anchor_floor = Some(x),
+                    _ => warn.push(format!("line {}: anchor_floor takes (0, 1], got {v}", n + 1)),
+                },
+                "sharpen" | "net" | "saturation" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=4.0).contains(&x) => {
+                        *match k {
+                            "sharpen" => &mut s.sharpen,
+                            "net" => &mut s.net,
+                            _ => &mut s.saturation,
+                        } = Some(x)
+                    }
+                    _ => warn.push(format!("line {}: {k} takes 0..4, got {v}", n + 1)),
+                },
+                "mctf" => match v.parse::<f32>() {
+                    Ok(x) if (0.001..=0.95).contains(&x) => s.mctf = Some(x),
+                    _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
+                },
+                "face_gain" => match v.parse::<f64>() {
+                    Ok(x) if (1.0..=4.0).contains(&x) => s.face_gain = Some(x),
+                    _ => warn.push(format!("line {}: face_gain takes 1..4, got {v}", n + 1)),
+                },
+                _ => {
+                    s.look.push_str(line);
+                    s.look.push('\n');
+                }
+            }
+        }
+        (s, warn)
+    }
+
+    /// The look the settings ask for: their look.toml lines (the default look when they fail to parse, with a warning)
+    /// and its post-chain parameters with the raw overrides.
+    pub fn look(&self) -> (Look, LookParams, DenoiseParams) {
+        let s = self;
+        let look = Look::parse(&s.look).unwrap_or_else(|e| {
+            eprintln!("settings: look keys ignored: {e:#}");
+            Look::default()
+        });
+        let mut p = look.params();
+        p.sharpen_amount = s.sharpen.unwrap_or(p.sharpen_amount);
+        p.net.strength = s.net.unwrap_or(p.net.strength);
+        p.face_max_gain = s.face_gain.unwrap_or(p.face_max_gain);
+        p.saturation = s.saturation.unwrap_or(p.saturation);
+        let mut d = look.denoise_params();
+        d.a_max = s.mctf.unwrap_or(d.a_max);
+        (look, p, d)
+    }
+
+    /// Applies the look, its overrides and the anchor's to `pipe` (from the next frame); the tone map is the caller's
+    /// (vcamctl keeps the last value when the file stops setting it). Returns what it applied.
+    pub fn apply(&self, pipe: &mut Pipeline) -> (LookParams, DenoiseParams) {
+        let (look, p, d) = self.look();
+        pipe.set_look_params(&look, &p, d);
+        pipe.set_anchor(self.anchor_unclipped, self.anchor_floor);
+        pipe.set_motion(self.motion != Some(false));
+        (p, d)
+    }
+}
+
+/// Line `n` of `text`, trimmed, comments kept.
+fn raw_line(text: &str, n: usize) -> &str {
+    text.lines().nth(n).unwrap_or("").trim()
+}
+
+#[cfg(test)]
+#[test]
+fn settings_parse() {
+    let (s, w) = Settings::parse(
+        "# look\ntonemap = 0.4 # live\n\ntone_mid=true\ndenoise = -2\ntonemap = 2\nbad line\nlabel = C: tm 0.5 #2\nnet = 0\n",
+    );
+    let want = Settings {
+        tonemap: Some(0.4),
+        tone_mid: Some(true),
+        net: Some(0.0),
+        label: Some("C: tm 0.5 #2".into()),
+        look: "denoise = -2\n".into(),
+        ..Settings::default()
+    };
+    assert_eq!(s, want);
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert_eq!(s.look().1.net.strength, 0.0);
+}
