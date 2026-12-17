@@ -130,7 +130,7 @@ impl LowBand {
             row: [0.0; 8],
             low: vec![0.0; DN_LEN],
             prev: Vec::new(),
-            reset: 3.0,
+            reset: crate::settings::DN_RESET,
             resets: 0,
             hold_reset: false,
             sigma: 6.0,

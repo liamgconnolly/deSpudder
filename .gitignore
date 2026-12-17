@@ -26,5 +26,6 @@ bench-home/
 *.jpeg
 win/vkprobe/target/
 win/vcam/target/
+win/ui/target/
 snaps/
 *.bmp

@@ -28,7 +28,7 @@
 //!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
 //!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
 //!       off .. 1), `tone_mid` (true/false), `anchor_unclipped` (true/false: the highlight anchor ignores clipped
-//!       pixels), `anchor_floor` (0..1, its darken floor; default 0.4). Command-line values hold until the file sets them; unknown keys are
+//!       pixels), `anchor_floor` (0..1, its darken floor; default 0.4). Command-line values apply where the file does not set the key; unknown keys are
 //!       reported and ignored.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
@@ -121,8 +121,11 @@ mod win {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
-                TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                TONEMAP_START.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
+                TONE_MID_START.store((tm.is_none() && clearvideo::settings::TONE_MID) || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // the JSON keys report the start values until the first settings read
+                TONEMAP.store(TONEMAP_START.load(Ordering::Relaxed), Ordering::Relaxed);
+                TONE_MID.store(TONE_MID_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -151,8 +154,11 @@ mod win {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
                 // default: B-w7, Liam's pick (no tone map); --tonemap S sets it, mid only with --tone-mid
                 let tm = arg::<f32>(&args, "--tonemap")?;
-                TONEMAP.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
-                TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                TONEMAP_START.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
+                TONE_MID_START.store((tm.is_none() && clearvideo::settings::TONE_MID) || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // the JSON keys report the start values until the first settings read
+                TONEMAP.store(TONEMAP_START.load(Ordering::Relaxed), Ordering::Relaxed);
+                TONE_MID.store(TONE_MID_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
@@ -902,7 +908,15 @@ mod win {
             self.snap_checked = Some(Instant::now());
             let p = app_file("snap-request.txt")?;
             let text = std::fs::read_to_string(&p).ok()?;
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified());
             let _ = std::fs::remove_file(&p);
+            // left by a closed settings app or a stopped `vcamctl snap`: nobody waits for it, so take no picture
+            if modified.is_ok_and(|m| clearvideo::snap::snap_request_stale(m, std::time::SystemTime::now())) {
+                if let Some(r) = app_file("snap-result.txt") {
+                    let _ = clearvideo::snap::write_atomic(&r, "error\tstale request (older than 20 s): not run\n");
+                }
+                return None;
+            }
             Some(text)
         }
 
@@ -949,8 +963,10 @@ mod win {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        let since = std::time::SystemTime::now();
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let before = std::time::SystemTime::now();
+        clearvideo::snap::write_atomic(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // the file's own stamp: NTFS's coarse clock, the one serve's applied.txt gets too (a precise now() can be later)
+        let since = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(before);
         let echo = app_file("applied.txt").ok_or("no APPDATA")?;
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(3) {
@@ -1014,16 +1030,15 @@ mod win {
                 ["Projects", "deSpudder", "recordings", "private", "snaps"].iter().fold(std::path::PathBuf::from(home), |p, c| p.join(c))
             }
         };
-        let mut req = format!("dir\t{}\n", dir.display());
-        if !no_live {
-            req += "version\tlive\tlive\n";
-        }
+        let mut versions: Vec<(String, String)> = if no_live { vec![] } else { vec![("live".into(), "live".into())] };
         for n in presets.iter().flat_map(|p| p.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
-            req += &format!("version\t{n}\t{}\n", find_preset(n)?.display());
+            versions.push((n.into(), find_preset(n)?.display().to_string()));
         }
+        let v: Vec<(&str, &str)> = versions.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        let req = clearvideo::snap::snap_request(&dir.display().to_string(), &v);
         let (rq, rs) = (app_file("snap-request.txt").ok_or("no APPDATA")?, app_file("snap-result.txt").ok_or("no APPDATA")?);
         let _ = std::fs::remove_file(&rs);
-        std::fs::write(&rq, req).map_err(|e| format!("{}: {e}", rq.display()))?;
+        clearvideo::snap::write_atomic(&rq, &req).map_err(|e| format!("{}: {e}", rq.display()))?;
         let t = Instant::now();
         let text = loop {
             if let Ok(t) = std::fs::read_to_string(&rs) {
@@ -1173,28 +1188,22 @@ mod win {
     }
 
     impl Snap {
-        /// The request file: "dir\t<folder>" then "version\t<label>\t<settings file>" lines ("live" for the
-        /// settings file in force).
-        fn parse(text: &str) -> Snap {
-            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], unread: vec![], frames: vec![] };
-            for l in text.lines() {
-                let f: Vec<&str> = l.split('\t').collect();
-                match f[..] {
-                    ["dir", d] => s.dir = d.into(),
-                    ["version", name, path] => {
-                        let p = if path == "live" { app_file("settings.txt") } else { Some(path.into()) };
-                        match p.map(|p| (std::fs::read_to_string(&p), p)) {
-                            Some((Ok(t), _)) => s.versions.push((name.to_string(), t)),
-                            // no settings file in force: the defaults are what runs live
-                            None => s.versions.push((name.to_string(), String::new())),
-                            Some((Err(_), p)) if path == "live" && !p.exists() => s.versions.push((name.to_string(), String::new())),
-                            Some((Err(e), p)) => s.unread.push(format!("numbers\t{name}\tnot run: could not read {}: {e}", p.display())),
-                        }
-                    }
-                    _ => {}
+        /// The request file (`clearvideo::snap::snap_request`; "live" for the settings file in force); None when it
+        /// names no folder.
+        fn parse(text: &str) -> Option<Snap> {
+            let (dir, versions) = clearvideo::snap::parse_snap_request(text);
+            let mut s = Snap { dir: dir?.into(), versions: vec![], unread: vec![], frames: vec![] };
+            for (name, path) in versions {
+                let p = if path == "live" { app_file("settings.txt") } else { Some(path.as_str().into()) };
+                match p.map(|p| (std::fs::read_to_string(&p), p)) {
+                    Some((Ok(t), _)) => s.versions.push((name, t)),
+                    // no settings file in force: the defaults are what runs live
+                    None => s.versions.push((name, String::new())),
+                    Some((Err(_), p)) if path == "live" && !p.exists() => s.versions.push((name, String::new())),
+                    Some((Err(e), p)) => s.unread.push(format!("numbers\t{name}\tnot run: could not read {}: {e}", p.display())),
                 }
             }
-            s
+            Some(s)
         }
     }
 
@@ -1203,7 +1212,7 @@ mod win {
             let gpu = cv_gpu::Gpu::on_adapter(luid)?;
             let mut pipe = clearvideo::pipeline::Pipeline::new(&gpu, true)?;
             pipe.set_look(&clearvideo::look::Look::default());
-            pipe.set_tonemap(f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
+            pipe.set_tonemap(f32::from_bits(TONEMAP_START.load(Ordering::Relaxed)), TONE_MID_START.load(Ordering::Relaxed));
             eprintln!("engine on {}", gpu.name());
             Ok(Engine {
                 out: cv_gpu::Nv12Out::new(&gpu, W, H, cv_gpu::Nv12Format::BT709_FULL)?,
@@ -1238,31 +1247,30 @@ mod win {
             if self.snap.is_none()
                 && let Some(req) = self.watch.snap_request()
             {
-                self.snap = Some(Snap::parse(&req));
-            }
-            if let Some((s, text, warn)) = self.watch.poll() {
-                // every line as applied, and what was ignored: the log and applied.txt (`vcamctl set` prints it)
-                let lines: Vec<&str> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).collect();
-                let mut echo = format!("applied {}\n", lines.join("; "));
-                for w in &warn {
-                    echo += &format!("ignored: {w}\n");
+                self.snap = Snap::parse(&req);
+                // no folder or a relative one: refused, never the working folder (it can be the repo)
+                if let (None, Some(p)) = (&self.snap, app_file("snap-result.txt")) {
+                    let _ = clearvideo::snap::write_atomic(&p, "error\tno dir, or a relative one, in the snap request (it must be absolute)\n");
                 }
+            }
+            if let Some((s, text, mut warn)) = self.watch.poll() {
+                // every line as applied, and what was ignored: the log and applied.txt (`vcamctl set` prints it)
+                warn.extend(s.look_error().map(|e| format!("look keys: {e}")));
+                let echo = clearvideo::snap::render_applied(&text, &warn);
                 eprint!("settings: {echo}");
                 if let Some(p) = app_file("applied.txt") {
-                    let _ = std::fs::write(p, &echo);
+                    let _ = clearvideo::snap::write_atomic(&p, &echo);
                 }
                 let (p, d) = s.apply(&mut self.pipe);
                 eprintln!(
                     "settings: sharpen {} net {} (level {}, neutral {}, chroma {} exp {}) face_gain {} saturation {} warmth {:?} mctf {}",
                     p.sharpen_amount, p.net.strength, p.net.level, p.net.neutral, p.net.chroma, p.net.chroma_exp, p.face_max_gain, p.saturation, p.warmth, d.a_max
                 );
-                if let Some(v) = s.tonemap {
-                    TONEMAP.store(v.to_bits(), Ordering::Relaxed);
-                }
-                if let Some(m) = s.tone_mid {
-                    TONE_MID.store(m, Ordering::Relaxed);
-                }
-                let (v, m) = (f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
+                // a key the file does not set is the start value, so removing it resets
+                let v = s.tonemap.unwrap_or(f32::from_bits(TONEMAP_START.load(Ordering::Relaxed)));
+                let m = s.tone_mid.unwrap_or(TONE_MID_START.load(Ordering::Relaxed));
+                TONEMAP.store(v.to_bits(), Ordering::Relaxed);
+                TONE_MID.store(m, Ordering::Relaxed);
                 self.pipe.set_tonemap(v, m);
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
@@ -1286,7 +1294,7 @@ mod win {
                 }
                 for (d, l) in self.dn.iter_mut().chain(self.dn_next.iter_mut()) {
                     l.sigma = s.dn_sigma.unwrap_or(clearvideo::settings::DN_SIGMA);
-                    l.reset = s.dn_reset.unwrap_or(3.0);
+                    l.reset = s.dn_reset.unwrap_or(clearvideo::settings::DN_RESET);
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
                     l.mix = s.dn_mix.unwrap_or(1.0);
@@ -1487,7 +1495,7 @@ mod win {
                 let result = self.run_snap(fmt, job, time).unwrap_or_else(|e| format!("error\t{e:#}\n"));
                 eprintln!("snap: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
                 if let Some(p) = app_file("snap-result.txt") {
-                    let _ = std::fs::write(p, result);
+                    let _ = clearvideo::snap::write_atomic(&p, &result);
                 }
                 // the live settings again from the next frame
                 self.watch.force();
@@ -1522,10 +1530,11 @@ mod win {
             let mut spent = vec![];
             for (name, text) in &job.versions {
                 let t_v = Instant::now();
-                let (s, warn) = Settings::parse(text);
+                let (s, mut warn) = Settings::parse(text);
+                warn.extend(s.look_error().map(|e| format!("look keys: {e}")));
                 s.apply(&mut self.pipe);
-                let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP.load(Ordering::Relaxed)));
-                self.pipe.set_tonemap(tm, s.tone_mid.unwrap_or(TONE_MID.load(Ordering::Relaxed)));
+                let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP_START.load(Ordering::Relaxed)));
+                self.pipe.set_tonemap(tm, s.tone_mid.unwrap_or(TONE_MID_START.load(Ordering::Relaxed)));
                 let mut out = [vec![], vec![]];
                 for k in 0..SETTLE + 2 {
                     let i = k.saturating_sub(SETTLE) as usize;
@@ -1751,9 +1760,12 @@ mod win {
     static CAM_EXPOSURE_NOW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(CAM_NONE);
     static CAM_RESTORE: AtomicBool = AtomicBool::new(false);
     static CAM_SESSION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    /// `--tonemap S` as f32 bits (0: off).
+    /// The tone map in force as f32 bits (0: off) and its midtone mode (the JSON keys report them).
     static TONEMAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static TONE_MID: AtomicBool = AtomicBool::new(false);
+    /// `--tonemap S` / `--tone-mid` as given at start: what applies whenever the settings file does not set the key.
+    static TONEMAP_START: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static TONE_MID_START: AtomicBool = AtomicBool::new(false);
 
     /// MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE (mfidl.h; not in the windows crate 0.101).
     const FRAMESERVER_SHARE_MODE: GUID = GUID::from_u128(0x44d1a9bc_2999_4238_ae43_0730ceb2ab1b);

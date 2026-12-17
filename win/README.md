@@ -505,8 +505,8 @@ when the session ends; if vcamctl is killed instead, `mftool camprops restore` f
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
 and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
 is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies it from the next frame, with no camera
-reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
-sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
+reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line's value applies wherever the
+file does not set the key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
 0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
 `sharpen = 0.6` (unsharp amount; default 0, off, since RC1), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
 largest gain; 1 is off; default 1.1), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
@@ -570,7 +570,9 @@ after a crash the next capture session restores it first, or run `vcamctl restor
 `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
-returns to its default (tonemap and tone_mid keep their last value).
+returns to its default (tonemap and tone_mid to the command line's `--tonemap` / `--tone-mid`, else off and mid). serve
+echoes the file to `%APPDATA%\deSpudder\applied.txt` (bad look.toml keys as `ignored: look keys: ...`); serve, `vcamctl
+set` / `preset` and the settings app write these files whole (temp file renamed over), so no reader sees half a file.
 
 **GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
 [--frames N] [--settings FILE] [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]`
@@ -636,6 +638,10 @@ named on the done line (`Remove-Item -Recurse $D\results\private\<take>__<tag>`)
 - `vcamctl preset NAME` makes a preset (`win\presets\NAME.txt`, or `%APPDATA%\deSpudder\presets\NAME.txt`, or a
   path) the live settings, with its name as the title card.
 - `vcamctl cycle a,b,c --secs 6 --rounds 2` shows each preset live in turn, then puts the settings from before back.
+  Don't run it with the settings app (deSpudder.exe) open: both write settings.txt. Runs of record are made with the
+  app closed.
+- `%APPDATA%\deSpudder\settings.txt` overriding the defaults (an RC1 known issue) is the normal path once the
+  settings app writes it: the app shows what the file sets and resets a key by removing its line.
 - `vcamctl snap --presets a,b,c [--no-live] [--out DIR]` runs one live moment through the settings in force and each
   preset (the look's averages settled on the frame first; the denoiser's correction is the live one), writes a
   labelled side-by-side picture (raw first) and a numbers file to
@@ -672,3 +678,21 @@ FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lo
 both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder` (settings) and
 `%LOCALAPPDATA%\deSpudder` (cache, camera-restore.json); delete them by hand. Do not mix with `vcam.ps1`: run
 `vcam.ps1 undo` before installing the MSI, since both use the same DLL path and COM class.
+
+## Settings and preview app (deSpudder.exe, win/ui)
+
+`deSpudder.exe` previews the "deSpudder probe" camera as a second client and edits `%APPDATA%\deSpudder\settings.txt`
+(presets, the four groups of controls, More settings, Raw, Snap). Tested only on Liam's Framework Laptop 13 Pro. It
+never starts serve, never opens the webcam itself and never saves or sends a frame (Snap asks serve to write one to
+the private snaps folder, as `vcamctl snap`); serve stays the one engine. Opening the preview turns the webcam on
+through serve; Pause, minimise or close turn it off again (unless another app streams). Its window is hidden from
+screen capture unless "Allow screen capture" in the toolbar's Menu is ticked, for that run only.
+
+       gh run download $run -R liamgconnolly/deSpudder -n ui --dir $D\bin\ui   # the mftool workflow's `ui` artifact
+       & $D\bin\ui\deSpudder.exe
+
+Close it for runs of record (its preview is a second camera client). Don't run `vcamctl cycle` with it open: both
+write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets`.
+
+win/ui/Cargo.lock also pins the engine crates' dependencies: after changing them run `cargo update -p clearvideo` in
+win/ui, or the `ui` build fails `--locked`.

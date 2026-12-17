@@ -1,0 +1,32 @@
+[package]
+name = "despudder-ui"
+version = "0.1.0-rc.1"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "deSpudder.exe: settings and preview for the deSpudder virtual camera (never starts serve; the preview turns the webcam on through serve)"
+
+[[bin]]
+name = "deSpudder"
+path = "src/main.rs"
+
+[dependencies]
+clearvideo = { path = "../../engine/crates/clearvideo" }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+raw-window-handle = "0.6"
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Media_MediaFoundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_ErrorReporting",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# the version wgpu 30 uses: the preview's WGSL is parsed and validated in a test, not first on the laptop
+naga = { version = "30.0.2", features = ["wgsl-in"] }
