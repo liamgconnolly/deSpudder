@@ -97,7 +97,8 @@ impl VideoDenoiser {
         let d = DeviceType::from(device);
         core.set_property(&d, &RwPropertyKey::HintPerformanceMode, "LATENCY")?;
         core.set_property(&d, &RwPropertyKey::HintInferencePrecision, if device == "CPU" { "f32" } else { "f16" })?;
-        let cache = crate::blob_cache_dir(models_dir);
+        // the cache rule keys on the prepared folder (installed: under %LOCALAPPDATA%, which users can write)
+        let cache = crate::blob_cache_dir(&models_dir.join("prepared"));
         core.set_property(&d, &RwPropertyKey::CacheDir, cache.to_str().context("non-UTF-8 models path")?)?;
         let mut compile = |name: String, script: &str| -> Result<(CompiledModel, InferRequest)> {
             let p = models_dir.join(name);

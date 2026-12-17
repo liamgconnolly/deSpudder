@@ -8,7 +8,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="deSpudder" Manufacturer="Liam G. Connolly" Version="$(Version)"
            UpgradeCode="{4EE7F74E-6403-4523-9031-8EF30E2E8B34}" Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer deSpudder is already installed." />
+    <!-- Every rc of one release has the same ProductVersion (X.Y.Z): same-version upgrades let rc.2 replace rc.1. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer deSpudder is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPNOMODIFY" Value="1" />
 

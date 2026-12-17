@@ -63,7 +63,8 @@ jobs:
           $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
           wix extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
           # A tag v0.1.0-rc.1: ProductVersion 0.1.0 (MSI versions are numeric), file deSpudder-0.1.0-rc.1.msi
-          $v = "0.1.${{ github.run_number }}"; $name = $v
+          # branch builds 0.0.N: below every release, so a test install never blocks one as a downgrade
+          $v = "0.0.${{ github.run_number }}"; $name = $v
           if ("${{ github.ref_type }}" -eq "tag") {
             $name = "${{ github.ref_name }}".TrimStart("v")
             if ($name -notmatch '^(\d+\.\d+\.\d+)(-rc\.\d+)?$') { throw "tag ${{ github.ref_name }} is not vX.Y.Z or vX.Y.Z-rc.N" }
