@@ -102,7 +102,8 @@ fn low_rgb(nv12: &[u8], fmt: Nv12Format, out: &mut [f32]) {
 }
 
 /// Adds the net's change (`den - inp`, planar RGB low band) to `nv12`, as Y'CbCr code values upsampled bilinearly
-/// (pixel centres aligned: the low pixel x covers full pixels 4x..4x+3, chroma 2x..2x+1).
+/// (pixel centres aligned: the low pixel x covers full pixels 4x..4x+3, chroma 2x..2x+1). Each plane's mean change is
+/// taken out first: noise is zero-mean, and the net lifts dark frames (it clips at 0) without it.
 fn add_delta(nv12: &mut [u8], fmt: Nv12Format, inp: &[f32], den: &[f32]) {
     let (ys, cs, _) = scales(fmt);
     let (kr, kb) = (fmt.kr as f32, fmt.kb as f32);
@@ -118,27 +119,37 @@ fn add_delta(nv12: &mut [u8], fmt: Nv12Format, inp: &[f32], den: &[f32]) {
         du[i] = (b - y) / (2.0 * (1.0 - kb)) * cs;
         dv[i] = (r - y) / (2.0 * (1.0 - kr)) * cs;
     }
-    // bilinear tap of a low-band plane at full-plane position (x, y) with `f` full pixels per low pixel
-    let tap = |plane: &[f32], x: usize, y: usize, f: f32| -> f32 {
-        let fx = ((x as f32 + 0.5) / f - 0.5).clamp(0.0, (DN_W - 1) as f32);
-        let fy = ((y as f32 + 0.5) / f - 0.5).clamp(0.0, (LH - 1) as f32);
-        let (x0, y0) = (fx as usize, fy as usize);
-        let (x1, y1) = ((x0 + 1).min(DN_W - 1), (y0 + 1).min(LH - 1));
-        let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
-        let row = |yy: usize| plane[yy * DN_W + x0] * (1.0 - ax) + plane[yy * DN_W + x1] * ax;
-        row(y0) * (1.0 - ay) + row(y1) * ay
-    };
-    let add = |v: &mut u8, d: f32| *v = (*v as f32 + d).round().clamp(0.0, 255.0) as u8;
-    let (luma, uv) = nv12.split_at_mut(W * H);
-    for y in 0..H {
-        for x in 0..W {
-            add(&mut luma[y * W + x], tap(&dy, x, y, 4.0));
-        }
+    for plane in [&mut dy, &mut du, &mut dv] {
+        let m = plane.iter().sum::<f32>() / n as f32;
+        plane.iter_mut().for_each(|v| *v -= m);
     }
-    for cy in 0..H / 2 {
-        for cx in 0..W / 2 {
-            add(&mut uv[cy * W + 2 * cx], tap(&du, cx, cy, 2.0));
-            add(&mut uv[cy * W + 2 * cx + 1], tap(&dv, cx, cy, 2.0));
+    let (luma, uv) = nv12.split_at_mut(W * H);
+    up_add(&dy, 4, W, H, 1, luma);
+    up_add(&du, 2, W / 2, H / 2, 2, uv);
+    up_add(&dv, 2, W / 2, H / 2, 2, &mut uv[1..]);
+}
+
+/// Bilinear upsampling of a `DN_W` x `LH` plane by `f` to `ow` x `oh`, added to `dst` (row pitch W bytes, `step`
+/// bytes between samples), rounded and clamped. Separable: each low row is widened once.
+fn up_add(plane: &[f32], f: usize, ow: usize, oh: usize, step: usize, dst: &mut [u8]) {
+    let taps = |o: usize, max: usize| -> Vec<(usize, usize, f32)> {
+        (0..o)
+            .map(|x| {
+                let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (max - 1) as f32);
+                let x0 = fx as usize;
+                (x0, (x0 + 1).min(max - 1), fx - x0 as f32)
+            })
+            .collect()
+    };
+    let (tx, ty) = (taps(ow, DN_W), taps(oh, LH));
+    let wide: Vec<f32> = (0..LH)
+        .flat_map(|r| tx.iter().map(move |&(x0, x1, a)| plane[r * DN_W + x0] * (1.0 - a) + plane[r * DN_W + x1] * a))
+        .collect();
+    for (y, &(y0, y1, a)) in ty.iter().enumerate() {
+        let (r0, r1) = (&wide[y0 * ow..(y0 + 1) * ow], &wide[y1 * ow..(y1 + 1) * ow]);
+        // `as u8` saturates, so + 0.5 then truncation rounds and clamps in one
+        for ((v, &a0), &a1) in dst[y * W..].iter_mut().step_by(step).zip(r0).zip(r1) {
+            *v = (*v as f32 + a0 + (a1 - a0) * a + 0.5) as u8;
         }
     }
 }
@@ -169,11 +180,36 @@ mod tests {
             let mut g = f.clone();
             add_delta(&mut g, fmt, &out, &out);
             assert_eq!(g, f, "{fmt:?}");
+            // a uniform lift is all mean: taken out
             let lifted: Vec<f32> = out.iter().map(|v| v + 10.0 / 255.0).collect();
             add_delta(&mut g, fmt, &out, &lifted);
-            let ys = if fmt.full_range { 10.0 } else { 10.0 * 219.0 / 255.0 };
-            assert_eq!(g[W * H / 2 + W / 2], (90.0 + ys as f32).round() as u8, "{fmt:?}");
-            assert_eq!(&g[W * H..W * H + 2], &f[W * H..W * H + 2], "grey lift leaves chroma: {fmt:?}");
+            assert_eq!(g, f, "{fmt:?}");
+            // the left half lifted by 10 (grey): +5 there, -5 on the right, after the mean comes out; chroma kept
+            let left: Vec<f32> = out.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 2 { 10.0 / 255.0 } else { 0.0 }).collect();
+            add_delta(&mut g, fmt, &out, &left);
+            let ys = if fmt.full_range { 5.0 } else { 5.0 * 219.0 / 255.0 };
+            let mid = H / 2 * W;
+            assert_eq!(g[mid + W / 4], (90.0 + ys as f32).round() as u8, "{fmt:?}");
+            assert_eq!(g[mid + 3 * W / 4], (90.0 - ys as f32).round() as u8, "{fmt:?}");
+            assert_eq!(&g[W * H + W / 2..W * H + W / 2 + 2], &f[W * H..W * H + 2], "grey change leaves chroma: {fmt:?}");
         }
+    }
+
+    /// The CPU side's cost per frame (run with --release --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn cpu_cost() {
+        let f = frame(90, 100, 170);
+        let (mut g, mut out) = (f.clone(), vec![0.0; DN_LEN]);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            low_rgb(&f, Nv12Format::BT709_FULL, &mut out);
+        }
+        let t1 = std::time::Instant::now();
+        for _ in 0..20 {
+            add_delta(&mut g, Nv12Format::BT709_FULL, &out, &out);
+        }
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3 / 20.0;
+        println!("low band {:.1} ms, add back {:.1} ms a frame", ms(t, t1), ms(t1, std::time::Instant::now()));
     }
 }
