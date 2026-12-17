@@ -524,7 +524,7 @@ mod win {
                 // Stop before Start: when an app closes and reopens fast, both are set, and the old Stop must not close
                 // the new session.
                 let w = WaitForMultipleObjects(&[QUIT, stop_evt, start_evt, tick], false, 1000);
-                if w.0 != 2 && opened.is_none() && npu_stop_at.is_some_and(|s| s.elapsed() >= Duration::from_secs(15)) {
+                if w.0 != 0 && w.0 != 2 && opened.is_none() && npu_stop_at.is_some_and(|s| s.elapsed() >= Duration::from_secs(15)) {
                     npu_stop_at = None;
                     match respawn() {
                         Ok(pid) => {
@@ -633,6 +633,9 @@ mod win {
                             eprintln!("no reads for 2 s: closing the shared objects");
                             close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
                             end_capture(&mut cap, &mut cams);
+                            if serve && engine.as_ref().is_some_and(|e| e.pipe.npu_down()) {
+                                npu_stop_at = Some(Instant::now());
+                            }
                             continue;
                         }
                         let (time, wrote) = match (&cap, webcam) {
