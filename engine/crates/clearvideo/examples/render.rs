@@ -7,7 +7,9 @@
 //!
 //! Without an output it only measures. Either way it prints the temporal noise, input and output, over the face's
 //! box (or `--box x,y,w,h`) and the whole frame: per frame pair, the SD of the luma difference (grain) and of its
-//! 32x32 block means (slow blotches), averaged over the pairs, in 8-bit code values of the BT.709 full-range output.
+//! 32x32 block means (slow blotches), averaged over the pairs, in 8-bit code values of the BT.709 full-range output;
+//! and the swirl: the lag 1, 5 and 15 autocorrelation of the 32x32 block means' residuals over a still box (`--box`,
+//! else the first face box), which a recursive filter raises when it turns random grain into slow drift.
 //!
 //!     render <take.nv12> [<output.mp4|.nv12>] [--start N] [--frames N] [--side-by-side] [--settings FILE]
 //!         [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]
@@ -134,6 +136,10 @@ fn main() -> Result<()> {
     // [face or box, frame][input, output]: (grain, blotch) per frame pair; the previous luma, input and output
     let mut noise: [[Vec<(f64, f64, f64)>; 2]; 2] = Default::default();
     let mut prev: [Option<Vec<u8>>; 2] = [None, None];
+    // The swirl measure's box (--box, else the first face box, then held still) and its 32x32 block means per frame,
+    // input and output.
+    let mut still: Option<[usize; 4]> = fixed_box;
+    let mut series: [Vec<Vec<f64>>; 2] = Default::default();
     while i < frames {
         match src.read_exact(&mut frame) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -148,6 +154,11 @@ fn main() -> Result<()> {
         ensure!(!pipe.npu_down(), "frame {i}: the NPU failed (see above); the render is void");
         let face = pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
         let boxes = [fixed_box.or(face), Some([0, 0, w, h])];
+        if let Some(b) = still.or(face) {
+            still = Some(b);
+            series[0].push(block_means(&left[..w * h], w, b));
+            series[1].push(block_means(&right[..w * h], w, b));
+        }
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
             for (j, b) in boxes.iter().enumerate() {
                 if let (Some(b), Some(p)) = (b, &prev[k]) {
@@ -176,6 +187,13 @@ fn main() -> Result<()> {
         ensure!(c.wait()?.success(), "ffmpeg failed");
     }
     eprintln!("render: {i} frames from {start} in {:.1} s ({fmt:?}, tonemap {tonemap})", t.elapsed().as_secs_f64());
+    if let Some(b) = still {
+        let r: Vec<String> = [1, 5, 15]
+            .iter()
+            .map(|&l| format!("lag {l} in {:.2} out {:.2}", autocorr(&series[0], l), autocorr(&series[1], l)))
+            .collect();
+        println!("swirl {b:?}: block-mean residual autocorrelation, {}", r.join(", "));
+    }
     for (j, name) in [if fixed_box.is_some() { "box" } else { "face" }, "frame"].into_iter().enumerate() {
         type N = (f64, f64, f64);
         let mean = |v: &[N], f: fn(&N) -> f64| v.iter().map(f).sum::<f64>() / v.len().max(1) as f64;
@@ -214,6 +232,51 @@ fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) ->
     let sd = |s: f64, s2: f64, n: f64| (s2 / n - (s / n).powi(2)).max(0.0).sqrt();
     let (bs, bs2) = blocks.iter().fold((0.0, 0.0), |(s, s2), v| (s + v, s2 + v * v));
     (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64), sum / (w * h) as f64)
+}
+
+/// The 32x32 block means of box [x, y, w, h] of a luma plane (whole blocks only; at least one).
+fn block_means(p: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> Vec<f64> {
+    let (bw, bh) = ((w / 32).max(1), (h / 32).max(1));
+    let (sx, sy) = (w.min(32), h.min(32));
+    let mut m = vec![0.0; bw * bh];
+    for r in 0..bh * sy {
+        for c in 0..bw * sx {
+            m[r / sy * bw + c / sx] += p[(y + r) * pitch + x + c] as f64 / (sx * sy) as f64;
+        }
+    }
+    m
+}
+
+/// The lag-`lag` autocorrelation over time of the block means' residuals (each block less its mean over the run),
+/// pooled over the blocks: 0 for independent frames, near 1 for slowly drifting blotches. NaN when too short.
+fn autocorr(series: &[Vec<f64>], lag: usize) -> f64 {
+    if series.len() <= lag + 1 {
+        return f64::NAN;
+    }
+    let n = series.len() as f64;
+    let mean: Vec<f64> = (0..series[0].len()).map(|b| series.iter().map(|f| f[b]).sum::<f64>() / n).collect();
+    let r = |t: usize, b: usize| series[t][b] - mean[b];
+    let (mut num, mut den) = (0.0, 0.0);
+    for b in 0..mean.len() {
+        for t in 0..series.len() {
+            den += r(t, b) * r(t, b);
+            if t + lag < series.len() {
+                num += r(t, b) * r(t + lag, b);
+            }
+        }
+    }
+    num / den.max(1e-12)
+}
+
+#[test]
+fn autocorr_tells_drift_from_flicker() {
+    // alternating +-1 per frame: lag 1 is strongly negative; a slow sine: lag 1 near 1
+    let flicker: Vec<Vec<f64>> = (0..100).map(|t| vec![if t % 2 == 0 { 1.0 } else { -1.0 }]).collect();
+    assert!(autocorr(&flicker, 1) < -0.9);
+    let drift: Vec<Vec<f64>> = (0..300).map(|t| vec![(t as f64 / 30.0).sin()]).collect();
+    assert!(autocorr(&drift, 1) > 0.95 && autocorr(&drift, 15) > 0.5);
+    let img: Vec<u8> = (0..64 * 64).map(|i| (i % 64 / 32 * 100) as u8).collect();
+    assert_eq!(block_means(&img, 64, [0, 0, 64, 64]), vec![0.0, 100.0, 0.0, 100.0]);
 }
 
 #[test]
