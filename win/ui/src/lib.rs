@@ -72,9 +72,13 @@ pub fn preset_text(text: &str) -> String {
     drop_keys(text, &["label", "bypass"])
 }
 
-/// Preset names become file names: letters, digits, `-` and `_` only.
+/// Preset names become file names: letters, digits, `-` and `_` only, and not a Windows device name (`con.txt` is the
+/// console).
 pub fn preset_name_ok(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let n = name.to_ascii_lowercase();
+    let device = ["con", "prn", "aux", "nul"].contains(&n.as_str())
+        || (n.len() == 4 && (n.starts_with("com") || n.starts_with("lpt")) && n.as_bytes()[3].is_ascii_digit() && !n.ends_with('0'));
+    !name.is_empty() && !device && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A More settings entry (`key = value`) checked as serve will read it; the new file text, or why it is refused.
@@ -105,14 +109,22 @@ pub enum Echo {
     Other(String),
 }
 
-/// Matches applied.txt (its text and mtime; None if unreadable) against the text the app wrote at `at`.
-pub fn echo(written: &str, at: SystemTime, applied: Option<(&str, SystemTime)>) -> Echo {
+/// How many recent writes the echo is matched against: while a slider is dragged (a write every 250 ms, serve
+/// reading every 200 ms) serve's echo of the previous write often lands after the next one.
+pub const RECENT: usize = 4;
+
+/// Matches applied.txt (its text and mtime; None if unreadable) against the app's recent writes (newest last, the
+/// newest made at `at`): the newest's echo is Applied, an older one's is still Waiting.
+pub fn echo(written: &[String], at: SystemTime, applied: Option<(&str, SystemTime)>) -> Echo {
     let Some((text, _)) = applied.filter(|(t, m)| !t.trim().is_empty() && *m >= at) else { return Echo::Waiting };
-    let want = render_applied(written, &[]);
-    if text.lines().next() == want.lines().next() {
-        Echo::Applied(text.lines().filter(|l| l.starts_with("ignored:")).map(String::from).collect())
-    } else {
-        Echo::Other(text.trim_end().to_string())
+    let first = |w: &String| render_applied(w, &[]).lines().next().map(String::from);
+    let line = text.lines().next().map(String::from);
+    match written.iter().rposition(|w| first(w) == line) {
+        Some(i) if i + 1 == written.len() => {
+            Echo::Applied(text.lines().filter(|l| l.starts_with("ignored:")).map(String::from).collect())
+        }
+        Some(_) => Echo::Waiting,
+        None => Echo::Other(text.trim_end().to_string()),
     }
 }
 
@@ -127,19 +139,34 @@ pub fn is_busy(f: &[u8], w: usize, h: usize, pitch: usize) -> bool {
 }
 
 /// One theme's fixed colours (no system accent). The accent is text, focus ring and slider fill; `selected` is the fill
-/// behind selected buttons, whose text is the accent too.
+/// behind selected buttons, whose text is the accent too; `error` is red text (serve's ignored lines, refusals).
 pub struct Palette {
     pub bg: [u8; 3],
     pub card: [u8; 3],
     pub accent: [u8; 3],
     pub selected: [u8; 3],
+    pub error: [u8; 3],
     pub backdrop: [u8; 3],
 }
 
-pub const DARK: Palette =
-    Palette { bg: [0x1b; 3], card: [0x26; 3], accent: [0x5a, 0xa2, 0xff], selected: [0x1d, 0x35, 0x57], backdrop: [0x11; 3] };
-pub const LIGHT: Palette =
-    Palette { bg: [0xf3; 3], card: [0xff; 3], accent: [0x0b, 0x5c, 0xd5], selected: [0xdc, 0xe8, 0xfb], backdrop: [0xe6; 3] };
+pub const DARK: Palette = Palette {
+    bg: [0x1b; 3],
+    card: [0x26; 3],
+    accent: [0x5a, 0xa2, 0xff],
+    selected: [0x1d, 0x35, 0x57],
+    error: [0xff, 0x8a, 0x7a],
+    backdrop: [0x11; 3],
+};
+pub const LIGHT: Palette = Palette {
+    bg: [0xf3; 3],
+    card: [0xff; 3],
+    accent: [0x0b, 0x5c, 0xd5],
+    selected: [0xdc, 0xe8, 0xfb],
+    error: [0xc4, 0x2b, 0x1c],
+    backdrop: [0xe6; 3],
+};
+/// The Raw bar's fill, under white text, in both themes.
+pub const RAW_BAR: [u8; 3] = [0xc4, 0x2b, 0x1c];
 
 /// WCAG 2 contrast ratio of two sRGB colours.
 pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
@@ -242,7 +269,8 @@ mod tests {
     #[test]
     fn preset_names() {
         assert!(preset_name_ok("warm-2_b"));
-        for bad in ["", "a b", "../x", "a.txt", "é"] {
+        assert!(preset_name_ok("com0") && preset_name_ok("console") && preset_name_ok("lpt10"));
+        for bad in ["", "a b", "../x", "a.txt", "é", "CON", "nul", "Aux", "prn", "com1", "LPT9"] {
             assert!(!preset_name_ok(bad), "{bad}");
         }
     }
@@ -250,13 +278,24 @@ mod tests {
     #[test]
     fn echo_matching() {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-        let w = "tonemap = 0.4\nnet = 1 # c\n";
-        let ok = render_applied(w, &["line 3: x".into()]);
-        assert_eq!(echo(w, t0, Some((&ok, t0))), Echo::Applied(vec!["ignored: line 3: x".into()]));
-        assert_eq!(echo(w, t0, Some((&ok, t0 - Duration::from_secs(1)))), Echo::Waiting);
-        assert_eq!(echo(w, t0, Some(("", t0))), Echo::Waiting);
-        assert_eq!(echo(w, t0, None), Echo::Waiting);
-        assert_eq!(echo(w, t0, Some(("applied tonemap = 0.4\n", t0))), Echo::Other("applied tonemap = 0.4".into()));
+        let w = vec!["tonemap = 0.4\nnet = 1 # c\n".to_string()];
+        let ok = render_applied(&w[0], &["line 3: x".into()]);
+        assert_eq!(echo(&w, t0, Some((&ok, t0))), Echo::Applied(vec!["ignored: line 3: x".into()]));
+        assert_eq!(echo(&w, t0, Some((&ok, t0 - Duration::from_secs(1)))), Echo::Waiting);
+        assert_eq!(echo(&w, t0, Some(("", t0))), Echo::Waiting);
+        assert_eq!(echo(&w, t0, None), Echo::Waiting);
+        assert_eq!(echo(&w, t0, Some(("applied tonemap = 0.4\n", t0))), Echo::Other("applied tonemap = 0.4".into()));
+    }
+
+    #[test]
+    fn echo_of_an_older_write_while_dragging_is_waiting() {
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let w = vec!["tonemap = 0.3\n".to_string(), "tonemap = 0.35\n".to_string()];
+        // serve's echo of the first write lands after the second was made
+        let old = render_applied(&w[0], &[]);
+        assert_eq!(echo(&w, t1, Some((&old, t1 + Duration::from_millis(50)))), Echo::Waiting);
+        let new = render_applied(&w[1], &[]);
+        assert_eq!(echo(&w, t1, Some((&new, t1 + Duration::from_millis(250)))), Echo::Applied(vec![]));
     }
 
     #[test]
@@ -278,9 +317,27 @@ mod tests {
                 assert!(contrast(p.accent, bg) >= 4.5, "text {:?} on {bg:?}", p.accent);
             }
             for bg in [p.bg, p.card] {
-                assert!(contrast(p.accent, bg) >= 3.0, "focus ring {:?} on {bg:?}", p.accent);
+                assert!(contrast(p.accent, bg) >= 3.0, "focus ring and slider fill {:?} on {bg:?}", p.accent);
+                assert!(contrast(p.error, bg) >= 4.5, "error text {:?} on {bg:?}", p.error);
             }
         }
+    }
+
+    #[test]
+    fn raw_bar_text() {
+        assert!(contrast([0xff; 3], RAW_BAR) >= 4.5);
+    }
+
+    #[test]
+    fn shader_parses_validates_and_maps_channels() {
+        let m = naga::front::wgsl::parse_str(SHADER).expect("WGSL parse");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
+            .validate(&m)
+            .expect("WGSL validate");
+        // Y from .r of the Y texture, U = .x and V = .y of the UV texture less MID, in R, G, B order
+        assert!(SHADER.contains("let y = textureSample(ty, s, v.t).r;"));
+        assert!(SHADER.contains("let c = textureSample(tuv, s, v.t).rg - vec2<f32>(MID, MID);"));
+        assert!(SHADER.contains("vec3<f32>(y + KR_V * c.y, y + KG_U * c.x + KG_V * c.y, y + KB_U * c.x)"));
     }
 
     #[test]

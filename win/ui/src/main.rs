@@ -30,7 +30,14 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut opts.wgpu_options.wgpu_setup {
         c.power_preference = eframe::wgpu::PowerPreference::LowPower;
     }
-    eframe::run_native("deSpudder", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    let r = eframe::run_native("deSpudder", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))));
+    if let Err(e) = &r {
+        // a release build has no console: say why it did not open
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        let text = windows::core::HSTRING::from(format!("deSpudder could not open its window: {e}"));
+        unsafe { MessageBoxW(None, &text, windows::core::w!("deSpudder"), MB_ICONERROR) };
+    }
+    r
 }
 
 #[cfg(windows)]
@@ -52,7 +59,6 @@ mod app {
 
     const NOT_FOUND: &str =
         "deSpudder isn't running. It starts when you sign in; to start it now run `schtasks /run /tn deSpudder`.";
-    const RED: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
 
     fn rgb(c: [u8; 3]) -> Color32 {
         Color32::from_rgb(c[0], c[1], c[2])
@@ -68,11 +74,13 @@ mod app {
         Some((std::fs::read_to_string(p).ok()?, std::fs::metadata(p).and_then(|m| m.modified()).ok()?))
     }
 
-    /// The presets: `%APPDATA%\deSpudder\presets`, then the repo's `win\presets` above the exe (vcamctl's order).
+    /// The presets: `%APPDATA%\deSpudder\presets`, then `win\presets` or `presets` above the exe, then above the
+    /// working folder (vcamctl's `find_preset` order).
     fn presets() -> Vec<(String, PathBuf)> {
         let mut dirs: Vec<PathBuf> = app_dir().map(|d| d.join("presets")).into_iter().collect();
-        let exe = std::env::current_exe().ok();
-        dirs.extend(exe.iter().flat_map(|e| e.ancestors()).map(|a| a.join("win").join("presets")).find(|d| d.is_dir()));
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            dirs.extend(start.ancestors().flat_map(|a| [a.join("win").join("presets"), a.join("presets")]).filter(|d| d.is_dir()));
+        }
         let mut out: Vec<(String, PathBuf)> = vec![];
         for d in dirs {
             let mut here: Vec<(String, PathBuf)> = std::fs::read_dir(&d)
@@ -106,7 +114,11 @@ mod app {
                 match l.splitn(2, '\t').collect::<Vec<_>>()[..] {
                     ["error", e] => return format!("Snap failed in deSpudder: {e}"),
                     ["image", p] => {
-                        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                        // open only a picture file: Explorer would run anything else
+                        let pic = Path::new(p).extension().is_some_and(|x| ["bmp", "png", "jpg"].iter().any(|e| x.eq_ignore_ascii_case(e)));
+                        if pic && Path::new(p).is_file() {
+                            let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                        }
                         return format!("Snap saved: {p}");
                     }
                     _ => {}
@@ -125,12 +137,14 @@ mod app {
         controls: Vec<Control>,
         /// settings.txt as last read or written ("" when there is none).
         text: String,
-        /// The app's last write and when it was made.
-        written: Option<(String, SystemTime)>,
+        /// The app's recent writes (newest last, at most `RECENT`) and when the newest was made.
+        written: Vec<String>,
+        written_at: SystemTime,
         applied: Option<(String, SystemTime)>,
         /// What is wrong with an outside edit, or with the app's last file operation.
         problem: Option<String>,
         changed: Arc<AtomicBool>,
+        watch_failed: Arc<AtomicBool>,
         /// A slider being dragged: its key and value, and when the app last wrote.
         drag: Option<(&'static str, f64)>,
         last_write: Instant,
@@ -145,11 +159,17 @@ mod app {
         state: State,
         fps: f32,
         upload: Option<Arc<Vec<u8>>>,
+        painted: bool,
         picture: bool,
         one_to_one: bool,
         pan: Vec2,
         hwnd: Option<HWND>,
         allow_capture: bool,
+        /// SetWindowDisplayAffinity is in force as asked (false: say so in the toolbar).
+        affinity_ok: bool,
+        focused: bool,
+        /// Red text for this theme.
+        err: Color32,
         snapping: Option<Arc<Mutex<Option<String>>>>,
         snap_msg: Option<String>,
     }
@@ -160,27 +180,28 @@ mod app {
                 RawWindowHandle::Win32(w) => Some(HWND(w.hwnd.get() as *mut _)),
                 _ => None,
             });
-            // SPEC 9 (Liam): screenshots, screen sharing and Recall show the window blank unless allowed for this run
-            if let Some(h) = hwnd {
-                let _ = unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) };
-            }
+            // SPEC 9 (Liam): screenshots, screen sharing and Recall show the window blank unless allowed for this run;
+            // eframe's wgpu window is still hidden here (shown after the first frame)
+            let affinity_ok = hwnd.is_some_and(|h| unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) }.is_ok());
             if let Some(rs) = &cc.wgpu_render_state {
                 preview::init(rs);
             }
             style(&cc.egui_ctx);
             let dir = app_dir();
-            let changed = Arc::new(AtomicBool::new(true));
+            let (changed, watch_failed) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
             if let Some(d) = &dir {
-                watch::spawn(d.clone(), changed.clone(), cc.egui_ctx.clone());
+                watch::spawn(d.clone(), changed.clone(), watch_failed.clone(), cc.egui_ctx.clone());
             }
             App {
                 dir,
                 controls: controls(),
                 text: String::new(),
-                written: None,
+                written: vec![],
+                written_at: SystemTime::UNIX_EPOCH,
                 applied: None,
                 problem: None,
                 changed,
+                watch_failed,
                 drag: None,
                 last_write: Instant::now(),
                 entry: String::new(),
@@ -191,14 +212,18 @@ mod app {
                 raw_by_app: false,
                 camera: None,
                 paused: false,
-                state: State::NotFound,
+                state: State::Starting,
                 fps: 0.0,
                 upload: None,
+                painted: false,
                 picture: false,
                 one_to_one: false,
                 pan: Vec2::ZERO,
                 hwnd,
                 allow_capture: false,
+                affinity_ok,
+                focused: true,
+                err: rgb(DARK.error),
                 snapping: None,
                 snap_msg: None,
             }
@@ -212,10 +237,10 @@ mod app {
         fn reload(&mut self) {
             let text = self.file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
             if text != self.text {
-                if self.written.as_ref().is_none_or(|(w, _)| *w != text) {
+                if self.written.last() != Some(&text) {
                     let (s, warn) = Settings::parse(&text);
                     self.problem = warn.into_iter().chain(s.look_error().map(|e| format!("look keys: {e}"))).reduce(|a, b| a + "; " + &b);
-                    self.written = None;
+                    self.written.clear();
                 }
                 self.text = text;
             }
@@ -223,18 +248,24 @@ mod app {
             self.presets = presets();
         }
 
-        /// Writes settings.txt whole (never only to create it); snaps hold writes by disabling the controls.
+        /// Writes settings.txt whole when it changes (never only to create it); snaps hold writes by disabling the
+        /// controls.
         fn write(&mut self, new: String) {
             self.last_write = Instant::now();
-            let Some(path) = self.file("settings.txt") else { return };
-            if new == self.text {
-                return;
+            if new != self.text {
+                self.write_file(new);
             }
+        }
+
+        fn write_file(&mut self, new: String) {
+            let Some(path) = self.file("settings.txt") else { return };
             let at = SystemTime::now();
-            let r = std::fs::create_dir_all(self.dir.as_ref().unwrap()).and_then(|_| write_atomic(&path, &new));
-            match r {
+            match std::fs::create_dir_all(self.dir.as_ref().unwrap()).and_then(|_| write_atomic(&path, &new)) {
                 Ok(()) => {
-                    (self.text, self.written, self.problem) = (new.clone(), Some((new, at)), None);
+                    self.written.push(new.clone());
+                    let n = self.written.len().saturating_sub(RECENT);
+                    self.written.drain(..n);
+                    (self.text, self.written_at, self.problem) = (new, at, None);
                 }
                 Err(e) => self.problem = Some(format!("{}: {e}", path.display())),
             }
@@ -249,7 +280,8 @@ mod app {
         }
 
         fn toolbar(&mut self, ui: &mut egui::Ui) {
-            let echo = self.written.as_ref().map(|(w, at)| echo(w, *at, self.applied.as_ref().map(|(t, m)| (t.as_str(), *m))));
+            let echo = (!self.written.is_empty())
+                .then(|| echo(&self.written, self.written_at, self.applied.as_ref().map(|(t, m)| (t.as_str(), *m))));
             ui.horizontal(|ui| {
                 ui.toggle_value(&mut self.paused, "Pause").on_hover_text("Stops the preview; the webcam and engine go off when no other app streams");
                 let mut raw = self.bypass();
@@ -262,7 +294,10 @@ mod app {
                 if ui.toggle_value(&mut self.one_to_one, "1:1").changed() {
                     self.pan = Vec2::ZERO;
                 }
-                if ui.add_enabled(self.snapping.is_none() && self.dir.is_some(), egui::Button::new("Snap")).clicked() {
+                // serve snaps only while an app streams the camera: Snap needs a live picture
+                let live = self.camera.is_some() && self.state == State::Live && self.picture;
+                let snap_b = ui.add_enabled(self.snapping.is_none() && self.dir.is_some() && live, egui::Button::new("Snap"));
+                if snap_b.on_disabled_hover_text("Snap needs a live picture").clicked() {
                     let (out, dir, ctx) = (Arc::new(Mutex::new(None)), self.dir.clone().unwrap(), ui.ctx().clone());
                     self.snapping = Some(out.clone());
                     std::thread::spawn(move || {
@@ -272,10 +307,9 @@ mod app {
                     });
                 }
                 ui.menu_button("Menu", |ui| {
-                    if ui.checkbox(&mut self.allow_capture, "Allow screen capture (this run only)").changed()
-                        && let Some(h) = self.hwnd
-                    {
-                        let _ = unsafe { SetWindowDisplayAffinity(h, if self.allow_capture { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE }) };
+                    if ui.checkbox(&mut self.allow_capture, "Allow screen capture (this run only)").changed() {
+                        let mode = if self.allow_capture { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+                        self.affinity_ok = self.hwnd.is_some_and(|h| unsafe { SetWindowDisplayAffinity(h, mode) }.is_ok());
                     }
                 });
                 if self.camera.is_some() && matches!(self.state, State::Live) {
@@ -292,15 +326,22 @@ mod app {
             });
             match echo {
                 Some(Echo::Applied(ignored)) => ignored.into_iter().for_each(|l| {
-                    ui.colored_label(RED, l);
+                    ui.colored_label(self.err, l);
                 }),
                 Some(Echo::Other(t)) => {
                     ui.label(t);
                 }
                 _ => {}
             }
+            if !self.affinity_ok {
+                let m = if self.allow_capture { "Could not allow screen capture" } else { "Screen capture is not blocked: this window can be captured" };
+                ui.colored_label(self.err, m);
+            }
+            if self.watch_failed.load(Ordering::Acquire) {
+                ui.colored_label(self.err, "Not watching the settings folder: outside edits show after a restart");
+            }
             if let Some(m) = &self.problem {
-                ui.colored_label(RED, m);
+                ui.colored_label(self.err, m);
             }
             if let Some(m) = &self.snap_msg {
                 ui.label(m);
@@ -320,6 +361,7 @@ mod app {
                 (Some(_), State::Locked) => Some("Another app is using the deSpudder camera. Retrying."),
                 (Some(_), State::Stale) => Some("No picture for 5 s. Log: %ProgramData%\\deSpudder\\logs\\vcamsrc.log"),
                 (Some(_), State::Unsupported) => Some("Unsupported format"),
+                (Some(_), State::NoMf) => Some("Media Foundation did not start: no preview."),
                 (Some(_), State::Live) if !self.picture => Some("Starting the webcam. This takes about 15 s."),
                 (Some(_), State::Live) => None,
             };
@@ -337,13 +379,17 @@ mod app {
                 let ppp = ui.ctx().pixels_per_point();
                 let shown = (area.size() * ppp).min(egui::vec2(w, h)).floor();
                 self.pan = (self.pan - resp.drag_delta() * ppp).clamp(Vec2::ZERO, egui::vec2(w, h) - shown).round();
-                let rect = egui::Rect::from_center_size(area.center(), shown / ppp);
+                // on whole physical pixels, so bilinear sampling does not blur them
+                let min = ((area.center() - shown / ppp / 2.0) * ppp).round() / ppp;
+                let rect = egui::Rect::from_min_size(min, shown / ppp);
                 (rect, [self.pan.x / w, self.pan.y / h, (self.pan.x + shown.x) / w, (self.pan.y + shown.y) / h])
             } else {
                 let s = (area.width() / w).min(area.height() / h);
                 (egui::Rect::from_center_size(area.center(), egui::vec2(w, h) * s), [0.0, 0.0, 1.0, 1.0])
             };
-            let draw = preview::Draw { frame: self.upload.take(), uv };
+            // kept until the next logic(), so a discarded pass does not lose the upload
+            self.painted = true;
+            let draw = preview::Draw { frame: self.upload.clone(), uv };
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, draw));
         }
 
@@ -353,7 +399,8 @@ mod app {
                     if ui.button(&name).on_hover_text(path.display().to_string()).clicked() {
                         // as `vcamctl preset`: the preset's text with its name as the title card
                         match std::fs::read_to_string(&path) {
-                            Ok(t) => self.write(set_keys(&t, &[("label", &name)])),
+                            // written even when unchanged, so a repeat click shows the title card again
+                            Ok(t) => self.write_file(set_keys(&t, &[("label", &name)])),
                             Err(e) => self.problem = Some(format!("{}: {e}", path.display())),
                         }
                     }
@@ -368,7 +415,7 @@ mod app {
             });
             match &self.preset_msg {
                 Some(Ok(m)) => ui.label(m),
-                Some(Err(m)) => ui.colored_label(RED, m),
+                Some(Err(m)) => ui.colored_label(self.err, m),
                 None => return,
             };
         }
@@ -376,13 +423,18 @@ mod app {
         fn save_preset(&mut self) -> Result<String, String> {
             let name = self.preset_name.trim().to_string();
             if !preset_name_ok(&name) {
-                return Err("Use letters, digits, - and _ only".into());
+                return Err("Use letters, digits, - and _ only (not a Windows device name such as con)".into());
+            }
+            let body = preset_text(&self.text);
+            if Settings::parse(&body).0 == Settings::default() {
+                return Err("Nothing to save: the settings are the defaults".into());
             }
             let dir = self.file("presets").ok_or("No APPDATA")?;
             let path = dir.join(format!("{name}.txt"));
-            std::fs::create_dir_all(&dir).and_then(|_| write_atomic(&path, &preset_text(&self.text))).map_err(|e| format!("{}: {e}", path.display()))?;
+            let existed = path.is_file();
+            std::fs::create_dir_all(&dir).and_then(|_| write_atomic(&path, &body)).map_err(|e| format!("{}: {e}", path.display()))?;
             self.presets = presets();
-            Ok(format!("Saved {name}"))
+            Ok(format!("{} {name}", if existed { "Replaced" } else { "Saved" }))
         }
 
         fn control_ui(&mut self, ui: &mut egui::Ui, c: &Control) {
@@ -390,8 +442,12 @@ mod app {
             let label = ui.horizontal(|ui| {
                 let l = ui.label(c.key);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if set.is_some() && ui.button("Reset").on_hover_text(format!("Back to the default, {}", c.default)).clicked() {
-                        self.write(edit(&self.text, &[], &[c.key]));
+                    if set.is_some() {
+                        let r = ui.button("Reset").on_hover_text(format!("Back to the default, {}", c.default));
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Reset {}", c.key)));
+                        if r.clicked() {
+                            self.write(edit(&self.text, &[], &[c.key]));
+                        }
                     }
                 });
                 l.id
@@ -406,7 +462,12 @@ mod app {
                     };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().slider_width = 220.0;
-                        let r = ui.add(egui::Slider::new(&mut v, a..=b).show_value(false)).labelled_by(label);
+                        // the filled part of the rail in the accent (selection.bg_fill is the selected buttons' tint)
+                        let r = ui.scope(|ui| {
+                            ui.visuals_mut().selection.bg_fill = ui.visuals().hyperlink_color;
+                            ui.add(egui::Slider::new(&mut v, a..=b).show_value(false)).labelled_by(label)
+                        });
+                        let r = r.inner;
                         // the default as a tick under the rail
                         let hr = r.rect.height() / 2.5;
                         let x = egui::lerp(r.rect.left() + hr..=r.rect.right() - hr, ((d - a) / (b - a)) as f32);
@@ -432,7 +493,9 @@ mod app {
                 }
                 Kind::Toggle => {
                     let mut on = set.as_deref().and_then(|s| s.parse().ok()).unwrap_or(c.default == "true");
-                    if ui.checkbox(&mut on, "On").labelled_by(label).changed() {
+                    let r = ui.checkbox(&mut on, "On");
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, c.key));
+                    if r.changed() {
                         self.set(c.key, &on.to_string());
                     }
                 }
@@ -440,7 +503,9 @@ mod app {
                     let cur = set.unwrap_or(c.default.clone());
                     ui.horizontal(|ui| {
                         for o in options {
-                            if ui.selectable_label(cur == *o, *o).labelled_by(label).clicked() && cur != *o {
+                            let r = ui.selectable_label(cur == *o, *o);
+                            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), cur == *o, format!("{} {o}", c.key)));
+                            if r.clicked() && cur != *o {
                                 self.set(c.key, o);
                             }
                         }
@@ -467,7 +532,7 @@ mod app {
                     ui.label(m);
                 }
                 Some(Err(m)) => {
-                    ui.colored_label(RED, format!("Refused: {m}"));
+                    ui.colored_label(self.err, format!("Refused: {m}"));
                 }
                 None => {}
             }
@@ -509,6 +574,9 @@ mod app {
             ctx.style_mut_of(theme, |s| {
                 s.text_styles.insert(TextStyle::Heading, FontId::new(16.0, FontFamily::Name("semibold".into())));
                 s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+                // no animations or cursor blink: both repaint on a timer
+                s.animation_time = 0.0;
+                s.visuals.text_cursor.blink = false;
                 let v = &mut s.visuals;
                 (v.panel_fill, v.window_fill) = (rgb(pal.bg), rgb(pal.card));
                 v.selection.bg_fill = rgb(pal.selected);
@@ -533,11 +601,20 @@ mod app {
             if self.changed.swap(false, Ordering::AcqRel) {
                 self.reload();
             }
+            // the presets folder is not watched: list it again when the window gets focus
+            let focused = ctx.input(|i| i.viewport().focused) != Some(false);
+            if focused && !self.focused {
+                self.presets = presets();
+            }
+            self.focused = focused;
+            if std::mem::take(&mut self.painted) {
+                self.upload = None;
+            }
             // the reader runs only while shown and not paused; dropping it shuts the source down
             let want = !self.paused && ctx.input(|i| i.viewport().minimized) != Some(true);
             if want != self.camera.is_some() {
                 self.camera = want.then(|| Camera::start(ctx.clone()));
-                (self.state, self.picture, self.upload) = (State::NotFound, false, None);
+                (self.state, self.picture, self.upload) = (State::Starting, false, None);
             }
             if let Some(c) = &self.camera {
                 let (state, frame, fps) = c.take();
@@ -553,8 +630,9 @@ mod app {
 
         fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
             let pal = if ui.ctx().theme() == Theme::Dark { &DARK } else { &LIGHT };
+            self.err = rgb(pal.error);
             if self.bypass() {
-                egui::Panel::top("raw").frame(egui::Frame::new().fill(RED).inner_margin(8)).show(ui, |ui| {
+                egui::Panel::top("raw").frame(egui::Frame::new().fill(rgb(RAW_BAR)).inner_margin(8)).show(ui, |ui| {
                     ui.label(RichText::new("Raw: every app sees the unprocessed webcam").color(Color32::WHITE).strong());
                 });
             }

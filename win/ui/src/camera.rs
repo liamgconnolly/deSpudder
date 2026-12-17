@@ -36,6 +36,8 @@ pub enum State {
     Stale,
     Unsupported,
     Live,
+    /// MFStartup failed.
+    NoMf,
 }
 
 /// The media source, so the UI thread can shut it down (MF sources are free-threaded).
@@ -63,7 +65,7 @@ pub struct Camera {
 impl Camera {
     pub fn start(ctx: egui::Context) -> Camera {
         let sh = Arc::new(Mutex::new(Shared {
-            state: State::NotFound,
+            state: State::Starting,
             frame: None,
             fps: 0.0,
             last: None,
@@ -94,12 +96,14 @@ impl Drop for Camera {
     /// Pause, minimise and close: Shutdown from the UI thread ends the blocking ReadSample; join for at most 3 s.
     fn drop(&mut self) {
         drop(self.stop.take());
-        {
+        let src = {
             let mut s = lock(&self.sh);
             s.stopped = true;
-            if let Some(src) = &s.src {
-                let _ = unsafe { src.0.Shutdown() };
-            }
+            s.src.as_ref().map(|s| s.0.clone())
+        };
+        // outside the lock: the reader takes it after every sample
+        if let Some(src) = src {
+            let _ = unsafe { src.Shutdown() };
         }
         let _ = self.done.recv_timeout(Duration::from_secs(3));
     }
@@ -128,18 +132,22 @@ fn wait(rx: &mpsc::Receiver<()>) -> bool {
 fn watchdog(sh: &Mutex<Shared>, ctx: &egui::Context) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let mut s = lock(sh);
-        if s.stopped {
-            return;
-        }
-        if let (Some((t, true)), None, Some(src)) = (s.opened, s.last, &s.src)
-            && t.elapsed() > SHARED_WAIT
-        {
-            let _ = unsafe { src.0.Shutdown() };
-        }
-        if matches!(s.state, State::Live | State::Busy) && s.last.is_some_and(|l| l.elapsed() > STALE) {
-            s.state = State::Stale;
-            ctx.request_repaint();
+        let shut = {
+            let mut s = lock(sh);
+            if s.stopped {
+                return;
+            }
+            if matches!(s.state, State::Live | State::Busy) && s.last.is_some_and(|l| l.elapsed() > STALE) {
+                s.state = State::Stale;
+                ctx.request_repaint();
+            }
+            match (s.opened, s.last, &s.src) {
+                (Some((t, true)), None, Some(src)) if t.elapsed() > SHARED_WAIT => Some(src.0.clone()),
+                _ => None,
+            }
+        };
+        if let Some(src) = shut {
+            let _ = unsafe { src.Shutdown() };
         }
     }
 }
@@ -154,13 +162,13 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
-            return;
+            return set(sh, ctx, State::NoMf);
         }
         let mut shared = SHARED_FIRST;
         while !stopped(rx) {
             let (src, rd) = match open(shared) {
                 Ok(o) => o,
-                Err(Fail::Open) if shared == SHARED_FIRST => {
+                Err(Fail::Open | Fail::Unsupported) if shared == SHARED_FIRST => {
                     shared = !shared;
                     continue;
                 }
@@ -189,7 +197,7 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                 (s.opened, s.last, s.src) = (Some((Instant::now(), shared)), None, Some(Src(src.clone())));
             }
             ctx.request_repaint();
-            let got = read(&rd, sh, ctx);
+            let (got, why) = read(&rd, sh, ctx);
             {
                 let mut s = lock(sh);
                 (s.opened, s.src) = (None, None);
@@ -202,8 +210,8 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                 shared = !shared;
                 continue;
             }
-            if got == 0 {
-                set(sh, ctx, State::Locked);
+            if got == 0 || why == State::Unsupported {
+                set(sh, ctx, why);
             }
             shared = SHARED_FIRST;
             if wait(rx) {
@@ -229,27 +237,32 @@ unsafe fn open(shared: bool) -> std::result::Result<(IMFMediaSource, IMFSourceRe
         let Ok(rd) = MFCreateSourceReaderFromMediaSource(&src, None) else { return shut(Fail::Open) };
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         if !shared {
-            // a shared client takes the controlling app's type; a normal open sets ours
-            let ty = (|| -> Result<IMFMediaType> {
-                let ty = MFCreateMediaType()?;
-                ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                ty.SetUINT64(&MF_MT_FRAME_SIZE, ((W as u64) << 32) | H as u64)?;
-                Ok(ty)
-            })();
-            if ty.and_then(|t| rd.SetCurrentMediaType(stream, None, &t)).is_err() {
+            // a shared client takes the controlling app's type; a normal open sets the native NV12 1080p 30 fps one
+            // (vcamctl's loop)
+            let want = |t: &IMFMediaType| {
+                let rate = t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                type_ok(t) && ((rate >> 32) as f64 / (rate as u32).max(1) as f64 - 30.0).abs() < 0.5
+            };
+            let native = (0..).map_while(|k| rd.GetNativeMediaType(stream, k).ok()).find(want);
+            if native.is_none_or(|t| rd.SetCurrentMediaType(stream, None, &t).is_err()) {
                 return shut(Fail::Unsupported);
             }
         }
-        let Ok(t) = rd.GetCurrentMediaType(stream) else { return shut(Fail::Open) };
-        let range = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(MFNominalRange_0_255.0 as u32);
-        if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_NV12)
-            || t.GetUINT64(&MF_MT_FRAME_SIZE).ok() != Some(((W as u64) << 32) | H as u64)
-            || range != MFNominalRange_0_255.0 as u32
-        {
-            return shut(Fail::Unsupported);
+        match rd.GetCurrentMediaType(stream) {
+            Ok(t) if type_ok(&t) => Ok((src, rd)),
+            Ok(_) => shut(Fail::Unsupported),
+            Err(_) => shut(Fail::Open),
         }
-        Ok((src, rd))
+    }
+}
+
+/// NV12 1920x1080, full range (the shader's input).
+fn type_ok(t: &IMFMediaType) -> bool {
+    unsafe {
+        let range = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(MFNominalRange_0_255.0 as u32);
+        t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12)
+            && t.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(((W as u64) << 32) | H as u64)
+            && range == MFNominalRange_0_255.0 as u32
     }
 }
 
@@ -287,43 +300,47 @@ unsafe fn find(shared: bool) -> Result<Option<IMFMediaSource>> {
     }
 }
 
-/// Reads until the stream ends or the source is shut down; the frames it got.
-unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) -> usize {
+/// Reads until the stream ends or the source is shut down: the frames it got, and the state to show for the end
+/// (Locked: a read failed; Stale: the stream ended; Unsupported: the type or layout is not ours).
+unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) -> (usize, State) {
     unsafe {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let (mut got, mut times) = (0, VecDeque::new());
         loop {
             let (mut flags, mut sample) = (0u32, None);
             if rd.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).is_err()
-                || flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0
+                || flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
             {
-                return got;
+                return (got, State::Locked);
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return (got, State::Stale);
+            }
+            // a shared client follows the controlling app's type
+            let changed = (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32;
+            if flags & changed != 0 && !rd.GetCurrentMediaType(stream).is_ok_and(|t| type_ok(&t)) {
+                return (got, State::Unsupported);
             }
             let Some(sample) = sample else { continue };
-            let mut f = vec![0u8; W * H * 3 / 2];
-            if copy_sample(&sample, &mut f).is_err() {
-                set(sh, ctx, State::Unsupported);
-                return got;
-            }
+            let Ok(frame) = take_frame(&sample) else { return (got, State::Unsupported) };
             got += 1;
             let now = Instant::now();
             times.push_back(now);
             while times.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
                 times.pop_front();
             }
-            let busy = is_busy(&f, W, H, W);
             let mut s = lock(sh);
-            (s.state, s.last, s.fps) = (if busy { State::Busy } else { State::Live }, Some(now), times.len() as f32);
-            s.frame = (!busy).then_some(f);
+            (s.state, s.last, s.fps) = (if frame.is_none() { State::Busy } else { State::Live }, Some(now), times.len() as f32);
+            s.frame = frame;
             drop(s);
             ctx.request_repaint();
         }
     }
 }
 
-/// A sample's NV12 rows (at the buffer's pitch, chroma right after the 1080 luma rows, as vcamctl's `copy_sample`)
-/// into `dst`, `W` bytes a row.
-unsafe fn copy_sample(sample: &IMFSample, dst: &mut [u8]) -> Result<()> {
+/// A sample's NV12 rows (at the buffer's pitch, chroma right after the 1080 luma rows, as vcamctl's `copy_sample`),
+/// `W` bytes a row; None for serve's busy frame (checked before copying).
+unsafe fn take_frame(sample: &IMFSample) -> Result<Option<Vec<u8>>> {
     unsafe {
         let buf = sample.GetBufferByIndex(0)?;
         let b2 = buf.cast::<IMF2DBuffer2>().ok();
@@ -337,15 +354,21 @@ unsafe fn copy_sample(sample: &IMFSample, dst: &mut [u8]) -> Result<()> {
         }
         let rows = H * 3 / 2;
         let ok = pitch >= W as i32 && len as usize >= pitch as usize * (rows - 1) + W;
+        let mut out = None;
         if ok {
-            for r in 0..rows {
-                dst[r * W..(r + 1) * W].copy_from_slice(core::slice::from_raw_parts(ptr.add(r * pitch as usize), W));
+            let src = core::slice::from_raw_parts(ptr, len as usize);
+            if !is_busy(src, W, H, pitch as usize) {
+                let mut f = vec![0u8; W * rows];
+                for r in 0..rows {
+                    f[r * W..(r + 1) * W].copy_from_slice(&src[r * pitch as usize..r * pitch as usize + W]);
+                }
+                out = Some(f);
             }
         }
         match &b2 {
             Some(b) => b.Unlock2D()?,
             None => buf.Unlock()?,
         }
-        if ok { Ok(()) } else { Err(windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)) }
+        if ok { Ok(out) } else { Err(windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)) }
     }
 }

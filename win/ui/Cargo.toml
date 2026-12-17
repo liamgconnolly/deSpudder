@@ -4,7 +4,7 @@ version = "0.1.0-rc.1"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-description = "deSpudder.exe: settings and preview for the deSpudder virtual camera (never starts serve or opens the webcam)"
+description = "deSpudder.exe: settings and preview for the deSpudder virtual camera (never starts serve; the preview turns the webcam on through serve)"
 
 [[bin]]
 name = "deSpudder"
@@ -25,3 +25,7 @@ windows = { version = "0.101", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# the version wgpu 30 uses: the preview's WGSL is parsed and validated in a test, not first on the laptop
+naga = { version = "30.0.2", features = ["wgsl-in"] }

@@ -683,12 +683,16 @@ both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder
 
 `deSpudder.exe` previews the "deSpudder probe" camera as a second client and edits `%APPDATA%\deSpudder\settings.txt`
 (presets, the four groups of controls, More settings, Raw, Snap). Tested only on Liam's Framework Laptop 13 Pro. It
-never starts serve, never opens the webcam and itself never saves or sends a frame (Snap asks serve to write one to
-the private snaps folder, as `vcamctl snap`); serve stays the one engine. Its window is hidden from screen capture
-unless "Allow screen capture" (toolbar menu) is ticked, for that run only.
+never starts serve, never opens the webcam itself and never saves or sends a frame (Snap asks serve to write one to
+the private snaps folder, as `vcamctl snap`); serve stays the one engine. Opening the preview turns the webcam on
+through serve; Pause, minimise or close turn it off again (unless another app streams). Its window is hidden from
+screen capture unless "Allow screen capture" in the toolbar's Menu is ticked, for that run only.
 
        gh run download $run -R liamgconnolly/deSpudder -n ui --dir $D\bin\ui   # the mftool workflow's `ui` artifact
        & $D\bin\ui\deSpudder.exe
 
 Close it for runs of record (its preview is a second camera client). Don't run `vcamctl cycle` with it open: both
 write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets`.
+
+win/ui/Cargo.lock also pins the engine crates' dependencies: after changing them run `cargo update -p clearvideo` in
+win/ui, or the `ui` build fails `--locked`.

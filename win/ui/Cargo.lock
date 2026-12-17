@@ -786,6 +786,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "clearvideo",
  "eframe",
+ "naga",
  "raw-window-handle",
  "windows 0.101.0",
 ]
