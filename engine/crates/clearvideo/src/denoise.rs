@@ -42,19 +42,19 @@ impl LowBand {
     }
 
     /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame two before it, its low band denoised, and
-    /// returns that frame's time; while the history fills the frame passes through unchanged (its own time).
+    /// returns that frame's time; while the history fills, the oldest frame kept, unchanged.
     pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<i64> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         low_rgb(nv12, fmt, &mut self.low);
         let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
         slot.copy_from_slice(nv12);
         self.frames.push_back((time, slot));
-        let Some((inp, den)) = self.net.push(&self.low, self.sigma / 255.0)? else { return Ok(time) };
-        if self.frames.len() < 3 {
-            return Ok(time);
-        }
+        let done = self.net.push(&self.low, self.sigma / 255.0)?;
+        // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
         nv12.copy_from_slice(&self.frames[0].1);
-        add_delta(nv12, fmt, inp, den);
+        if let Some((inp, den)) = done {
+            add_delta(nv12, fmt, inp, den);
+        }
         Ok(self.frames[0].0)
     }
 
