@@ -77,7 +77,7 @@ mod app {
     use crate::camera::{Camera, State};
     use crate::{preview, watch};
     use clearvideo::settings::Settings;
-    use clearvideo::snap::{set_keys, snap_request, write_atomic};
+    use clearvideo::snap::{set_keys, snap_request_with_ref, write_atomic};
     use despudder_ui::*;
     use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle, Theme, Vec2};
     use eframe::egui_wgpu;
@@ -130,14 +130,27 @@ mod app {
         out
     }
 
-    /// A snap of the live settings (vcamctl's `snap`): the stale result removed, the request written, the result
-    /// taken once it has an `image` or `error` line, the image opened in Explorer; the request removed after 15 s.
-    fn snap(dir: &Path) -> String {
-        let Some(home) = std::env::var_os("USERPROFILE") else { return "No USERPROFILE".into() };
-        let out = ["Projects", "deSpudder", "recordings", "private", "snaps"].iter().fold(PathBuf::from(home), |p, c| p.join(c));
+    /// `%USERPROFILE%\Projects\deSpudder\recordings\<parts>`.
+    fn recordings(parts: &[&str]) -> Option<PathBuf> {
+        let home = std::env::var_os("USERPROFILE")?;
+        Some(["Projects", "deSpudder", "recordings"].iter().chain(parts).fold(PathBuf::from(home), |p, c| p.join(c)))
+    }
+
+    /// The stock camera's reference take (`mftool record 90 stock` on the laptop, once): serve shows its last frame.
+    fn stock_take() -> Option<PathBuf> {
+        recordings(&["stock.nv12"]).filter(|p| p.is_file())
+    }
+
+    /// A snap of the live settings (vcamctl's `snap`), with the stock take as a last panel when given: the stale
+    /// result removed, the request written, the result taken once it has an `image` or `error` line, the image
+    /// opened in Explorer; the request removed after 15 s. serve reads the take; the app reads no frame.
+    fn snap(dir: &Path, stock: Option<&Path>) -> String {
+        let Some(out) = recordings(&["private", "snaps"]) else { return "No USERPROFILE".into() };
         let (rq, rs) = (dir.join("snap-request.txt"), dir.join("snap-result.txt"));
         let _ = std::fs::remove_file(&rs);
-        if let Err(e) = write_atomic(&rq, &snap_request(&out.display().to_string(), &[("live", "live")])) {
+        let stock = stock.map(|p| p.display().to_string());
+        let req = snap_request_with_ref(&out.display().to_string(), &[("live", "live")], stock.as_deref().map(|p| ("stock", p)));
+        if let Err(e) = write_atomic(&rq, &req) {
             return format!("Snap: {}: {e}", rq.display());
         }
         let t = Instant::now();
@@ -200,6 +213,8 @@ mod app {
         /// SetWindowDisplayAffinity is in force as asked (false: say so in the toolbar).
         affinity_ok: bool,
         focused: bool,
+        /// The stock reference take, when it exists (looked for at start and on focus, not per frame).
+        stock: Option<PathBuf>,
         /// Red text for this theme.
         err: Color32,
         snapping: Option<Arc<Mutex<Option<String>>>>,
@@ -255,6 +270,7 @@ mod app {
                 allow_capture: false,
                 affinity_ok,
                 focused: true,
+                stock: stock_take(),
                 err: rgb(DARK.error),
                 snapping: None,
                 snap_msg: None,
@@ -350,12 +366,27 @@ mod app {
                 }
                 // serve snaps only while an app streams the camera: Snap needs a live picture
                 let live = self.camera.is_some() && self.state == State::Live && self.picture;
-                let snap_b = ui.add_enabled(self.snapping.is_none() && self.dir.is_some() && live, egui::Button::new("Snap"));
-                if snap_b.on_hover_text("Asks deSpudder to save one picture to your private snaps folder and opens it").on_disabled_hover_text("Snap needs a live picture").clicked() {
+                let can = self.snapping.is_none() && self.dir.is_some() && live;
+                let snap_b = ui.add_enabled(can, egui::Button::new("Snap"));
+                let mut go = snap_b
+                    .on_hover_text("Asks deSpudder to save one picture to your private snaps folder and opens it")
+                    .on_disabled_hover_text("Snap needs a live picture")
+                    .clicked()
+                    .then_some(None);
+                let stock_b = ui.add_enabled(can && self.stock.is_some(), egui::Button::new("Compare with stock"));
+                let why = if self.stock.is_none() { "No stock reference yet: Device testing records it once" } else { "Snap needs a live picture" };
+                if stock_b
+                    .on_hover_text("Saves one picture: the webcam, your current settings and the stock camera (Realtek on, Windows defaults; recorded once, so the light may differ)")
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    go = Some(self.stock.clone());
+                }
+                if let Some(stock) = go {
                     let (out, dir, ctx) = (Arc::new(Mutex::new(None)), self.dir.clone().unwrap(), ui.ctx().clone());
                     self.snapping = Some(out.clone());
                     std::thread::spawn(move || {
-                        let msg = snap(&dir);
+                        let msg = snap(&dir, stock.as_deref());
                         *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
                         ctx.request_repaint();
                     });
@@ -671,6 +702,7 @@ mod app {
             let focused = ctx.input(|i| i.viewport().focused) != Some(false);
             if focused && !self.focused {
                 self.presets = presets();
+                self.stock = stock_take();
             }
             self.focused = focused;
             if std::mem::take(&mut self.painted) {

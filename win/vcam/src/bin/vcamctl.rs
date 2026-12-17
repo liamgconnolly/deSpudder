@@ -1190,6 +1190,8 @@ mod win {
         versions: Vec<(String, String)>,
         /// Versions whose settings file could not be read: not run (an empty text would silently be the defaults).
         unread: Vec<String>,
+        /// A reference panel (label, raw NV12 take): its last frame as recorded, after the versions.
+        reference: Option<(String, String)>,
         frames: Vec<(Vec<u8>, Option<(Vec<f32>, u32, u32)>)>,
     }
 
@@ -1198,7 +1200,8 @@ mod win {
         /// names no folder.
         fn parse(text: &str) -> Option<Snap> {
             let (dir, versions) = clearvideo::snap::parse_snap_request(text);
-            let mut s = Snap { dir: dir?.into(), versions: vec![], unread: vec![], frames: vec![] };
+            let reference = clearvideo::snap::parse_snap_ref(text);
+            let mut s = Snap { dir: dir?.into(), versions: vec![], unread: vec![], reference, frames: vec![] };
             for (name, path) in versions {
                 let p = if path == "live" { app_file("settings.txt") } else { Some(path.as_str().into()) };
                 match p.map(|p| (std::fs::read_to_string(&p), p)) {
@@ -1568,8 +1571,18 @@ mod win {
             }
             // where a slow snap goes (each version is SETTLE + 2 engine passes, sharing the GPU and NPU with the live stream)
             eprintln!("snap: ms per version: {}; compose and write follow", spent.join(", "));
+            // the reference: one frame read from its take (seeking to the last); a missing or odd-sized take is reported
+            // and the snap goes on without it
+            let reference = job.reference.as_ref().and_then(|(name, path)| match clearvideo::snap::read_last_frame(std::path::Path::new(path), w, h) {
+                Ok(f) => Some((name.clone(), f)),
+                Err(e) => {
+                    lines.push(format!("numbers\t{name}\tnot shown: {e}"));
+                    None
+                }
+            });
             let mut panels = vec![("raw".to_string(), &raw[0][..])];
             panels.extend(outs.iter().map(|(n, o)| (n.clone(), &o[..])));
+            panels.extend(reference.iter().map(|(n, f)| (n.clone(), &f[..])));
             let (rgb, ow, oh) = clearvideo::snap::compose(&panels, w, h);
             std::fs::create_dir_all(&job.dir)?;
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

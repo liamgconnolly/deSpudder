@@ -60,11 +60,47 @@ pub fn render_applied(text: &str, warnings: &[String]) -> String {
 
 /// The snap request serve takes: "dir\t<folder>" then "version\t<label>\t<settings file or live>" per version.
 pub fn snap_request(dir: &str, versions: &[(&str, &str)]) -> String {
+    snap_request_with_ref(dir, versions, None)
+}
+
+/// `snap_request` plus a reference panel: "ref\t<label>\t<raw NV12 take>", whose last frame is shown as recorded.
+pub fn snap_request_with_ref(dir: &str, versions: &[(&str, &str)], reference: Option<(&str, &str)>) -> String {
     let mut req = format!("dir\t{dir}\n");
     for (label, path) in versions {
         req += &format!("version\t{label}\t{path}\n");
     }
+    if let Some((label, path)) = reference {
+        req += &format!("ref\t{label}\t{path}\n");
+    }
     req
+}
+
+/// A snap request's reference (label, take); None without one or with a relative path.
+pub fn parse_snap_ref(text: &str) -> Option<(String, String)> {
+    text.lines().filter_map(|l| l.strip_prefix("ref\t")?.split_once('\t')).last().and_then(|(label, path)| {
+        std::path::Path::new(path).is_absolute().then(|| (label.to_string(), path.to_string()))
+    })
+}
+
+/// The byte offset of the last whole frame of a raw take `len` bytes long, `frame` bytes a frame; or why there is none.
+pub fn last_frame_offset(len: u64, frame: u64) -> Result<u64, String> {
+    match len {
+        _ if frame == 0 || len < frame => Err(format!("{len} bytes, less than one {frame}-byte frame")),
+        _ if !len.is_multiple_of(frame) => Err(format!("{len} bytes is not a whole number of {frame}-byte frames")),
+        _ => Ok(len - frame),
+    }
+}
+
+/// The last NV12 frame (`w` x `h`) of a raw take, read by seeking to it (the take is not read whole).
+pub fn read_last_frame(path: &std::path::Path, w: usize, h: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let frame = (w * h * 3 / 2) as u64;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let at = last_frame_offset(len, frame).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = vec![0u8; frame as usize];
+    f.seek(SeekFrom::Start(at)).and_then(|_| f.read_exact(&mut buf)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(buf)
 }
 
 /// A snap request older than this is not run: whoever asked (the settings app, `vcamctl snap`) has stopped waiting
@@ -283,6 +319,35 @@ mod tests {
     fn render_applied_echoes_lines_and_warnings() {
         let e = render_applied("# c\ntonemap = 0.5 # x\n\nnet = 0\n", &["line 3: bad".into()]);
         assert_eq!(e, "applied tonemap = 0.5; net = 0\nignored: line 3: bad\n");
+    }
+
+    #[test]
+    fn snap_request_reference() {
+        let dir = if cfg!(windows) { r"C:\snaps" } else { "/snaps" };
+        let take = if cfg!(windows) { r"C:\rec\stock.nv12" } else { "/rec/stock.nv12" };
+        let r = snap_request_with_ref(dir, &[("live", "live")], Some(("stock", take)));
+        assert_eq!(parse_snap_request(&r), (Some(dir.to_string()), vec![("live".into(), "live".into())]));
+        assert_eq!(parse_snap_ref(&r), Some(("stock".into(), take.into())));
+        assert_eq!(parse_snap_ref(&snap_request(dir, &[("live", "live")])), None);
+        assert_eq!(parse_snap_ref("ref\tstock\tstock.nv12\n"), None);
+    }
+
+    #[test]
+    fn last_frame_of_a_take() {
+        let f = 1920 * 1080 * 3 / 2;
+        assert_eq!(last_frame_offset(90 * f, f), Ok(89 * f));
+        assert_eq!(last_frame_offset(f, f), Ok(0));
+        assert!(last_frame_offset(f - 1, f).is_err());
+        assert!(last_frame_offset(2 * f + 7, f).is_err());
+        assert!(last_frame_offset(0, f).is_err());
+        let p = std::env::temp_dir().join(format!("cv-take-{}.nv12", std::process::id()));
+        let (w, h) = (4, 2);
+        std::fs::write(&p, [vec![1u8; 12], vec![2u8; 12]].concat()).unwrap();
+        assert_eq!(read_last_frame(&p, w, h), Ok(vec![2u8; 12]));
+        std::fs::write(&p, [7u8; 13]).unwrap();
+        assert!(read_last_frame(&p, w, h).is_err());
+        let _ = std::fs::remove_file(&p);
+        assert!(read_last_frame(&p, w, h).is_err());
     }
 
     #[test]
