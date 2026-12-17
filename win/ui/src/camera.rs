@@ -220,17 +220,19 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
             }
             ctx.request_repaint();
             let (got, why) = read(&rd, sh, ctx);
+            let fallback = got == 0 && shared == SHARED_FIRST;
             {
-                // the stream ended: say so whatever it delivered (the reopen then shows Starting)
+                // the stream ended: say so whatever it delivered (the reopen then shows Starting); the shared-to-normal
+                // fallback is still starting, not another app
                 let mut s = lock(sh);
-                (s.opened, s.src, s.state, s.fps, s.frame) = (None, None, why, 0.0, None);
+                (s.opened, s.src, s.state, s.fps, s.frame) = (None, None, if fallback { State::Starting } else { why }, 0.0, None);
             }
             ctx.request_repaint();
             let _ = src.Shutdown();
             if stopped(rx) {
                 break;
             }
-            if got == 0 && shared == SHARED_FIRST {
+            if fallback {
                 shared = !shared;
                 continue;
             }
@@ -335,7 +337,8 @@ unsafe fn find(shared: bool) -> Result<Option<IMFMediaSource>> {
 }
 
 /// Reads until the stream ends or the source is shut down: the frames it got, and the state to show for the end
-/// (Locked: a read failed; Stale: the stream ended; Unsupported: the type or layout is not ours).
+/// (Locked: a read failed; Stale: the stream ended or its buffers would not lock; Unsupported: the type or layout is
+/// not ours).
 unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) -> (usize, State) {
     unsafe {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -364,7 +367,7 @@ unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) ->
                     lock_fails += 1;
                     continue;
                 }
-                Err(Frame::Lock) => return (got, State::Locked),
+                Err(Frame::Lock) => return (got, State::Stale),
             };
             lock_fails = 0;
             got += 1;

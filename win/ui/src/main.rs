@@ -23,11 +23,22 @@ fn main() -> eframe::Result {
     // one copy: two would be two preview clients and two writers of settings.txt
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
-    let _guard = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\deSpudder-ui")) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { MessageBoxW(None, windows::core::w!("deSpudder is already open."), windows::core::w!("deSpudder"), MB_ICONINFORMATION) };
-        return Ok(());
-    }
+    // a relaunch while the last window is still closing (its reader join takes up to 3 s) waits for it
+    let t = std::time::Instant::now();
+    let _guard = loop {
+        let m = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\deSpudder-ui")) };
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            break m;
+        }
+        if let Ok(h) = m {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+        if t.elapsed() > std::time::Duration::from_secs(3) {
+            unsafe { MessageBoxW(None, windows::core::w!("deSpudder is already open."), windows::core::w!("deSpudder"), MB_ICONINFORMATION) };
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     let mut opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("deSpudder")
