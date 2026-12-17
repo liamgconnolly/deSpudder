@@ -1249,7 +1249,8 @@ mod win {
                 }
                 if let Some((d, l)) = &mut self.dn {
                     l.sigma = s.dn_sigma.unwrap_or(8.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}", l.sigma);
+                    l.reset = s.dn_reset.unwrap_or(3.0);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}", l.sigma, l.reset);
                 }
                 if s.dn.as_deref() == Some("vebox") {
                     if self.vebox.is_none() {

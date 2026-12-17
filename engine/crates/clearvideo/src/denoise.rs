@@ -26,13 +26,16 @@ pub struct LowBand {
     /// The last three full frames and their times.
     frames: VecDeque<(i64, Vec<u8>)>,
     low: Vec<f32>,
+    prev: Vec<f32>,
+    /// The light-change reset's threshold: green's mean absolute change between frames, in code values (0: off).
+    pub reset: f32,
     /// The noise map: the noise SD in 8-bit code values (the net's sigma x 255).
     pub sigma: f32,
 }
 
 impl LowBand {
     pub fn open(models_dir: &Path, device: &str) -> Result<LowBand> {
-        Ok(LowBand { net: VideoDenoiser::open(models_dir, device)?, frames: VecDeque::new(), low: vec![0.0; DN_LEN], sigma: 8.0 })
+        Ok(LowBand { net: VideoDenoiser::open(models_dir, device)?, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, sigma: 8.0 })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -46,6 +49,12 @@ impl LowBand {
     pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<i64> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         low_rgb(nv12, fmt, &mut self.low);
+        // a light or scene change: the net's 5-frame window would blend across it (ghosts), so it starts again and
+        // the next frames pass unfiltered while it refills
+        if self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset) {
+            self.net.reset();
+        }
+        self.prev.clone_from(&self.low);
         let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
         slot.copy_from_slice(nv12);
         self.frames.push_back((time, slot));
@@ -187,6 +196,13 @@ fn box3(src: &[f32], dst: &mut [f32]) {
 /// (y scale, c scale, y offset) of the code values: y = (Y - off) / ys, c = (C - 128) / cs.
 fn scales(fmt: Nv12Format) -> (f32, f32, f32) {
     if fmt.full_range { (255.0, 255.0, 0.0) } else { (219.0, 224.0, 16.0) }
+}
+
+/// Whether two low bands (planar RGB in [0, 1]) differ by a light or scene change: green's mean absolute change over
+/// `codes` code values (noise alone moves a 4x4 mean by about 1).
+fn light_change(a: &[f32], b: &[f32], codes: f32) -> bool {
+    let p = DN_W * DN_H;
+    a[p..2 * p].iter().zip(&b[p..2 * p]).map(|(x, y)| (x - y).abs()).sum::<f32>() / p as f32 > codes / 255.0
 }
 
 /// The low band of `nv12` as planar RGB `[3][DN_H][DN_W]`, clipped to [0, 1] (the net's range: unclipped, its
