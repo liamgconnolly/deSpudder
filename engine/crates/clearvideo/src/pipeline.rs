@@ -219,6 +219,14 @@ impl Pipeline {
         }
     }
 
+    /// The colour net's parameter EMA per frame ([`SVDLUT_EMA`] by default; higher: its tables move slower). A live
+    /// diagnostic (DN1: the tables following the noise).
+    pub fn set_net_ema(&mut self, ema: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.svdlut_ema = ema;
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();
@@ -394,6 +402,8 @@ struct Enhance {
     pre: PreChain,
     post: PostChain,
     svdlut: Svdlut,
+    /// The colour net's parameter EMA ([`SVDLUT_EMA`] unless set live).
+    svdlut_ema: f32,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
     face_luma: Buffer,
@@ -446,6 +456,7 @@ impl Enhance {
             pre: PreChain::new(gpu)?,
             post,
             svdlut,
+            svdlut_ema: SVDLUT_EMA,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
             seg_input: gpu.buffer(SEG_INPUT_BYTES, Mem::Readback)?,
@@ -567,7 +578,7 @@ impl Enhance {
         let mut found = None;
         let mut sample = None;
         if let Some((nets, ms)) = ran {
-            self.svdlut.update(&nets.features, SVDLUT_EMA);
+            self.svdlut.update(&nets.features, self.svdlut_ema);
             self.tables = true;
             self.backbone_ms = Some(ms);
             if detect {
