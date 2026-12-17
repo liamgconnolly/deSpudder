@@ -463,6 +463,7 @@ LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full",
                 "segmentation_timing": ("previous", "current"), "net_neutral": ("off", "on")}
 LOOK_PATHS = ("background_image",)
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
+ANCHOR_CLIP = 0.98  # MafTone.unclipped (L1 K1a): linear luma at or above this is left out of the anchor's p95
 FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
 FLOW_GATE_K = 3.0  # AdaptiveDenoise keeps a flow vector only where the motion explains the patch better than chance by this many sigma
 FLOW_GATE_SCALE = 0.7  # the noise sigma of the 480x270 luma over the NLF (the camera's, at 1080p), measured on the dark take
@@ -528,6 +529,9 @@ class MafTone:
     def __init__(self, look=None):
         p = look_params(look)
         self.target, self.sat = p["anchor_target"], p["saturation"]
+        # L1 K1a, set on the instance (engine: LookParams anchor_unclipped / anchor_floor): the p95 over unclipped
+        # samples only (a frame with none keeps p95 = 1), and the darken floor
+        self.unclipped, self.floor = False, ANCHOR_FLOOR
         self.k = None
         self.warm = None if p["warmth_gains"] == [1.0, 1.0, 1.0] else np.array(p["warmth_gains"], np.float32)
         self.face = FaceTone(target=p["face_target"], max_gain=p["face_max_gain"], min_gain=1.0, global_share=0.0,
@@ -535,8 +539,11 @@ class MafTone:
 
     def __call__(self, x, ctx):
         lin = to_lin(x)
-        p95 = float(np.percentile(lin[::8, ::8] @ LUMA, 95))
-        k = float(np.clip(self.target / max(p95, 1e-4), ANCHOR_FLOOR, 1.0))
+        y = lin[::8, ::8] @ LUMA
+        if self.unclipped:
+            y = y[y < ANCHOR_CLIP]
+        p95 = float(np.percentile(y, 95)) if y.size else 1.0
+        k = float(np.clip(self.target / max(p95, 1e-4), self.floor, 1.0))
         taps = ctx.get("taps")
         if taps is not None:
             taps.update(anchor_p95=p95, anchor_k_raw=k, anchor_k_before=self.k)

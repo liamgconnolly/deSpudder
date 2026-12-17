@@ -145,7 +145,7 @@ impl SvdlutStats {
             pipe: gpu.pipeline(
                 &spirv_words(shaders::SVDLUT_HIST),
                 &[Bind::StorageImage, Bind::StorageBuffer, Bind::StorageBuffer],
-                28,
+                32,
             )?,
             anchor: Hist::new(gpu)?,
             face: [Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?],
@@ -163,19 +163,21 @@ impl SvdlutStats {
         hist: &'a Hist,
         [x0, y0, x1, y1]: [u32; 4],
         stride: u32,
+        skip: f32,
     ) {
         let n = |a: u32, b: u32| groups(b.saturating_sub(a).div_ceil(stride).max(1), 16);
         cmd.dispatch(
             &self.pipe,
             &[Res::Image(input), Res::Buffer(hist.buffer()), Res::Buffer(tables.buffer())],
-            push_u32(&[self.w, self.h, x0, y0, x1, y1, stride]),
+            push_u32(&[self.w, self.h, x0, y0, x1, y1, stride, skip.to_bits()]),
             [n(x0, x1), n(y0, y1), 1],
         );
     }
 
     /// The anchor's histogram of `input` (the pre-chain output) under `tables`.
-    pub(crate) fn record_anchor<'a>(&'a self, cmd: &mut Cmd<'a>, input: &'a Image, tables: &'a SvdlutTables) {
-        self.record(cmd, input, tables, &self.anchor, [0, 0, self.w, self.h], 8);
+    pub(crate) fn record_anchor<'a>(&'a self, cmd: &mut Cmd<'a>, input: &'a Image, tables: &'a SvdlutTables, unclipped: bool) {
+        let skip = if unclipped { crate::ANCHOR_CLIP } else { f32::INFINITY };
+        self.record(cmd, input, tables, &self.anchor, [0, 0, self.w, self.h], 8, skip);
     }
 
     /// Face slot `slot`'s histogram of the core of `face` (`[x, y, w, h]`) in `input` under `tables`.
@@ -187,7 +189,7 @@ impl SvdlutStats {
         slot: usize,
         face: [u32; 4],
     ) {
-        self.record(cmd, input, tables, &self.face[slot], face_core(face, self.w, self.h), 1);
+        self.record(cmd, input, tables, &self.face[slot], face_core(face, self.w, self.h), 1, f32::INFINITY);
     }
 
     /// The anchor's histogram, for the GPU state pass (`StatePass::record_exposure`).
@@ -201,8 +203,9 @@ impl SvdlutStats {
     }
 
     /// The p95 of the anchor's histogram (after the submission completed); resets it.
-    pub(crate) fn anchor_p95(&mut self) -> Result<f32> {
-        self.anchor.take_quantile(0.95).context("empty luma histogram")
+    /// None when no sample was counted (with `unclipped`, a fully clipped frame).
+    pub(crate) fn anchor_p95(&mut self) -> Option<f32> {
+        self.anchor.take_quantile(0.95)
     }
 
     /// The median of face slot `slot`'s histogram (after the submission completed); resets it.

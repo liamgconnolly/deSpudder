@@ -24,6 +24,7 @@ fn fixture_look(g: &Golden) -> LookParams {
     let look = LookParams {
         anchor_target: f("anchor_target"),
         anchor_floor: f("anchor_floor"),
+        anchor_unclipped: false,
         face_target: f("face_target") as f32,
         face_max_gain: f("face_max_gain"),
         saturation: f("saturation") as f32,

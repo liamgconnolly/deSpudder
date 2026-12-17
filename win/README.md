@@ -116,6 +116,7 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
        uv sync --project win --locked
        uv run --project win python win\fetch_models.py
        uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_b_backbone.onnx; prints its sha256
+       uv run --project win python win\export_fastdvdnet.py   # DN1 K5b candidate: FastDVDnet stages -> $D\models\fastdvdnet_s{1,2}_480x272.onnx
        $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared   # its heads -> svdlut_ppr10k_b_heads.bin (the engine reads both; the file names carry the retoucher)
 
 `export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
@@ -495,10 +496,38 @@ exposure controls the webcam offers (exposure, backlight compensation, gain, exp
 compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
 webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
 when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
-(with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
+(with `--enhance`, S in (0, 1]; default 0.5 with `--tone-mid`, look D) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
-and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. beforeafter takes the same
+and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
+is up it watches `%APPDATA%\deSpudder\settings.txt` (once a second) and applies it from the next frame, with no camera
+reload: `tonemap = 0.5`, `tone_mid = true` (`key = value` lines, `#` comments; the command line holds until the file
+sets a key), plus `anchor_unclipped = true` (the highlight anchor ignores clipped pixels, L1 K1a) and `anchor_floor =
+0.85` (its darken floor, default 0.4). The JSON keys report the last values. Stage switches for live comparisons:
+`sharpen = 0` (unsharp amount; 0 is off), `net = 0` (colour net strength; 0 is off), `face_gain = 1` (FaceTone's
+largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise history cap, default 0.85; 0.001 keeps almost
+none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
+gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
+net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
+threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = off` (DN1 K5, on by default on the NPU: FastDVDnet
+denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
+`npu` (default), `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 6`
+(its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
+many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
+are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`bypass = true`
+(no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
+title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
+returns to its default (tonemap and tone_mid keep their last value).
+
+**GPU renders of a take** (`render.exe` in the `engine-tests` artifact): `render <take.nv12> <out.mp4> [--start N]
+[--frames N] [--settings FILE] [--box x,y,w,h] [--tonemap S [--tone-mid]] [--anchor-unclipped] [--anchor-floor F]`
+(the output is optional; `--settings` takes a settings.txt, live keys included) runs a recorded take through the engine
+on the Arc and writes the webcam (left) beside the engine's output (right) as H.264 (ffmpeg on PATH); `.nv12` output
+writes the raw frames instead. The output must be in the take's folder. It prints the frame-to-frame noise, webcam
+and output, over the face box (or `--box`) and the whole frame: grain (SD of the luma difference) and blotch (SD of its
+32x32 block means), in 8-bit code values. Use it for look comparisons; beforeafter.py
+stays the CPU reference for stage-by-stage checks. beforeafter takes the same
 `--tone-mid`. The engine's own check first: `cv-gpu-nv12_out.exe --nocapture` from the `engine-tests`
 artifact writes a ring-identical texture by NT handle and by name and reads it back on the D3D11 side.
 

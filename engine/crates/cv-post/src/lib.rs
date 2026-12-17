@@ -67,6 +67,9 @@ pub const HEIGHT: u32 = 1080;
 pub const GTAB_LEN: usize = 3 * 3 * 17 * 17;
 pub const LTAB_LEN: usize = 3 * 3 * 33 * 33;
 
+/// Linear luma at or above which a sample counts as clipped for `LookParams::anchor_unclipped` (bench chains.ANCHOR_CLIP).
+pub const ANCHOR_CLIP: f32 = 0.98;
+
 /// Faces the chain lifts at once: each has a mask, a face-core histogram and a log gain of its own.
 pub const FACE_SLOTS: usize = 4;
 
@@ -94,6 +97,9 @@ pub struct LookParams {
     /// (darken only; a target of 1 never darkens). Finite, `anchor_floor` in (0, 1].
     pub anchor_target: f64,
     pub anchor_floor: f64,
+    /// L1 K1a: the p95 leaves out samples at or above [`ANCHOR_CLIP`] (what the camera clipped), so a blown window
+    /// does not darken the frame; a frame with nothing below it keeps k = target. Off by default.
+    pub anchor_unclipped: bool,
     /// FaceTone's target, an sRGB value, and the largest gain it may apply (>= 1, linear light).
     pub face_target: f32,
     pub face_max_gain: f64,
@@ -148,6 +154,7 @@ impl Default for LookParams {
         LookParams {
             anchor_target: 0.669,
             anchor_floor: 0.4,
+            anchor_unclipped: false,
             face_target: 0.45,
             face_max_gain: 1.4,
             saturation: 1.0,
@@ -313,6 +320,8 @@ pub struct PostChain {
     tone: LocalTone,
     tonemap: f32,
     tone_mid: bool,
+    /// `set_anchor`'s overrides of the look's `anchor_unclipped` and `anchor_floor` (live settings, L1 K1a).
+    anchor: (Option<bool>, Option<f64>),
 }
 
 impl PostChain {
@@ -334,6 +343,7 @@ impl PostChain {
             tone: LocalTone::new(gpu, w, h)?,
             tonemap: 0.0,
             tone_mid: false,
+            anchor: (None, None),
         })
     }
 
@@ -354,6 +364,15 @@ impl PostChain {
         (self.tonemap, self.tone_mid) = (strength.clamp(0.0, 1.0), mid);
     }
 
+    /// Overrides the look's `anchor_unclipped` and `anchor_floor` (in (0, 1]) from the next frame and across later
+    /// `set_look` calls; None keeps the look's.
+    pub fn set_anchor(&mut self, unclipped: Option<bool>, floor: Option<f64>) {
+        assert!(floor.is_none_or(|f| f > 0.0 && f <= 1.0), "anchor floor {floor:?} outside (0, 1]");
+        self.anchor = (unclipped, floor);
+        let look = self.look;
+        self.set_look(&look);
+    }
+
     /// Optional atlas/pipeline availability, resolved at open. Missing or invalid assets never fail an unused chain.
     pub fn reactions_available(&self) -> std::result::Result<(), &str> {
         self.sharpen.reactions_available()
@@ -369,9 +388,16 @@ impl PostChain {
     pub fn set_look(&mut self, look: &LookParams) {
         assert!(look.edge.radius <= EDGE_MAX_RADIUS, "edge radius {} above {EDGE_MAX_RADIUS}", look.edge.radius);
         self.look = *look;
+        self.look.anchor_unclipped = self.anchor.0.unwrap_or(look.anchor_unclipped);
+        self.look.anchor_floor = self.anchor.1.unwrap_or(look.anchor_floor);
         self.facetone.set_saturation(look.saturation);
         self.facetone.set_warmth(look.warmth);
         self.sharpen.set_amount(look.sharpen_amount);
+    }
+
+    /// The sharpen's coring threshold as a multiple of its default (1). A live diagnostic (DN1).
+    pub fn set_sharpen_thr(&mut self, scale: f32) {
+        self.sharpen.set_thr_scale(scale);
     }
 
     pub fn look(&self) -> &LookParams {
@@ -446,7 +472,7 @@ impl PostChain {
             }
         }
         cmd.timestamp("face_stat");
-        self.stats.record_anchor(&mut cmd, input, &self.tables);
+        self.stats.record_anchor(&mut cmd, input, &self.tables, self.look.anchor_unclipped);
         cmd.timestamp("anchor_pct");
         let t = cmd.submit_wait()?;
         if masks.iter().any(Option::is_some) {
@@ -457,7 +483,7 @@ impl PostChain {
         }
         self.timings.face_stat = t[2].1 - t[1].1;
         self.timings.anchor_pct = t[3].1 - t[2].1;
-        let exposure = self.state.exposure_step_with(&self.look, self.stats.anchor_p95()?);
+        let exposure = self.state.exposure_step_with(&self.look, self.stats.anchor_p95().unwrap_or(1.0));
         let mut lift = [None; FACE_SLOTS];
         for (i, face) in p.faces.iter().enumerate() {
             self.face_median[i] = match measured[i] {
@@ -554,7 +580,7 @@ impl PostChain {
             }
         }
         cmd.timestamp("face_stat");
-        self.stats.record_anchor(&mut cmd, input, &self.tables);
+        self.stats.record_anchor(&mut cmd, input, &self.tables, self.look.anchor_unclipped);
         cmd.timestamp("anchor_pct");
         self.state_pass.record_exposure(&mut cmd, self.stats.anchor(), state, &self.look);
         for i in (0..FACE_SLOTS).filter(|&i| measured[i].is_some()) {

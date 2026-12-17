@@ -23,8 +23,13 @@
 //!   --backlight N (run --webcam, serve): sets the webcam's backlight compensation (VideoProcAmp) for each capture
 //!       session and puts the old value back when the session ends.
 //!   --tonemap S (with --enhance): local tone mapping at strength S in (0, 1] (bench chains.LocalTone): brings a
-//!       bright window down and a dark room up, keeping detail and colour. Off by default. `--tone-mid` keeps the
+//!       bright window down and a dark room up, keeping detail and colour. Default 0.5 with --tone-mid (look D). `--tone-mid` keeps the
 //!       midtones (a face, a normally lit room) at their level and moves only bright and dark areas.
+//!   Live settings (M1): serve and run --enhance watch %APPDATA%\deSpudder\settings.txt (checked once a second) and
+//!       apply it from the next frame, with no camera reload. Lines `key = value`, `#` comments; keys: `tonemap` (0
+//!       off .. 1), `tone_mid` (true/false), `anchor_unclipped` (true/false: the highlight anchor ignores clipped
+//!       pixels), `anchor_floor` (0..1, its darken floor; default 0.4). Command-line values hold until the file sets them; unknown keys are
+//!       reported and ignored.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -55,6 +60,7 @@ mod win {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
+    use clearvideo::settings::Settings;
     use vcamsrc::keyed_acquire;
     use vcamsrc::proto::*;
     use vcamsrc::sec::{Sa, current_user_sid};
@@ -103,8 +109,10 @@ mod win {
             }
             Some("run") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
-                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                let tm = arg::<f32>(&args, "--tonemap")?;
+                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -131,8 +139,10 @@ mod win {
             // Always on: the camera stays listed until Ctrl+C or sign-out; webcam and NPU work only while an app streams.
             Some("serve") => {
                 BACKLIGHT.store(arg(&args, "--backlight")?.unwrap_or(-1), Ordering::Relaxed);
-                TONEMAP.store(arg::<f32>(&args, "--tonemap")?.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
-                TONE_MID.store(args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // default: look D (tonemap 0.5, midtones kept), Liam's pick; --tonemap S sets it, mid only with --tone-mid
+                let tm = arg::<f32>(&args, "--tonemap")?;
+                TONEMAP.store(tm.unwrap_or(0.5).to_bits(), Ordering::Relaxed);
+                TONE_MID.store(tm.is_none() || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
@@ -581,7 +591,13 @@ mod win {
                                 };
                                 let Some(smp) = smp else { continue };
                                 if let Some(e) = engine.as_mut() {
-                                    let r = e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}"));
+                                    let r = match e.settings() {
+                                        Some(label) => write_frame(&ctx, &staging, o, time, |y, pitch| {
+                                            card(y, pitch, label);
+                                            Ok(())
+                                        }),
+                                        None => e.frame(o, &smp.0, spitch, yuv, time).map_err(|er| format!("engine: {er:#}")),
+                                    };
                                     (time, r)
                                 } else {
                                 let r = write_frame(&ctx, &staging, o, time, |y, pitch| {
@@ -728,6 +744,98 @@ mod win {
         y[pitch * h..].fill(128);
     }
 
+    /// A settings title card: `label` in large white capitals, centred on dark grey (lower case shows as capitals;
+    /// characters the font lacks show as spaces).
+    fn card(y: &mut [u8], pitch: usize, label: &str) {
+        let (w, h) = (W as usize, H as usize);
+        y[..pitch * h].fill(32);
+        y[pitch * h..].fill(128);
+        let chars: Vec<char> = label.chars().map(|c| c.to_ascii_uppercase()).collect();
+        let n = chars.len().max(1);
+        let scale = (w * 9 / 10 / (6 * n)).clamp(4, 24);
+        let (x0, y0) = ((w.saturating_sub(n * 6 * scale - scale)) / 2, (h - 7 * scale) / 2);
+        for (i, &c) in chars.iter().enumerate() {
+            for (r, bits) in glyph(c).iter().enumerate() {
+                for col in 0..5 {
+                    if bits >> (4 - col) & 1 == 1 {
+                        let x = x0 + (i * 6 + col) * scale;
+                        if x >= w {
+                            continue;
+                        }
+                        for yy in y0 + r * scale..y0 + (r + 1) * scale {
+                            y[yy * pitch + x..(yy * pitch + x + scale).min(yy * pitch + w)].fill(235);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A 5x7 glyph, one row per byte (bit 4 is the left column); blank for what the font lacks.
+    fn glyph(c: char) -> [u8; 7] {
+        match c {
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+            'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+            '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+            ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+            '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
+            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+            '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+            _ => [0; 7],
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn card_draws_inside_the_frame() {
+        let (w, h) = (W as usize, H as usize);
+        for label in ["", "A", "C: TONEMAP 0.5 MID", &"X".repeat(200)] {
+            let mut y = vec![0u8; w * h * 3 / 2];
+            card(&mut y, w, label); // panics on an out-of-range write
+            assert_eq!(y[..w * h].contains(&235), !label.is_empty());
+        }
+    }
+
     /// Opens the webcam; `serve` falls back to sharing it with the app that controls it.
     unsafe fn open_webcam(d: usize, serve: bool) -> Res<Capture> {
         unsafe {
@@ -805,6 +913,43 @@ mod win {
         (hi as f32 * 100.0 / n as f32, mean)
     }
 
+    /// How long a settings label stays on screen.
+    const CARD_S: f32 = 3.0;
+
+    /// The settings file watch: its path, the modification time last read, and when it was last checked.
+    struct Watch {
+        path: Option<std::path::PathBuf>,
+        stamp: Option<std::time::SystemTime>,
+        checked: Option<Instant>,
+    }
+
+    impl Watch {
+        fn new() -> Watch {
+            let path = std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join("settings.txt"));
+            Watch { path, stamp: None, checked: None }
+        }
+
+        /// The file's settings when it changed since the last call (checked at most once a second).
+        fn poll(&mut self) -> Option<Settings> {
+            if self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return None;
+            }
+            self.checked = Some(Instant::now());
+            let path = self.path.as_ref()?;
+            let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            if self.stamp == Some(stamp) {
+                return None;
+            }
+            self.stamp = Some(stamp);
+            let text = std::fs::read_to_string(path).map_err(|e| eprintln!("settings: {}: {e}", path.display())).ok()?;
+            let (s, warn) = Settings::parse(&text);
+            for w in warn {
+                eprintln!("settings: {w} (ignored)");
+            }
+            Some(s)
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn luma_stats_counts_clip_and_face_core() {
@@ -855,6 +1000,14 @@ mod win {
         /// (0..255 code values) over the AE face's core, input then output (frames with a face only).
         clip: [Vec<f32>; 2],
         face_y: [Vec<f32>; 2],
+        watch: Watch,
+        /// The settings label on screen and when it went up.
+        card: Option<(String, Instant)>,
+        /// `bypass = true`: the webcam through the NV12 passes only (made at the first use).
+        raw: Option<clearvideo::pipeline::Pipeline>,
+        bypass: bool,
+        /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
+        dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
     }
 
     impl Engine {
@@ -874,11 +1027,56 @@ mod win {
                 setup_submits: None,
                 clip: [vec![], vec![]],
                 face_y: [vec![], vec![]],
+                watch: Watch::new(),
+                card: None,
+                raw: None,
+                bypass: false,
+                dn: None,
             })
         }
 
         /// One webcam frame (MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE as `yuv`, 0 when unreported) through the
         /// pipeline into the next ring slot, then published with sample time `time`.
+        /// Applies the settings file when it changed; returns the label to show instead of the video, while it is up.
+        fn settings(&mut self) -> Option<&str> {
+            if let Some(s) = self.watch.poll() {
+                let (p, d) = s.apply(&mut self.pipe);
+                eprintln!("settings: sharpen {} net {} face_gain {} saturation {} mctf {}", p.sharpen_amount, p.net.strength, p.face_max_gain, p.saturation, d.a_max);
+                if let Some(v) = s.tonemap {
+                    TONEMAP.store(v.to_bits(), Ordering::Relaxed);
+                }
+                if let Some(m) = s.tone_mid {
+                    TONE_MID.store(m, Ordering::Relaxed);
+                }
+                let (v, m) = (f32::from_bits(TONEMAP.load(Ordering::Relaxed)), TONE_MID.load(Ordering::Relaxed));
+                self.pipe.set_tonemap(v, m);
+                eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
+                self.bypass = s.bypass == Some(true);
+                eprintln!("settings: bypass {}", self.bypass);
+                match s.dn_device() {
+                    None => self.dn = None,
+                    Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
+                    Some(d) => {
+                        self.dn = None; // one net open at a time
+                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true))
+                            .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
+                            .ok()
+                            .map(|l| (d, l));
+                    }
+                }
+                if let Some((d, l)) = &mut self.dn {
+                    l.sigma = s.dn_sigma.unwrap_or(6.0);
+                    l.reset = s.dn_reset.unwrap_or(3.0);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}", l.sigma, l.reset, l.causal);
+                }
+                self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
+            }
+            if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
+                self.card = None;
+            }
+            self.card.as_ref().map(|(l, _)| l.as_str())
+        }
+
         unsafe fn frame(&mut self, o: &Opened, sample: &IMFSample, pitch: usize, yuv: (u32, u32), time: i64) -> anyhow::Result<bool> {
             let t = Instant::now();
             self.setup_submits.get_or_insert(self.gpu.submissions());
@@ -890,10 +1088,40 @@ mod win {
                 self.input = Some((fmt, cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?));
             }
             unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
+            // the denoiser hands back an older frame: it goes out with its own sample time, so e2a counts the delay
+            let mut time = time;
             let input = &mut self.input.as_mut().unwrap().1;
+            // its correction goes into the input pass (GPU); none when off or while it fills
+            let (mut delta, mut failed) = (None, false);
+            if let Some((d, l)) = &mut self.dn {
+                if let Some(r) = l.report() {
+                    eprintln!("engine: {r}");
+                }
+                match l.process(&mut self.frame, fmt, time) {
+                    Ok((t, c)) => {
+                        time = t;
+                        delta = c;
+                    }
+                    Err(e) => {
+                        eprintln!("engine: denoiser on {d}: {e:#} (off)");
+                        failed = true;
+                    }
+                }
+            }
+            input.set_delta(&self.gpu, delta)?;
+            if failed {
+                self.dn = None;
+            }
             input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);
-            self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            if self.bypass {
+                if self.raw.is_none() {
+                    self.raw = Some(clearvideo::pipeline::Pipeline::new(&self.gpu, false)?);
+                }
+                self.raw.as_mut().unwrap().process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            } else {
+                self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
@@ -1293,12 +1521,13 @@ mod win {
 
     unsafe fn consume_inner(gpu: bool, frames: usize) -> std::result::Result<(Vec<(&'static str, String)>, i32), String> {
         unsafe {
-            // The camera can take a moment to appear after vcamctl registers it: look for up to 10 s.
+            // The camera appears only once vcamctl registers it, which with --webcam waits for the webcam to open (over
+            // 10 s): look for up to 25 s.
             let mut tries = 0;
             let src = loop {
                 match find_camera().map_err(|e| e.to_string())? {
                     Ok(s) => break s,
-                    Err(names) if tries >= 10 => {
+                    Err(names) if tries >= 25 => {
                         return Err(format!("no camera named \"{FRIENDLY_NAME}...\" (is vcamctl run going?); cameras seen: {names:?}"));
                     }
                     Err(_) => {

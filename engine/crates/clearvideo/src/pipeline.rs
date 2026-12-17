@@ -197,6 +197,43 @@ impl Pipeline {
         }
     }
 
+    /// The highlight anchor's live overrides (L1 K1a): leave clipped pixels out of its p95, and its darken floor in
+    /// (0, 1]; None keeps the look's. The bypass ignores them.
+    pub fn set_anchor(&mut self, unclipped: Option<bool>, floor: Option<f64>) {
+        if let Some(e) = &mut self.enhance {
+            e.post.set_anchor(unclipped, floor);
+        }
+    }
+
+    /// Motion compensation of the temporal denoise on or off (off: the history blends unwarped). A live diagnostic.
+    pub fn set_motion(&mut self, on: bool) {
+        if let Some(e) = &mut self.enhance {
+            e.pre.set_motion(on);
+        }
+    }
+
+    /// The flow gate's threshold (cv_pre::FLOW_GATE_K by default). A live diagnostic.
+    pub fn set_flow_gate(&mut self, k: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.pre.set_flow_gate(k);
+        }
+    }
+
+    /// The colour net's parameter EMA per frame ([`SVDLUT_EMA`] by default; higher: its tables move slower). A live
+    /// diagnostic (DN1: the tables following the noise).
+    pub fn set_net_ema(&mut self, ema: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.svdlut_ema = ema;
+        }
+    }
+
+    /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1). A live diagnostic (DN1).
+    pub fn set_sharpen_thr(&mut self, scale: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.post.set_sharpen_thr(scale);
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();
@@ -206,9 +243,15 @@ impl Pipeline {
     /// state is reset; the EMAs ramp, the MCTF history carries over). Image mode's picture loads on a helper thread
     /// (blur until it is in). The bypass has no look to apply.
     pub fn set_look(&mut self, look: &Look) {
+        self.set_look_params(look, &look.params(), look.denoise_params());
+    }
+
+    /// [`Pipeline::set_look`] with the post-chain's and the noise reduction's parameters given (the look's, with live
+    /// overrides).
+    pub fn set_look_params(&mut self, look: &Look, params: &cv_post::LookParams, denoise: cv_pre::DenoiseParams) {
         if let Some(e) = &mut self.enhance {
-            e.pre.set_denoise(look.denoise_params());
-            e.post.set_look(&look.params());
+            e.pre.set_denoise(denoise);
+            e.post.set_look(params);
             e.set_background(look);
             if e.reactions_on != (look.reactions == Reactions::On) {
                 e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
@@ -366,6 +409,8 @@ struct Enhance {
     pre: PreChain,
     post: PostChain,
     svdlut: Svdlut,
+    /// The colour net's parameter EMA ([`SVDLUT_EMA`] unless set live).
+    svdlut_ema: f32,
     link: NpuLink,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): the pre-chain writes it on detection frames.
     face_luma: Buffer,
@@ -418,6 +463,7 @@ impl Enhance {
             pre: PreChain::new(gpu)?,
             post,
             svdlut,
+            svdlut_ema: SVDLUT_EMA,
             link,
             face_luma: gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?,
             seg_input: gpu.buffer(SEG_INPUT_BYTES, Mem::Readback)?,
@@ -539,7 +585,7 @@ impl Enhance {
         let mut found = None;
         let mut sample = None;
         if let Some((nets, ms)) = ran {
-            self.svdlut.update(&nets.features, SVDLUT_EMA);
+            self.svdlut.update(&nets.features, self.svdlut_ema);
             self.tables = true;
             self.backbone_ms = Some(ms);
             if detect {

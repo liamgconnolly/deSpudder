@@ -8,12 +8,14 @@
 //!   parameter EMA and the folding into the tables `cv-post`'s `SvdlutApply` reads, exactly as
 //!   `bench/enhance_lut.py` (`SVDLUT._predict`, `Enhancer._smooth`, the top of `SVDLUT._transform`).
 
+mod denoise;
 mod face;
 mod nets;
 mod svdlut;
 
 use std::path::PathBuf;
 
+pub use denoise::{DN_H, DN_LEN, DN_W, VideoDenoiser};
 pub use face::{FACE_LUMA_LEN, Face, Faces, MAX_FACES, decode as decode_faces};
 pub use nets::{
     Inputs, LANDMARK_INPUT_BYTES, LandmarkOutput, Nets, Outputs, PALM_ANCHORS, PALM_INPUT_BYTES, SEG_ALPHA_BYTES,

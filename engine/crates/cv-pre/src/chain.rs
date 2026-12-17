@@ -99,6 +99,10 @@ pub struct PreChain {
     flow_img: Image,
     /// `flow_img` after the significance gate, at 960x540: what the warp and the MCTF read.
     flow_gated: Image,
+    /// An all-zero flow (the smallest image with the frame's aspect): the warp and the MCTF read it instead of
+    /// `flow_gated` when motion compensation is off (`set_motion(false)`, a live diagnostic).
+    zero_flow: Image,
+    motion: bool,
     /// At the calibration sample y[::2, ::2] only.
     warped_y: Image,
     d: Image,
@@ -154,6 +158,17 @@ impl PreChain {
             blend: [img(Fmt::Rgba16f)?, img(Fmt::Rgba16f)?],
             flow_img: gpu.image(fw, fh, Fmt::Rg32f)?,
             flow_gated: gpu.image(gw, gh, Fmt::Rg32f)?,
+            zero_flow: {
+                let g = (1..=w.min(h)).rev().find(|g| w.is_multiple_of(*g) && h.is_multiple_of(*g)).unwrap_or(1);
+                let img = gpu.image(w / g, h / g, Fmt::Rg32f)?;
+                let mut buf = gpu.buffer((w / g * h / g * 8) as usize, Mem::Upload)?;
+                buf.mapped_mut().fill(0);
+                let mut cmd = gpu.begin()?;
+                cmd.copy_buffer_to_image(&buf, &img);
+                cmd.submit_wait()?;
+                img
+            },
+            motion: true,
             warped_y: gpu.image(sw, sh, Fmt::R32f)?,
             d: img(Fmt::R16f)?,
             pre: img(Fmt::Rgba16f)?,
@@ -171,6 +186,16 @@ impl PreChain {
     /// is `DenoiseParams::default()`, the shipped look.
     pub fn set_denoise(&mut self, look: DenoiseParams) {
         self.denoise = look;
+    }
+
+    /// The flow significance gate's threshold (`FLOW_GATE_K` by default; higher keeps fewer vectors).
+    pub fn set_flow_gate(&mut self, k: f32) {
+        self.gate.set_k(k);
+    }
+
+    /// With `false`, the MCTF blends the history unwarped (zero flow): a live diagnostic for flow drift. Default true.
+    pub fn set_motion(&mut self, on: bool) {
+        self.motion = on;
     }
 
     /// Back to the initial state: the next frame is a first frame, the calibration starts over.
@@ -294,7 +319,8 @@ impl PreChain {
             // The NLF before this frame's calibration (the update in B).
             self.gate.record(cmd, &self.flow_img, &self.half[p], &self.half[c], &self.calib.nlf, &self.flow_gated)?;
             cmd.timestamp("flow_gate");
-            self.warp.record(cmd, &self.blend[p], &self.y[p], &self.y[c], &self.flow_gated, &self.warped_y, &self.d)?;
+            let flow = if self.motion { &self.flow_gated } else { &self.zero_flow };
+            self.warp.record(cmd, &self.blend[p], &self.y[p], &self.y[c], flow, &self.warped_y, &self.d)?;
             cmd.timestamp("flow_warp");
             self.bands.record(cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
             cmd.timestamp("band_stats");
@@ -324,7 +350,7 @@ impl PreChain {
                 input,
                 &self.y[c],
                 &self.blend[p],
-                &self.flow_gated,
+                if self.motion { &self.flow_gated } else { &self.zero_flow },
                 &self.d,
                 if resident { Err(&self.state) } else { Ok(&self.calib.rej) },
                 &self.denoise,

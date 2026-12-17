@@ -44,6 +44,10 @@ float quantile(uint num, uint den) {
         barrier();
     }
     uint n = part[255];
+    if (n == 0u) {   // only the anchor's unclipped histogram can be empty: then k = target
+        barrier();   // n is uniform; part is reused by the next call
+        return 1.0;
+    }
     uint below = part[t] - s;
     uint r = (n - 1u) * num;
     uint k[2] = uint[2](r / den, min(r / den + uint(r % den != 0u), n - 1u));

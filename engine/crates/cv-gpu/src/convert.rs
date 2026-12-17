@@ -262,6 +262,9 @@ impl Nv12Format {
 pub struct Nv12In {
     pipe: Pipeline,
     src: Buffer,
+    /// The optional low-resolution correction (`set_delta`) and its size (0: none).
+    delta: Buffer,
+    dsize: [u32; 2],
     img: Image,
     fmt: Nv12Format,
     w: u32,
@@ -272,8 +275,10 @@ impl Nv12In {
     pub fn new(gpu: &Gpu, w: u32, h: u32, fmt: Nv12Format) -> Result<Nv12In> {
         ensure!(w.is_multiple_of(4) && h.is_multiple_of(2), "NV12 needs w % 4 == 0 and an even height, got {w}x{h}");
         Ok(Nv12In {
-            pipe: gpu.pipeline(&spirv_words(shaders::NV12_TO_RGBA), &[Bind::StorageBuffer, Bind::StorageImage], 40)?,
+            pipe: gpu.pipeline(&spirv_words(shaders::NV12_TO_RGBA), &[Bind::StorageBuffer, Bind::StorageImage, Bind::StorageBuffer], 48)?,
             src: gpu.buffer(w as usize * h as usize * 3 / 2, Mem::Upload)?,
+            delta: gpu.buffer(16, Mem::Upload)?,
+            dsize: [0, 0],
             img: gpu.image(w, h, Fmt::Rgba16f)?,
             fmt,
             w,
@@ -298,12 +303,33 @@ impl Nv12In {
         Ok(())
     }
 
+    /// A correction added to the next conversions (until changed): planar RGB `[3][dh][dw]` floats in 8-bit code
+    /// values, upsampled bilinearly to the frame; None: none. The denoiser's low-band change (clearvideo::denoise).
+    pub fn set_delta(&mut self, gpu: &Gpu, delta: Option<(&[f32], u32, u32)>) -> Result<()> {
+        let Some((d, dw, dh)) = delta else {
+            self.dsize = [0, 0];
+            return Ok(());
+        };
+        ensure!(dw > 0 && dh > 0 && d.len() == 3 * dw as usize * dh as usize, "correction of {} floats for {dw}x{dh}x3", d.len());
+        let bytes = d.len() * 4;
+        if self.delta.mapped().len() != bytes {
+            self.delta = gpu.buffer(bytes, Mem::Upload)?;
+        }
+        for (o, v) in self.delta.mapped_mut().as_chunks_mut::<4>().0.iter_mut().zip(d) {
+            *o = v.to_le_bytes();
+        }
+        self.dsize = [dw, dh];
+        Ok(())
+    }
+
     /// The conversion of the loaded frame into `image()`, recorded into `cmd` (the frame's own submission).
     pub fn record<'a>(&'a self, cmd: &mut crate::Cmd<'a>) {
+        let p = self.fmt.push(self.w, self.h);
+        let words: [u32; 12] = std::array::from_fn(|i| if i < 10 { p[i] } else { self.dsize[i - 10] });
         cmd.dispatch(
             &self.pipe,
-            &[Res::Buffer(&self.src), Res::Image(&self.img)],
-            push_u32(&self.fmt.push(self.w, self.h)),
+            &[Res::Buffer(&self.src), Res::Image(&self.img), Res::Buffer(&self.delta)],
+            push_u32(&words),
             [groups(self.w, 16), groups(self.h, 16), 1],
         );
     }

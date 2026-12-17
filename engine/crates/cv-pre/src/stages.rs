@@ -412,6 +412,7 @@ pub struct FlowGate {
     gate: Pipeline,
     w: u32,
     h: u32,
+    k: f32,
 }
 
 impl FlowGate {
@@ -422,7 +423,13 @@ impl FlowGate {
             gate: pipe(gpu, shaders::FLOW_GATE, &[TX, TX, TX, SI], 44)?,
             w,
             h,
+            k: FLOW_GATE_K,
         })
+    }
+
+    /// The gate's threshold in chance SDs (default `FLOW_GATE_K`; higher keeps fewer vectors). A live diagnostic.
+    pub fn set_k(&mut self, k: f32) {
+        self.k = k;
     }
 
     /// The 2x2 mean of `y8` in DN as R32f at the flow's size (`Flow::output_size`).
@@ -466,7 +473,7 @@ impl FlowGate {
         for (p, n) in push.iter_mut().zip(nlf) {
             *p = (n * 255.0 * FLOW_GATE_SCALE).to_bits();
         }
-        push[8..].copy_from_slice(&[fw, fh, FLOW_GATE_K.to_bits()]);
+        push[8..].copy_from_slice(&[fw, fh, self.k.to_bits()]);
         cmd.dispatch(
             &self.gate,
             &[Res::Image(flow), Res::Image(prev), Res::Image(cur), Res::Image(gated)],
