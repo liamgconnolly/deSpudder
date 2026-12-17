@@ -30,6 +30,10 @@
 //!       off .. 1), `tone_mid` (true/false), `anchor_unclipped` (true/false: the highlight anchor ignores clipped
 //!       pixels), `anchor_floor` (0..1, its darken floor; default 0.4). Command-line values hold until the file sets them; unknown keys are
 //!       reported and ignored.
+//!   vcamctl vebox IN.nv12 OUT.nv12 [--level N] [--out vebox.json]
+//!       Runs a 1920x1080 NV12 take through the GPU media engine's own noise reduction (the D3D11 video processor's
+//!       NR filter, fixed-function: no shader or NPU work) at level N (the driver's scale; default its default) and
+//!       writes the result, for render. Prints the driver's range and the time per frame. Live: `dn = vebox`.
 //!   vcamctl enum [--out enum.json]
 //!       Lists the cameras an app would see the way Chromium enumerates them (Media Foundation video-capture sources,
 //!       also with the sensor-camera category) and the device interfaces under each camera category. Run it while
@@ -84,6 +88,180 @@ mod win {
         match args.iter().position(|a| a == flag) {
             None => Ok(None),
             Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).map(Some).ok_or(format!("{flag} needs a value")),
+        }
+    }
+
+    /// DN1: the GPU media engine's noise reduction (Intel VEBOX, motion-adaptive temporal + spatial, fixed-function)
+    /// through the D3D11 video processor's NR filter, on tight 1920x1080 NV12 frames in system memory.
+    /// shortcut: a CPU round trip each frame (upload, blit, read back); run it on the ring's textures if it earns its place.
+    pub mod vebox {
+        use anyhow::{Context, Result, bail, ensure};
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows_core::Interface;
+
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+
+        pub struct Vebox {
+            ctx: ID3D11DeviceContext,
+            vctx: ID3D11VideoContext,
+            vp: ID3D11VideoProcessor,
+            inp: ID3D11Texture2D,
+            out: ID3D11Texture2D,
+            staging: ID3D11Texture2D,
+            iv: ID3D11VideoProcessorInputView,
+            ov: ID3D11VideoProcessorOutputView,
+            n: u32,
+            /// The driver's NR range (min, max, default).
+            pub range: (i32, i32, i32),
+            pub level: i32,
+        }
+
+        impl Vebox {
+            /// `level` None: the driver's default.
+            pub fn new(level: Option<i32>) -> Result<Vebox> {
+                unsafe {
+                    let (mut dev, mut ctx) = (None, None);
+                    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+                    let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+                    let vdev: ID3D11VideoDevice = dev.cast()?;
+                    let vctx: ID3D11VideoContext = ctx.cast()?;
+                    let rate = DXGI_RATIONAL { Numerator: 30, Denominator: 1 };
+                    let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                        InputFrameRate: rate,
+                        InputWidth: W,
+                        InputHeight: H,
+                        OutputFrameRate: rate,
+                        OutputWidth: W,
+                        OutputHeight: H,
+                        Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+                    };
+                    let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
+                    let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+                    en.GetVideoProcessorCaps(&mut caps)?;
+                    if caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_NOISE_REDUCTION.0 as u32 == 0 {
+                        bail!("the GPU's video processor has no noise-reduction filter (filter caps {:#x})", caps.FilterCaps);
+                    }
+                    let r = en.GetVideoProcessorFilterRange(D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION)?;
+                    let range = (r.Minimum, r.Maximum, r.Default);
+                    let level = level.unwrap_or(r.Default).clamp(r.Minimum, r.Maximum);
+                    let vp = vdev.CreateVideoProcessor(&en, 0)?;
+                    let tex = |usage, bind: D3D11_BIND_FLAG, cpu: u32| -> Result<ID3D11Texture2D> {
+                        let td = D3D11_TEXTURE2D_DESC {
+                            Width: W,
+                            Height: H,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_NV12,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: usage,
+                            BindFlags: bind.0 as u32,
+                            CPUAccessFlags: cpu,
+                            MiscFlags: 0,
+                        };
+                        let mut t = None;
+                        dev.CreateTexture2D(&td, None, Some(&mut t))?;
+                        Ok(t.unwrap())
+                    };
+                    let inp = tex(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0)?;
+                    let out = tex(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0)?;
+                    let staging = tex(D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), (D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0) as u32)?;
+                    let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                    };
+                    let mut iv = None;
+                    vdev.CreateVideoProcessorInputView(&inp, &en, &ivd, Some(&mut iv))?;
+                    let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                    };
+                    let mut ov = None;
+                    vdev.CreateVideoProcessorOutputView(&out, &en, &ovd, Some(&mut ov))?;
+                    // NR only: no driver "enhancements"; input and output keep the same (default) colour space
+                    vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                    vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+                    let mut v = Vebox { ctx, vctx, vp, inp, out, staging, iv: iv.unwrap(), ov: ov.unwrap(), n: 0, range, level };
+                    v.set_level(level);
+                    Ok(v)
+                }
+            }
+
+            /// Level 0 (or the range's minimum) turns the filter off.
+            pub fn set_level(&mut self, level: i32) {
+                self.level = level.clamp(self.range.0, self.range.1);
+                unsafe { self.vctx.VideoProcessorSetStreamFilter(&self.vp, 0, D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION, self.level > self.range.0, self.level) };
+            }
+
+            /// Filters `nv12` (tight 1920x1080) in place.
+            pub fn process(&mut self, nv12: &mut [u8]) -> Result<()> {
+                let (w, h) = (W as usize, H as usize);
+                ensure!(nv12.len() == w * h * 3 / 2, "vebox: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
+                unsafe {
+                    let rows = |m: &D3D11_MAPPED_SUBRESOURCE| (m.pData as *mut u8, m.RowPitch as usize);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.ctx.Map(&self.staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m))?;
+                    let (p, pitch) = rows(&m);
+                    // NV12 staging: the UV rows follow the Y rows at the same pitch
+                    for (r, src) in nv12.chunks_exact(w).enumerate() {
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), p.add(r * pitch), w);
+                    }
+                    self.ctx.Unmap(&self.staging, 0);
+                    self.ctx.CopyResource(&self.inp, &self.staging);
+                    let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                        Enable: true.into(),
+                        InputFrameOrField: self.n,
+                        pInputSurface: core::mem::ManuallyDrop::new(Some(self.iv.clone())),
+                        ..Default::default()
+                    };
+                    let mut streams = [stream];
+                    let r = self.vctx.VideoProcessorBlt(&self.vp, &self.ov, self.n, &streams);
+                    core::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                    r?;
+                    self.n += 1;
+                    self.ctx.CopyResource(&self.staging, &self.out);
+                    self.ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                    let (p, pitch) = rows(&m);
+                    for (r, dst) in nv12.chunks_exact_mut(w).enumerate() {
+                        core::ptr::copy_nonoverlapping(p.add(r * pitch), dst.as_mut_ptr(), w);
+                    }
+                    self.ctx.Unmap(&self.staging, 0);
+                }
+                Ok(())
+            }
+        }
+
+        /// `vcamctl vebox`: a take through the filter, for render.
+        pub fn file(inp: &str, out: &str, level: Option<i32>) -> Result<Vec<(&'static str, String)>> {
+            let mut v = Vebox::new(level)?;
+            let mut src = std::io::BufReader::new(std::fs::File::open(inp).with_context(|| inp.to_string())?);
+            let mut dst = std::io::BufWriter::new(std::fs::File::create(out).with_context(|| out.to_string())?);
+            let mut f = vec![0u8; (W * H * 3 / 2) as usize];
+            let (mut n, mut ms) = (0usize, Vec::new());
+            while src.read_exact(&mut f).is_ok() {
+                let t = Instant::now();
+                v.process(&mut f)?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                dst.write_all(&f)?;
+                n += 1;
+            }
+            dst.flush()?;
+            ensure!(n > 0, "{inp}: no whole 1920x1080 NV12 frame");
+            ms.sort_by(f64::total_cmp);
+            Ok(vec![
+                ("mode", "\"vebox\"".into()),
+                ("frames", n.to_string()),
+                ("level", v.level.to_string()),
+                ("range", format!("[{}, {}, {}]", v.range.0, v.range.1, v.range.2)),
+                ("ms_median", format!("{:.2}", ms[n / 2])),
+            ])
         }
     }
 
@@ -144,6 +322,10 @@ mod win {
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
             Some("enum") => (enumerate()?, 0),
+            Some("vebox") => {
+                let (Some(i), Some(o)) = (args.get(1), args.get(2)) else { return Err("usage: vcamctl vebox IN.nv12 OUT.nv12 [--level N]".into()) };
+                (vebox::file(i, o, arg(&args, "--level")?).map_err(|e| format!("{e:#}"))?, 0)
+            }
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
             _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json]".into()),
         };
@@ -1006,6 +1188,8 @@ mod win {
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// DN1 K6a: the low band's long-window recursion (settings `lowrec`).
         rec: Option<clearvideo::denoise::LowRec>,
+        /// DN1: the GPU media engine's noise reduction (settings `dn = vebox`).
+        vebox: Option<vebox::Vebox>,
     }
 
     impl Engine {
@@ -1031,6 +1215,7 @@ mod win {
                 bypass: false,
                 dn: None,
                 rec: None,
+                vebox: None,
             })
         }
 
@@ -1065,6 +1250,17 @@ mod win {
                 if let Some((d, l)) = &mut self.dn {
                     l.sigma = s.dn_sigma.unwrap_or(8.0);
                     eprintln!("settings: denoiser on {d}, sigma {}", l.sigma);
+                }
+                if s.dn.as_deref() == Some("vebox") {
+                    if self.vebox.is_none() {
+                        self.vebox = vebox::Vebox::new(s.dn_level).map_err(|e| eprintln!("settings: vebox: {e:#} (off)")).ok();
+                    }
+                    if let Some(v) = &mut self.vebox {
+                        v.set_level(s.dn_level.unwrap_or(v.range.2));
+                        eprintln!("settings: vebox level {} (driver range {:?})", v.level, v.range);
+                    }
+                } else {
+                    self.vebox = None;
                 }
                 // a new history only when it was off: a change of a or k keeps the state
                 match (s.lowrec(), &mut self.rec) {
@@ -1104,6 +1300,12 @@ mod win {
                         self.dn = None;
                     }
                 }
+            }
+            if let Some(v) = &mut self.vebox
+                && let Err(e) = v.process(&mut self.frame)
+            {
+                eprintln!("engine: vebox: {e:#} (off)");
+                self.vebox = None;
             }
             if let Some(r) = &mut self.rec
                 && let Err(e) = r.process(&mut self.frame)

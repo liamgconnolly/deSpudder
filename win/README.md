@@ -512,7 +512,9 @@ net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sh
 threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = npu` (DN1 K5: FastDVDnet
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
 `npu`, `gpu`, `cpu` or `off`; the video lags two frames more; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
-(its noise level in code values), `lowrec = 0.95` (DN1 K6a: a long-window recursion on the same low band, for the
+(its noise level in code values), `dn = vebox` with `dn_level = N` (the GPU media engine's own motion-adaptive noise
+reduction, fixed-function, on the driver's scale; `vcamctl vebox IN.nv12 OUT.nv12 --level N` runs a take through it for
+render), `lowrec = 0.95` (DN1 K6a: a long-window recursion on the same low band, for the
 camera's slow drifting blotches; the history cap a, 0 = off; no delay; on the CPU), `lowrec_k = 3` (its threshold in
 sigmas of the low band's frame-to-frame noise: bigger changes pass as motion), `bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full

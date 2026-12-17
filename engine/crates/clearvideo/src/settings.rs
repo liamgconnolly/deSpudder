@@ -31,10 +31,13 @@ pub struct Settings {
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
     /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu", "gpu" or "cpu"; "off" or unset:
-    /// none. The caller owns it (it delays the frames by two).
+    /// none; "vebox": the GPU media engine's noise reduction instead (vcamctl only, Windows). The caller owns it
+    /// (FastDVDnet delays the frames by two).
     pub dn: Option<String>,
     /// Its noise map, the noise SD in 8-bit code values (default 8).
     pub dn_sigma: Option<f32>,
+    /// `dn = vebox`'s level on the driver's scale (default the driver's default; clamped to its range).
+    pub dn_level: Option<i32>,
     /// DN1 K6a: the low band's long-window recursion (`crate::denoise::LowRec`), its history cap a (0 or unset: off;
     /// 0.95 averages slow drift over about 20 frames). No delay.
     pub lowrec: Option<f32>,
@@ -97,12 +100,16 @@ impl Settings {
                     _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
                 },
                 "dn" => match v {
-                    "npu" | "gpu" | "cpu" | "off" => s.dn = Some(v.to_string()),
-                    _ => warn.push(format!("line {}: dn takes npu, gpu, cpu or off, got {v}", n + 1)),
+                    "npu" | "gpu" | "cpu" | "vebox" | "off" => s.dn = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: dn takes npu, gpu, cpu, vebox or off, got {v}", n + 1)),
                 },
                 "dn_sigma" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=60.0).contains(&x) => s.dn_sigma = Some(x),
                     _ => warn.push(format!("line {}: dn_sigma takes 0..60, got {v}", n + 1)),
+                },
+                "dn_level" => match v.parse::<i32>() {
+                    Ok(x) if (0..=100).contains(&x) => s.dn_level = Some(x),
+                    _ => warn.push(format!("line {}: dn_level takes 0..100, got {v}", n + 1)),
                 },
                 "lowrec" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=0.99).contains(&x) => s.lowrec = Some(x),
