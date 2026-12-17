@@ -1318,7 +1318,7 @@ mod win {
             let mut time = time;
             let input = &mut self.input.as_mut().unwrap().1;
             // its correction goes into the input pass (GPU); none when off or while it fills
-            let (mut delta, mut failed) = (None, false);
+            let (mut delta, mut failed, mut out_slot) = (None, false, None);
             if self.ms.len() % 300 == 299 && let Some(s) = self.pipe.scalars() {
                 let ae = self.ae.as_ref().map(|(_, a)| format!(", ae exposure {} (changes {}, at white {:.2}%, wanted {:+.2} stops)", a.exp, a.steps, a.clipped, a.want));
                 eprintln!("engine: light: scene p95 {:.3}, light weight {:.2}, face lift fade {:.2}{}", s.scene_p95, s.light, s.face_fade, ae.unwrap_or_default());
@@ -1332,10 +1332,17 @@ mod win {
                 l.face_gain = if self.dn_gain { self.pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
                 // an AE step's jump reaches the denoiser (undelayed frames) while the step is still pending
                 l.hold_reset = self.ae.as_ref().is_some_and(|(_, a)| a.stepping());
-                match l.process(&mut self.frame, fmt, time) {
-                    Ok((t, c)) => {
+                // T1 K6: the frames wait in the input's slots and their low band comes from the GPU, so the CPU
+                // only copies the frame in
+                input.set_slots(&self.gpu, l.slots())?;
+                match l.begin(time) {
+                    Ok((slot_in, slot_out, t, c)) => {
+                        input.load_slot(slot_in, &self.frame)?;
+                        input.use_slot(slot_out);
+                        input.set_low(&self.gpu, Some((slot_in, clearvideo::denoise::LOW_SIZE)))?;
                         time = t;
                         delta = c;
+                        out_slot = Some(slot_out);
                     }
                     Err(e) => {
                         eprintln!("engine: denoiser on {d}: {e:#} (off)");
@@ -1343,8 +1350,18 @@ mod win {
                     }
                 }
             }
+            if out_slot.is_none() {
+                input.set_low(&self.gpu, None)?;
+                input.set_slots(&self.gpu, 1)?;
+                input.load(&self.frame)?;
+            }
             if let Some(job) = self.snap.as_mut().filter(|j| j.frames.len() < 2) {
-                job.frames.push((self.frame.clone(), delta.map(|(d, w, h)| (d.to_vec(), w, h))));
+                // the frame that goes out (the denoiser's delayed one), with its correction
+                let f = match out_slot {
+                    Some(i) => input.slot_bytes(i).to_vec(),
+                    None => self.frame.clone(),
+                };
+                job.frames.push((f, delta.map(|(d, w, h)| (d.to_vec(), w, h))));
             }
             input.set_delta(&self.gpu, delta)?;
             if failed {
@@ -1372,7 +1389,6 @@ mod win {
                 eprintln!("ae: exposure {e} (change {}, at white {:.2}%, wanted {:+.2} stops)", a.steps, a.clipped, a.want);
                 CAM_EXPOSURE.store(e, Ordering::Relaxed);
             }
-            input.load(&self.frame)?;
             let (wseq, slot) = next_slot(o);
             if self.bypass {
                 if self.raw.is_none() {
@@ -1383,6 +1399,15 @@ mod win {
                 self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
             }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
+            // the newest frame's low band, computed with this frame's GPU work, to the net
+            if out_slot.is_some()
+                && let Some((d, l)) = &mut self.dn
+                && let Some(low) = input.low_band()
+                && let Err(e) = l.end(low)
+            {
+                eprintln!("engine: denoiser on {d}: {e:#} (off)");
+                self.dn = None;
+            }
             if self.ms.len() < 1_000_000 {
                 self.ms.push(t.elapsed().as_secs_f32() * 1e3);
                 // Highlights clip at 250 in full range, 233 in studio (white is 235).

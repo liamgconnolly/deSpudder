@@ -4,7 +4,9 @@
 //! pass. Fine detail is never touched: only what the low-resolution copy holds changes. The net's result is two frames
 //! old and it runs a frame behind on its own thread, so the frames are delayed by three.
 //!
-//! shortcut: the box means on the CPU (about 1 ms a frame); a GPU pass if the CPU share matters.
+//! Two ways in: `process` takes CPU frames (box means and the frame delay on the CPU, for the offline renders); the
+//! live engine uses `begin` and `end` with `cv_gpu::Nv12In`'s frame slots and low band, so neither the frames nor the
+//! box means touch the CPU (T1 K6).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -20,6 +22,8 @@ const W: usize = WIDTH as usize;
 const H: usize = HEIGHT as usize;
 /// The low band's real rows (270): the net's 272 repeat the last.
 const LH: usize = H / 4;
+/// The low band as `Nv12In::set_low` takes it: width, height, real rows.
+pub const LOW_SIZE: [u32; 3] = [DN_W as u32, DN_H as u32, LH as u32];
 
 /// The net's answer for one pushed frame: (its input, the denoised) of the frame two before, once it is full, and
 /// its wall times (copy in, infer, copy out; ms).
@@ -32,8 +36,13 @@ pub struct LowBand {
     tx: mpsc::SyncSender<(Vec<f32>, Vec<f32>, bool)>,
     rx: mpsc::Receiver<NetOut>,
     pending: bool,
-    /// The last four full frames and their times.
+    /// `process`: the last four full frames and their times.
     frames: VecDeque<(i64, Vec<u8>)>,
+    /// `begin`: the times of the frames in the slots, oldest first, and how many frames came in.
+    slot_times: VecDeque<i64>,
+    count: usize,
+    /// This frame's row of `times`, filled by `take` and `send`.
+    row: [f32; 8],
     low: Vec<f32>,
     prev: Vec<f32>,
     /// The light-change reset's threshold: green's frame-mean change between frames, in code values (0: off).
@@ -99,7 +108,7 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, switches: 0, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), slot_times: VecDeque::new(), count: 0, row: [0.0; 8], low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, switches: 0, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -108,24 +117,86 @@ impl LowBand {
         LowBand::open(prepared.parent().unwrap_or(&prepared), device, causal)
     }
 
+    /// How many frames are kept: the net's lookahead (2, causal 0), the frame it is working on, and the newest.
+    pub fn slots(&self) -> usize {
+        if self.causal { 2 } else { 4 }
+    }
+
     /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame three before it and returns that frame's time
-    /// and its correction for `Nv12In::set_delta` (None: none, pass it on as such); while the history fills, the oldest frame kept, unchanged. The net works on this
-    /// frame while the caller goes on: its answer is taken at the next call (hence three frames, not two).
+    /// and its correction for `Nv12In::set_delta` (None: none, pass it on as such); while the history fills, the oldest
+    /// frame kept, unchanged. The net works on this frame while the caller goes on: its answer is taken at the next
+    /// call (hence three frames, not two).
     pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<(i64, Option<(&[f32], u32, u32)>)> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         let t0 = std::time::Instant::now();
-        low_rgb(nv12, fmt, &mut self.low);
-        let t1 = std::time::Instant::now();
+        let mut low = std::mem::take(&mut self.low);
+        low_rgb(nv12, fmt, &mut low);
+        let low_ms = t0.elapsed().as_secs_f32() * 1e3;
+        let keep = self.slots();
+        let mut slot = if self.frames.len() == keep { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
+        slot.copy_from_slice(nv12);
+        self.frames.push_back((time, slot));
+        let corrected = self.take()?;
+        self.send(&low, low_ms)?;
+        self.low = low;
+        // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
+        nv12.copy_from_slice(&self.frames[0].1);
+        Ok((self.frames[0].0, corrected.then_some((&self.delta[..], DN_W as u32, LH as u32))))
+    }
+
+    /// The live path, at a frame's start: frame `time` goes into slot `in` of `Nv12In` (`set_slots(slots())`, its low
+    /// band asked for with `set_low`); the frame to convert is slot `out`, three before (the oldest kept while the
+    /// history fills), taken at the returned time, with its correction for `set_delta`. Call `end` with the low band
+    /// once the frame's GPU work is done.
+    pub fn begin(&mut self, time: i64) -> Result<(usize, usize, i64, Option<(&[f32], u32, u32)>)> {
+        let keep = self.slots();
+        let slot_in = self.count % keep;
+        self.count += 1;
+        if self.slot_times.len() == keep {
+            self.slot_times.pop_front();
+        }
+        self.slot_times.push_back(time);
+        let slot_out = (self.count - self.slot_times.len()) % keep;
+        let corrected = self.take()?;
+        Ok((slot_in, slot_out, self.slot_times[0], corrected.then_some((&self.delta[..], DN_W as u32, LH as u32))))
+    }
+
+    /// The live path, at a frame's end: the newest frame's low band (`Nv12In::low_band`) to the net.
+    pub fn end(&mut self, low: &[f32]) -> Result<()> {
+        ensure!(low.len() == DN_LEN, "low band of {} floats, expected {DN_LEN}", low.len());
+        self.send(low, 0.0)
+    }
+
+    /// The net's answer for the frame pushed last (the denoised frame two before it, once full) as `delta`: whether
+    /// there is one.
+    fn take(&mut self) -> Result<bool> {
+        let t2 = std::time::Instant::now();
+        let (done, net_ms) = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { (None, [0.0; 3]) };
+        self.pending = false;
+        let t3 = std::time::Instant::now();
+        let corrected = done.map(|(inp, den)| delta_rgb(&inp, &den, &mut self.delta)).is_some();
+        if corrected && let Some(face) = self.face.filter(|_| self.face_w != 1.0) {
+            weigh_face(&mut self.delta, DN_W * LH, face, self.face_w);
+        }
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
+        self.row[1..6].copy_from_slice(&[ms(t2, t3), ms(t3, std::time::Instant::now()), net_ms[0], net_ms[1], net_ms[2]]);
+        Ok(corrected)
+    }
+
+    /// The newest frame's low band: a light change restarts the net, the noise is measured, and unless the net idles
+    /// it goes to the net with its noise map.
+    fn send(&mut self, low: &[f32], low_ms: f32) -> Result<()> {
         // a light change: the net's 5-frame window would blend across it (ghosts), so it starts again and the next
         // frames pass unfiltered while it refills
-        let restart = self.reset > 0.0 && !self.hold_reset && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
+        let restart = self.reset > 0.0 && !self.hold_reset && self.prev.len() == DN_LEN && light_change(&self.prev, low, self.reset);
         self.resets += restart as u32;
         if !restart && self.prev.len() == DN_LEN {
-            if let Some(n) = temporal_noise(&self.prev, &self.low) {
+            if let Some(n) = temporal_noise(&self.prev, low) {
                 self.noise = Some(self.noise.map_or(n, |m| m + 0.05 * (n - m)));
             }
         }
-        self.prev.clone_from(&self.low);
+        self.prev.clear();
+        self.prev.extend_from_slice(low);
         let sigma = match self.noise {
             Some(n) if self.auto > 0.0 => (self.auto * n).min(self.sigma),
             _ => self.sigma,
@@ -135,34 +206,20 @@ impl LowBand {
         // idle only while the noise is small after the lift too
         self.idle = self.auto > 0.0 && sigma * lift < if self.idle { 1.5 } else { 1.0 };
         self.switches += (self.idle != was_idle) as u32;
-        // kept: the net's lookahead (2, causal 0), the frame it is working on, and this one
-        let keep = if self.causal { 2 } else { 4 };
-        let mut slot = if self.frames.len() == keep { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
-        slot.copy_from_slice(nv12);
-        self.frames.push_back((time, slot));
-        // the answer for the last frame pushed (t-1): the denoised t-3 (causal: t-1), which is frames[0] once full
-        let t2 = std::time::Instant::now();
-        let (done, net_ms) = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { (None, [0.0; 3]) };
-        let t3 = std::time::Instant::now();
         // idle: nothing sent; on waking the net starts its history again
         if !self.idle {
             self.map.fill(sigma / 255.0);
             if let Some(face) = self.face.filter(|_| lift != 1.0) {
                 weigh_face(&mut self.map, DN_W * DN_H, face, lift);
             }
-            self.tx.send((self.low.clone(), self.map.clone(), restart || was_idle)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
+            self.tx.send((low.to_vec(), self.map.clone(), restart || was_idle)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
         }
         self.pending = !self.idle;
-        // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
-        nv12.copy_from_slice(&self.frames[0].1);
-        let corrected = done.map(|(inp, den)| delta_rgb(&inp, &den, &mut self.delta)).is_some();
-        if corrected && let Some(face) = self.face.filter(|_| self.face_w != 1.0) {
-            weigh_face(&mut self.delta, DN_W * LH, face, self.face_w);
-        }
-        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
-        let used = if self.idle { 0.0 } else { sigma };
-        self.times.push([ms(t0, t1), ms(t2, t3), ms(t3, std::time::Instant::now()), net_ms[0], net_ms[1], net_ms[2], self.noise.unwrap_or(0.0), used]);
-        Ok((self.frames[0].0, corrected.then_some((&self.delta[..], DN_W as u32, LH as u32))))
+        self.row[0] = low_ms;
+        self.row[6] = self.noise.unwrap_or(0.0);
+        self.row[7] = if self.idle { 0.0 } else { sigma };
+        self.times.push(self.row);
+        Ok(())
     }
 
     /// Every 300 frames, a line of median wall times (ms) for the denoiser's steps; None between.
@@ -232,7 +289,7 @@ fn weigh_face(buf: &mut [f32], n: usize, [x, y, w, h]: [u32; 4], wt: f32) {
 
 /// The low band of `nv12` as planar RGB `[3][DN_H][DN_W]`, clipped to [0, 1] (the net's range: unclipped, its
 /// output clips a bright window and the change there is a large false darkening).
-fn low_rgb(nv12: &[u8], fmt: Nv12Format, out: &mut [f32]) {
+pub fn low_rgb(nv12: &[u8], fmt: Nv12Format, out: &mut [f32]) {
     let (ys, cs, yo) = scales(fmt);
     let (kr, kb) = (fmt.kr as f32, fmt.kb as f32);
     let kg = 1.0 - kr - kb;
