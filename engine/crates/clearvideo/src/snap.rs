@@ -67,6 +67,15 @@ pub fn snap_request(dir: &str, versions: &[(&str, &str)]) -> String {
     req
 }
 
+/// A snap request older than this is not run: whoever asked (the settings app, `vcamctl snap`) has stopped waiting
+/// (15 s), and a request left by a closed app must not take a webcam picture in a later call.
+pub const SNAP_REQUEST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// True when a snap request file last written at `modified` is too old to run at `now` (a future stamp is fresh).
+pub fn snap_request_stale(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified).is_ok_and(|age| age > SNAP_REQUEST_MAX_AGE)
+}
+
 /// A snap request's folder (None when it names none or a relative one, which would land under serve's working folder,
 /// maybe the repo: serve then refuses it) and its (label, settings file) versions.
 pub fn parse_snap_request(text: &str) -> (Option<String>, Vec<(String, String)>) {
@@ -274,6 +283,14 @@ mod tests {
     fn render_applied_echoes_lines_and_warnings() {
         let e = render_applied("# c\ntonemap = 0.5 # x\n\nnet = 0\n", &["line 3: bad".into()]);
         assert_eq!(e, "applied tonemap = 0.5; net = 0\nignored: line 3: bad\n");
+    }
+
+    #[test]
+    fn stale_snap_requests() {
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        assert!(!snap_request_stale(t, t + std::time::Duration::from_secs(20)));
+        assert!(snap_request_stale(t, t + std::time::Duration::from_secs(21)));
+        assert!(!snap_request_stale(t + std::time::Duration::from_secs(5), t));
     }
 
     #[test]

@@ -20,10 +20,14 @@ pub const W: usize = 1920;
 pub const H: usize = 1080;
 /// Which open comes first: the laptop smoke (SPEC section 8, step 5) decides.
 const SHARED_FIRST: bool = true;
-/// A shared open that gives no frame this long falls back to a normal open (shared mode may need another app streaming).
-const SHARED_WAIT: Duration = Duration::from_secs(3);
+/// A shared open that gives no frame this long falls back to a normal open (shared mode may need another app
+/// streaming). Above serve's cold start (10-20 s) until the smoke run settles the order, so a shared open that would
+/// start the webcam alone is not cut short.
+const SHARED_WAIT: Duration = Duration::from_secs(25);
 const RETRY: Duration = Duration::from_secs(2);
 const STALE: Duration = Duration::from_secs(5);
+/// An open that has given no frame this long shows `NoStart` (it keeps waiting).
+const NO_START: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
@@ -38,6 +42,8 @@ pub enum State {
     Live,
     /// MFStartup failed.
     NoMf,
+    /// Open, but no frame after `NO_START`.
+    NoStart,
 }
 
 /// The media source, so the UI thread can shut it down (MF sources are free-threaded).
@@ -99,13 +105,22 @@ impl Drop for Camera {
         let src = {
             let mut s = lock(&self.sh);
             s.stopped = true;
-            s.src.as_ref().map(|s| s.0.clone())
+            s.src.as_ref().map(|s| Src(s.0.clone()))
         };
-        // outside the lock: the reader takes it after every sample
+        // outside the lock (the reader takes it after every sample), and from the MTA where the reader activated the
+        // source: the UI thread is an STA (OLE), and a source that is not agile would refuse the call there
         if let Some(src) = src {
-            let _ = unsafe { src.Shutdown() };
+            std::thread::spawn(move || shutdown(&src));
         }
         let _ = self.done.recv_timeout(Duration::from_secs(3));
+    }
+}
+
+/// IMFMediaSource::Shutdown from this (MTA) thread.
+fn shutdown(src: &Src) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = src.0.Shutdown();
     }
 }
 
@@ -128,8 +143,12 @@ fn wait(rx: &mpsc::Receiver<()>) -> bool {
     !matches!(rx.recv_timeout(RETRY), Err(RecvTimeoutError::Timeout))
 }
 
-/// Falls back from a shared open that gives no frames, and marks a picture that stopped coming.
+/// Falls back from a shared open that gives no frames, and marks a picture that stopped or never came (repainting
+/// on each state change, so the UI needs no timer).
 fn watchdog(sh: &Mutex<Shared>, ctx: &egui::Context) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let shut = {
@@ -141,13 +160,17 @@ fn watchdog(sh: &Mutex<Shared>, ctx: &egui::Context) {
                 s.state = State::Stale;
                 ctx.request_repaint();
             }
+            if s.state == State::Starting && s.last.is_none() && s.opened.is_some_and(|(t, _)| t.elapsed() > NO_START) {
+                s.state = State::NoStart;
+                ctx.request_repaint();
+            }
             match (s.opened, s.last, &s.src) {
-                (Some((t, true)), None, Some(src)) if t.elapsed() > SHARED_WAIT => Some(src.0.clone()),
+                (Some((t, true)), None, Some(src)) if t.elapsed() > SHARED_WAIT => Some(Src(src.0.clone())),
                 _ => None,
             }
         };
         if let Some(src) = shut {
-            let _ = unsafe { src.Shutdown() };
+            shutdown(&src);
         }
     }
 }
@@ -161,6 +184,7 @@ enum Fail {
 unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Context) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // never shut down: a source released by Drop or the watchdog after an MFShutdown would be undefined
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             return set(sh, ctx, State::NoMf);
         }
@@ -191,17 +215,17 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                     let _ = src.Shutdown();
                     break;
                 }
-                if s.state != State::Live {
-                    s.state = State::Starting;
-                }
+                (s.state, s.fps) = (State::Starting, 0.0);
                 (s.opened, s.last, s.src) = (Some((Instant::now(), shared)), None, Some(Src(src.clone())));
             }
             ctx.request_repaint();
             let (got, why) = read(&rd, sh, ctx);
             {
+                // the stream ended: say so whatever it delivered (the reopen then shows Starting)
                 let mut s = lock(sh);
-                (s.opened, s.src) = (None, None);
+                (s.opened, s.src, s.state, s.fps, s.frame) = (None, None, why, 0.0, None);
             }
+            ctx.request_repaint();
             let _ = src.Shutdown();
             if stopped(rx) {
                 break;
@@ -215,15 +239,11 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                 unsupported(sh, rx, ctx);
                 break;
             }
-            if got == 0 {
-                set(sh, ctx, why);
-            }
             shared = SHARED_FIRST;
             if wait(rx) {
                 break;
             }
         }
-        let _ = MFShutdown();
     }
 }
 
@@ -272,9 +292,11 @@ unsafe fn open(shared: bool) -> std::result::Result<(IMFMediaSource, IMFSourceRe
 fn type_ok(t: &IMFMediaType) -> bool {
     unsafe {
         let range = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(MFNominalRange_0_255.0 as u32);
+        let matrix = t.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(MFVideoTransferMatrix_BT709.0 as u32);
         t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12)
             && t.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(((W as u64) << 32) | H as u64)
             && range == MFNominalRange_0_255.0 as u32
+            && matrix == MFVideoTransferMatrix_BT709.0 as u32
     }
 }
 
@@ -317,7 +339,7 @@ unsafe fn find(shared: bool) -> Result<Option<IMFMediaSource>> {
 unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) -> (usize, State) {
     unsafe {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let (mut got, mut times) = (0, VecDeque::new());
+        let (mut got, mut times, mut lock_fails) = (0, VecDeque::new(), 0);
         loop {
             let (mut flags, mut sample) = (0u32, None);
             if rd.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).is_err()
@@ -334,7 +356,17 @@ unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) ->
                 return (got, State::Unsupported);
             }
             let Some(sample) = sample else { continue };
-            let Ok(frame) = take_frame(&sample) else { return (got, State::Unsupported) };
+            let frame = match take_frame(&sample) {
+                Ok(f) => f,
+                Err(Frame::Layout) => return (got, State::Unsupported),
+                // a lock that fails now and then skips that sample; one that keeps failing ends the read
+                Err(Frame::Lock) if lock_fails < 30 => {
+                    lock_fails += 1;
+                    continue;
+                }
+                Err(Frame::Lock) => return (got, State::Locked),
+            };
+            lock_fails = 0;
             got += 1;
             let now = Instant::now();
             times.push_back(now);
@@ -350,19 +382,25 @@ unsafe fn read(rd: &IMFSourceReader, sh: &Mutex<Shared>, ctx: &egui::Context) ->
     }
 }
 
+enum Frame {
+    Lock,
+    Layout,
+}
+
 /// A sample's NV12 rows (at the buffer's pitch, chroma right after the 1080 luma rows, as vcamctl's `copy_sample`),
 /// `W` bytes a row; None for serve's busy frame (checked before copying).
-unsafe fn take_frame(sample: &IMFSample) -> Result<Option<Vec<u8>>> {
+unsafe fn take_frame(sample: &IMFSample) -> std::result::Result<Option<Vec<u8>>, Frame> {
     unsafe {
-        let buf = sample.GetBufferByIndex(0)?;
+        let f = |_| Frame::Lock;
+        let buf = sample.GetBufferByIndex(0).map_err(f)?;
         let b2 = buf.cast::<IMF2DBuffer2>().ok();
         let (mut ptr, mut pitch, mut len) = (core::ptr::null_mut(), W as i32, 0u32);
         match &b2 {
             Some(b) => {
                 let mut start = core::ptr::null_mut();
-                b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut ptr, &mut pitch, &mut start, &mut len)?;
+                b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut ptr, &mut pitch, &mut start, &mut len).map_err(f)?;
             }
-            None => buf.Lock(&mut ptr, None, Some(&mut len))?,
+            None => buf.Lock(&mut ptr, None, Some(&mut len)).map_err(f)?,
         }
         let rows = H * 3 / 2;
         let ok = pitch >= W as i32 && len as usize >= pitch as usize * (rows - 1) + W;
@@ -378,9 +416,10 @@ unsafe fn take_frame(sample: &IMFSample) -> Result<Option<Vec<u8>>> {
             }
         }
         match &b2 {
-            Some(b) => b.Unlock2D()?,
-            None => buf.Unlock()?,
+            Some(b) => b.Unlock2D(),
+            None => buf.Unlock(),
         }
-        if ok { Ok(out) } else { Err(windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)) }
+        .map_err(f)?;
+        if ok { Ok(out) } else { Err(Frame::Layout) }
     }
 }

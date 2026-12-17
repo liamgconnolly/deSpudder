@@ -908,7 +908,15 @@ mod win {
             self.snap_checked = Some(Instant::now());
             let p = app_file("snap-request.txt")?;
             let text = std::fs::read_to_string(&p).ok()?;
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified());
             let _ = std::fs::remove_file(&p);
+            // left by a closed settings app or a stopped `vcamctl snap`: nobody waits for it, so take no picture
+            if modified.is_ok_and(|m| clearvideo::snap::snap_request_stale(m, std::time::SystemTime::now())) {
+                if let Some(r) = app_file("snap-result.txt") {
+                    let _ = clearvideo::snap::write_atomic(&r, "error\tstale request (older than 20 s): not run\n");
+                }
+                return None;
+            }
             Some(text)
         }
 
@@ -955,8 +963,10 @@ mod win {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        let since = std::time::SystemTime::now();
+        let before = std::time::SystemTime::now();
         clearvideo::snap::write_atomic(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // the file's own stamp: NTFS's coarse clock, the one serve's applied.txt gets too (a precise now() can be later)
+        let since = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(before);
         let echo = app_file("applied.txt").ok_or("no APPDATA")?;
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(3) {

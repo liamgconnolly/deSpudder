@@ -20,6 +20,14 @@ fn main() -> eframe::Result {
     use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
     // a crash report then carries no heap (no frame in it); stacks may still go
     let _ = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+    // one copy: two would be two preview clients and two writers of settings.txt
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
+    let _guard = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\deSpudder-ui")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { MessageBoxW(None, windows::core::w!("deSpudder is already open."), windows::core::w!("deSpudder"), MB_ICONINFORMATION) };
+        return Ok(());
+    }
     let mut opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("deSpudder")
@@ -33,7 +41,7 @@ fn main() -> eframe::Result {
     let r = eframe::run_native("deSpudder", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))));
     if let Err(e) = &r {
         // a release build has no console: say why it did not open
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        use windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
         let text = windows::core::HSTRING::from(format!("deSpudder could not open its window: {e}"));
         unsafe { MessageBoxW(None, &text, windows::core::w!("deSpudder"), MB_ICONERROR) };
     }
@@ -235,23 +243,34 @@ mod app {
 
         /// Reads the files again after the folder changed; an outside edit reloads the controls and is checked.
         fn reload(&mut self) {
+            self.sync();
+            self.applied = self.file("applied.txt").and_then(|p| read_stamped(&p));
+        }
+
+        /// settings.txt read again: an outside edit reloads the controls and is checked; one that changes bypass
+        /// makes Raw no longer the app's to drop on close.
+        fn sync(&mut self) {
             let text = self.file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
             if text != self.text {
                 if self.written.last() != Some(&text) {
                     let (s, warn) = Settings::parse(&text);
                     self.problem = warn.into_iter().chain(s.look_error().map(|e| format!("look keys: {e}"))).reduce(|a, b| a + "; " + &b);
                     self.written.clear();
+                    if s.bypass != Settings::parse(&self.text).0.bypass {
+                        self.raw_by_app = false;
+                    }
                 }
                 self.text = text;
             }
-            self.applied = self.file("applied.txt").and_then(|p| read_stamped(&p));
-            self.presets = presets();
         }
 
-        /// Writes settings.txt whole when it changes (never only to create it); snaps hold writes by disabling the
-        /// controls.
-        fn write(&mut self, new: String) {
+        /// Writes settings.txt whole when the edit `f` (applied to the file as it is now, so an outside write that
+        /// has not been noticed yet is kept) changes it; never only to create it. Snaps hold writes by disabling
+        /// the controls.
+        fn write(&mut self, f: impl FnOnce(&str) -> String) {
             self.last_write = Instant::now();
+            self.sync();
+            let new = f(&self.text);
             if new != self.text {
                 self.write_file(new);
             }
@@ -259,9 +278,16 @@ mod app {
 
         fn write_file(&mut self, new: String) {
             let Some(path) = self.file("settings.txt") else { return };
-            let at = SystemTime::now();
+            let before = SystemTime::now();
             match std::fs::create_dir_all(self.dir.as_ref().unwrap()).and_then(|_| write_atomic(&path, &new)) {
                 Ok(()) => {
+                    // Raw is the app's to drop on close when one of its writes turned bypass on (Raw, More settings)
+                    let (was, now) = (self.bypass(), Settings::parse(&new).0.bypass == Some(true));
+                    if was != now {
+                        self.raw_by_app = now;
+                    }
+                    // the file's own stamp: NTFS's coarse clock, as serve's applied.txt (a precise now() can be later)
+                    let at = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(before);
                     self.written.push(new.clone());
                     let n = self.written.len().saturating_sub(RECENT);
                     self.written.drain(..n);
@@ -272,7 +298,7 @@ mod app {
         }
 
         fn set(&mut self, key: &str, value: &str) {
-            self.write(edit(&self.text, &[(key, value)], &[]));
+            self.write(|t| edit(t, &[(key, value)], &[]));
         }
 
         fn bypass(&self) -> bool {
@@ -287,9 +313,7 @@ mod app {
                 let mut raw = self.bypass();
                 if ui.add_enabled(self.snapping.is_none(), egui::Button::selectable(raw, "Raw")).clicked() {
                     raw = !raw;
-                    self.raw_by_app = raw;
-                    let new = if raw { edit(&self.text, &[("bypass", "true")], &[]) } else { edit(&self.text, &[], &["bypass"]) };
-                    self.write(new);
+                    self.write(|t| if raw { edit(t, &[("bypass", "true")], &[]) } else { edit(t, &[], &["bypass"]) });
                 }
                 if ui.toggle_value(&mut self.one_to_one, "1:1").changed() {
                     self.pan = Vec2::ZERO;
@@ -319,6 +343,8 @@ mod app {
                     ui.label("Snapping");
                 }
                 match &echo {
+                    // serve reads settings only while an app streams the camera
+                    Some(Echo::Waiting) if self.camera.is_none() => ui.label("Applies when the camera is on"),
                     Some(Echo::Waiting) => ui.label("Waiting for deSpudder"),
                     Some(Echo::Applied(_)) => ui.label("Applied"),
                     _ => return,
@@ -365,6 +391,7 @@ mod app {
                 (Some(_), State::Stale) => Some("No picture for 5 s. Log: %ProgramData%\\deSpudder\\logs\\vcamsrc.log"),
                 (Some(_), State::Unsupported) => Some("Unsupported format. Pause and resume to try again."),
                 (Some(_), State::NoMf) => Some("Media Foundation did not start: no preview."),
+                (Some(_), State::NoStart) => Some("No picture after 30 s; still waiting. Log: %ProgramData%\\deSpudder\\logs\\vcamsrc.log"),
                 (Some(_), State::Live) if !self.picture => Some("Starting the webcam. This takes about 15 s."),
                 (Some(_), State::Live) => None,
             };
@@ -400,10 +427,16 @@ mod app {
             ui.horizontal_wrapped(|ui| {
                 for (name, path) in self.presets.clone() {
                     if ui.button(&name).on_hover_text(path.display().to_string()).clicked() {
-                        // as `vcamctl preset`: the preset's text with its name as the title card
+                        // as `vcamctl preset`: the preset's text with its name as the title card; Raw stays as it is
+                        // (only the Raw toggle changes bypass)
+                        self.sync();
+                        let mut kv = vec![("label", name.as_str())];
+                        if self.bypass() {
+                            kv.push(("bypass", "true"));
+                        }
                         match std::fs::read_to_string(&path) {
                             // written even when unchanged, so a repeat click shows the title card again
-                            Ok(t) => self.write_file(set_keys(&t, &[("label", &name)])),
+                            Ok(t) => self.write_file(set_keys(&t, &kv)),
                             Err(e) => self.problem = Some(format!("{}: {e}", path.display())),
                         }
                     }
@@ -448,7 +481,7 @@ mod app {
                         let r = ui.button("Reset").on_hover_text(format!("Back to the default, {}", c.default));
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Reset {}", c.key)));
                         if r.clicked() {
-                            self.write(edit(&self.text, &[], &[c.key]));
+                            self.write(|t| edit(t, &[], &[c.key]));
                         }
                     }
                 });
@@ -521,9 +554,10 @@ mod app {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.entry).hint_text("key = value").desired_width(220.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Apply").clicked() || enter {
+                    self.sync();
                     let r = check_entry(&self.text, &self.entry);
                     if let Ok(t) = &r {
-                        self.write(t.clone());
+                        self.write(|_| t.clone());
                         self.entry.clear();
                     }
                     self.entry_msg = Some(r.map(|_| "Written".into()));
@@ -664,12 +698,16 @@ mod app {
 
         fn on_exit(&mut self) {
             self.camera = None;
-            // the Raw switch goes off on close only if this run turned it on
-            if self.raw_by_app {
-                self.reload();
-                if self.bypass() {
-                    self.write(edit(&self.text, &[], &["bypass"]));
-                }
+            // a pending snap nobody will wait for: serve must not take it in a later call
+            if self.snapping.is_some()
+                && let Some(p) = self.file("snap-request.txt")
+            {
+                let _ = std::fs::remove_file(p);
+            }
+            // the Raw switch goes off on close only if this run turned it on (sync clears that after an outside edit)
+            self.sync();
+            if self.raw_by_app && self.bypass() {
+                self.write(|t| edit(t, &[], &["bypass"]));
             }
         }
     }

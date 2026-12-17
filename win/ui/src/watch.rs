@@ -16,7 +16,8 @@ pub fn spawn(dir: PathBuf, changed: Arc<AtomicBool>, failed: Arc<AtomicBool>, ct
             // a fresh install has no folder yet: watch its parent until it appears
             let here = dir.is_dir();
             let path = if here { Some(dir.as_path()) } else { dir.parent() };
-            let filter = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+            // in the parent (%APPDATA%) only folder creation matters: other apps' writes there must not wake the UI
+            let filter = if here { FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME } else { FILE_NOTIFY_CHANGE_DIR_NAME };
             let h = path.and_then(|p| unsafe { FindFirstChangeNotificationW(&HSTRING::from(p.as_os_str()), false, filter) }.ok());
             let Some(h) = h else {
                 failed.store(true, Ordering::Release);

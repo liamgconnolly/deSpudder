@@ -288,6 +288,18 @@ mod tests {
     }
 
     #[test]
+    fn echo_is_judged_by_the_written_files_own_stamp() {
+        // NTFS stamps files with a coarse clock: serve's echo in the same tick as the app's write can read 10 ms
+        // before a precise now() taken at the write, so `at` must be settings.txt's own mtime (main.rs write_file)
+        let file_stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let precise = file_stamp + Duration::from_millis(10);
+        let w = vec!["tonemap = 0.4\n".to_string()];
+        let e = render_applied(&w[0], &[]);
+        assert_eq!(echo(&w, precise, Some((&e, file_stamp))), Echo::Waiting);
+        assert_eq!(echo(&w, file_stamp, Some((&e, file_stamp))), Echo::Applied(vec![]));
+    }
+
+    #[test]
     fn echo_of_an_older_write_while_dragging_is_waiting() {
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let w = vec!["tonemap = 0.3\n".to_string(), "tonemap = 0.35\n".to_string()];
