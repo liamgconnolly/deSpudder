@@ -27,6 +27,10 @@ windows = { version = "0.101", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# the logo as deSpudder.exe's icon (Explorer, Start menu, taskbar)
+winresource = "0.1"
+
 [dev-dependencies]
 # the version wgpu 30 uses: the preview's WGSL is parsed and validated in a test, not first on the laptop
 naga = { version = "30.0.2", features = ["wgsl-in"] }
