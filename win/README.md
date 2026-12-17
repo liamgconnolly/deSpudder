@@ -529,7 +529,7 @@ largest on dull colours and mostly spares skin hues; the S-curve raises face gra
 0.44 x contrast), `contrast_local = 0.3` (0..1, default 0: the S-curve on the tone map's edge-aware base luma instead,
 in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
 `tonemap = 0`), `dim_sat = 0.2` (0..0.5, default 0: extra chroma in a dim scene, x1.2 at 0.2 in the dark,
-fading out with `tone_auto`'s light weight in a lit scene, skin hues mostly spared), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+fading out over `tone_auto`'s band (0.6..0.9 when off) in a lit scene, skin hues mostly spared), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
 `dn_gain = true` (default true: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
 `tone_auto = 0.6,0.9` (default; `off` turns it off: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95

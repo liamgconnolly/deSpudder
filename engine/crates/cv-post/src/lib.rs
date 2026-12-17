@@ -150,7 +150,7 @@ pub struct NetMix {
 /// pass only); `contrast`, a filmic S on the sRGB luma about mid-grey; `vibrance`, a chroma boost that is largest on
 /// dull colours and mostly spares skin hues; `local`, a bounded S in stops on the tone map's edge-aware base luma
 /// (`LocalTone`), so detail and grain keep slope 1 (runs the tone map's passes even at `tonemap` 0); `dim_sat`, extra
-/// chroma in a dim scene (times the light weight of `PostChain::set_light_auto`: all of it in the dark, none in a lit
+/// chroma in a dim scene (times the light weight over `set_light_auto`'s band, 0.6..0.9 when unset: all in the dark, none in a lit
 /// scene), skin hues mostly spared.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ColourStep {
@@ -509,7 +509,8 @@ impl PostChain {
         }
         self.light_w = light_weight(self.light_auto, p.scene_p95);
         self.face_fade = face_fade(p.scene_p95) * self.light_w;
-        self.facetone.set_dim(self.light_w as f32);
+        // the boost needs a dim scene whether or not the light fixes fade: tone_auto's usual band when it is off
+        self.facetone.set_dim(light_weight(Some(self.light_auto.unwrap_or((0.6, 0.9))), p.scene_p95) as f32);
         Ok((plan, masks, p.faces.map(|f| f.filter(|f| f.ramp >= 1.0))))
     }
 
