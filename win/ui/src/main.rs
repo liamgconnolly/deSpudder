@@ -20,6 +20,12 @@ fn main() -> eframe::Result {
     use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
     // a crash report then carries no heap (no frame in it); stacks may still go
     let _ = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+    // a GUI program has no console: a panic's message goes to ui.log, so an unexpected close can be told from a normal one
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        log_line(&format!("panic: {i}"));
+        default_hook(i);
+    }));
     // one copy: two would be two preview clients and two writers of settings.txt
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
@@ -60,11 +66,22 @@ fn main() -> eframe::Result {
 }
 
 #[cfg(windows)]
+/// Appends one line (time, then `text`) to %LOCALAPPDATA%\deSpudder\ui.log; text only, never a picture.
+fn log_line(text: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("deSpudder")) else { return };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ui.log")))
+        .and_then(|mut f| writeln!(f, "{t} {text}"));
+}
+
+#[cfg(windows)]
 mod app {
     use crate::camera::{Camera, State};
     use crate::{preview, watch};
     use clearvideo::settings::Settings;
-    use clearvideo::snap::{set_keys, snap_request, write_atomic};
+    use clearvideo::snap::{set_keys, snap_request_with_ref, write_atomic};
     use despudder_ui::*;
     use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle, Theme, Vec2};
     use eframe::egui_wgpu;
@@ -117,19 +134,35 @@ mod app {
         out
     }
 
-    /// A snap of the live settings (vcamctl's `snap`): the stale result removed, the request written, the result
-    /// taken once it has an `image` or `error` line, the image opened in Explorer; the request removed after 15 s.
-    fn snap(dir: &Path) -> String {
-        let Some(home) = std::env::var_os("USERPROFILE") else { return "No USERPROFILE".into() };
-        let out = ["Projects", "deSpudder", "recordings", "private", "snaps"].iter().fold(PathBuf::from(home), |p, c| p.join(c));
+    /// `%USERPROFILE%\Projects\deSpudder\recordings\<parts>`.
+    fn recordings(parts: &[&str]) -> Option<PathBuf> {
+        let home = std::env::var_os("USERPROFILE")?;
+        Some(["Projects", "deSpudder", "recordings"].iter().chain(parts).fold(PathBuf::from(home), |p, c| p.join(c)))
+    }
+
+    /// The stock camera's reference take (`mftool record 90 stock` on the laptop, once): serve shows its last frame.
+    fn stock_take() -> Option<PathBuf> {
+        recordings(&["stock.nv12"]).filter(|p| p.is_file())
+    }
+
+    /// A snap of the live settings (vcamctl's `snap`), with the stock take as a last panel when given: the stale
+    /// result removed, the request written, the result taken once it has an `image` or `error` line, the image
+    /// opened in Explorer; the request removed after 15 s. serve reads the take; the app reads no frame.
+    fn snap(dir: &Path, stock: Option<&Path>) -> String {
+        let Some(out) = recordings(&["private", "snaps"]) else { return "No USERPROFILE".into() };
         let (rq, rs) = (dir.join("snap-request.txt"), dir.join("snap-result.txt"));
         let _ = std::fs::remove_file(&rs);
-        if let Err(e) = write_atomic(&rq, &snap_request(&out.display().to_string(), &[("live", "live")])) {
+        let stock = stock.map(|p| p.display().to_string());
+        let req = snap_request_with_ref(&out.display().to_string(), &[("live", "live")], stock.as_deref().map(|p| ("stock", p)));
+        if let Err(e) = write_atomic(&rq, &req) {
             return format!("Snap: {}: {e}", rq.display());
         }
         let t = Instant::now();
         loop {
-            for l in std::fs::read_to_string(&rs).unwrap_or_default().lines() {
+            let text = std::fs::read_to_string(&rs).unwrap_or_default();
+            // serve's reason when the stock panel could not be shown (a missing or odd-sized take)
+            let stock_note: String = text.lines().filter_map(|l| l.strip_prefix("numbers\tstock\t")).map(|n| format!("; stock {n}")).collect();
+            for l in text.lines() {
                 match l.splitn(2, '\t').collect::<Vec<_>>()[..] {
                     ["error", e] => return format!("Snap failed in deSpudder: {e}"),
                     ["image", p] => {
@@ -138,7 +171,7 @@ mod app {
                         if pic && Path::new(p).is_file() {
                             let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
                         }
-                        return format!("Snap saved: {p}");
+                        return format!("Snap saved: {p}{stock_note}");
                     }
                     _ => {}
                 }
@@ -150,6 +183,8 @@ mod app {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    const BUSY: &str = "settings.txt is busy (another program has it open): try again";
 
     pub struct App {
         dir: Option<PathBuf>,
@@ -187,6 +222,10 @@ mod app {
         /// SetWindowDisplayAffinity is in force as asked (false: say so in the toolbar).
         affinity_ok: bool,
         focused: bool,
+        /// Refused reads of settings.txt in a row since the last good one.
+        busy_tries: u32,
+        /// The stock reference take, when it exists (looked for at start and on focus, not per frame).
+        stock: Option<PathBuf>,
         /// Red text for this theme.
         err: Color32,
         snapping: Option<Arc<Mutex<Option<String>>>>,
@@ -242,6 +281,8 @@ mod app {
                 allow_capture: false,
                 affinity_ok,
                 focused: true,
+                busy_tries: 0,
+                stock: stock_take(),
                 err: rgb(DARK.error),
                 snapping: None,
                 snap_msg: None,
@@ -253,15 +294,23 @@ mod app {
         }
 
         /// Reads the files again after the folder changed; an outside edit reloads the controls and is checked.
-        fn reload(&mut self) {
-            self.sync();
+        /// False when settings.txt could not be read just now (see `sync`).
+        fn reload(&mut self) -> bool {
             self.applied = self.file("applied.txt").and_then(|p| read_stamped(&p));
+            self.sync()
         }
 
         /// settings.txt read again: an outside edit reloads the controls and is checked; one that changes bypass
         /// makes Raw no longer the app's to drop on close.
-        fn sync(&mut self) {
-            let text = self.file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        /// False when the read was refused.
+        fn sync(&mut self) -> bool {
+            // a read refused for a moment (a rename in flight, antivirus) is not an empty file: keep what we have, and
+            // the caller neither edits the stale text nor forgets to read again
+            let text = match self.file("settings.txt").map(std::fs::read_to_string) {
+                Some(Ok(t)) => t,
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return false,
+                _ => String::new(),
+            };
             if text != self.text {
                 if self.written.last() != Some(&text) {
                     let (s, warn) = Settings::parse(&text);
@@ -273,6 +322,7 @@ mod app {
                 }
                 self.text = text;
             }
+            true
         }
 
         /// Writes settings.txt whole when the edit `f` (applied to the file as it is now, so an outside write that
@@ -280,7 +330,11 @@ mod app {
         /// the controls.
         fn write(&mut self, f: impl FnOnce(&str) -> String) {
             self.last_write = Instant::now();
-            self.sync();
+            if !self.sync() {
+                // an edit of stale text would drop another writer's change
+                self.problem = Some(BUSY.into());
+                return;
+            }
             let new = f(&self.text);
             if new != self.text {
                 self.write_file(new);
@@ -322,21 +376,36 @@ mod app {
             ui.horizontal(|ui| {
                 ui.toggle_value(&mut self.paused, "Pause").on_hover_text("Stops the preview; the webcam and engine go off when no other app streams");
                 let mut raw = self.bypass();
-                if ui.add_enabled(self.snapping.is_none(), egui::Button::selectable(raw, "Raw")).clicked() {
+                if ui.add_enabled(self.snapping.is_none(), egui::Button::selectable(raw, "Raw")).on_hover_text("Every app sees the webcam unprocessed (bypass): use it to compare against deSpudder's picture").clicked() {
                     raw = !raw;
                     self.write(|t| if raw { edit(t, &[("bypass", "true")], &[]) } else { edit(t, &[], &["bypass"]) });
                 }
-                if ui.toggle_value(&mut self.one_to_one, "1:1").changed() {
+                if ui.toggle_value(&mut self.one_to_one, "1:1").on_hover_text("Shows the picture pixel for pixel, unscaled; drag to pan").changed() {
                     self.pan = Vec2::ZERO;
                 }
                 // serve snaps only while an app streams the camera: Snap needs a live picture
                 let live = self.camera.is_some() && self.state == State::Live && self.picture;
-                let snap_b = ui.add_enabled(self.snapping.is_none() && self.dir.is_some() && live, egui::Button::new("Snap"));
-                if snap_b.on_disabled_hover_text("Snap needs a live picture").clicked() {
+                let can = self.snapping.is_none() && self.dir.is_some() && live;
+                let snap_b = ui.add_enabled(can, egui::Button::new("Snap"));
+                let mut go = snap_b
+                    .on_hover_text("Asks deSpudder to save one picture to your private snaps folder and opens it")
+                    .on_disabled_hover_text("Snap needs a live picture")
+                    .clicked()
+                    .then_some(None);
+                let stock_b = ui.add_enabled(can && self.stock.is_some(), egui::Button::new("Compare with stock"));
+                let why = if self.stock.is_none() { "No stock reference yet: Device testing records it once" } else { "Snap needs a live picture" };
+                if stock_b
+                    .on_hover_text("Saves one picture: the webcam, your current settings and the stock camera (Realtek on, Windows defaults; recorded once, so the light may differ)")
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    go = Some(self.stock.clone());
+                }
+                if let Some(stock) = go {
                     let (out, dir, ctx) = (Arc::new(Mutex::new(None)), self.dir.clone().unwrap(), ui.ctx().clone());
                     self.snapping = Some(out.clone());
                     std::thread::spawn(move || {
-                        let msg = snap(&dir);
+                        let msg = snap(&dir, stock.as_deref());
                         *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
                         ctx.request_repaint();
                     });
@@ -437,7 +506,7 @@ mod app {
         fn presets_ui(&mut self, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (name, path) in self.presets.clone() {
-                    if ui.button(&name).on_hover_text(path.display().to_string()).clicked() {
+                    if ui.button(&name).on_hover_text(format!("Applies this preset (shows its name on the picture once)\n{}", path.display())).clicked() {
                         // as `vcamctl preset`: the preset's text with its name as the title card; Raw stays as it is
                         // (only the Raw toggle changes bypass)
                         self.sync();
@@ -486,7 +555,7 @@ mod app {
         fn control_ui(&mut self, ui: &mut egui::Ui, c: &Control) {
             let set = value_of(&self.text, c.key);
             let label = ui.horizontal(|ui| {
-                let l = ui.label(c.key);
+                let l = ui.label(c.key).on_hover_text(c.help);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if set.is_some() {
                         let r = ui.button("Reset").on_hover_text(format!("Back to the default, {}", c.default));
@@ -519,7 +588,7 @@ mod app {
                         let x = egui::lerp(r.rect.left() + hr..=r.rect.right() - hr, ((d - a) / (b - a)) as f32);
                         ui.painter().vline(x, r.rect.center().y + 5.0..=r.rect.bottom() + 2.0, Stroke::new(1.5, ui.visuals().weak_text_color()));
                         let t = ui.add(egui::DragValue::new(&mut v).range(a..=b).speed((b - a) / 200.0).max_decimals(3)).labelled_by(label);
-                        let r = r | t;
+                        let r = (r | t).on_hover_text(c.help);
                         if r.dragged() {
                             if r.changed() {
                                 self.drag = Some((c.key, v));
@@ -539,7 +608,7 @@ mod app {
                 }
                 Kind::Toggle => {
                     let mut on = set.as_deref().and_then(|s| s.parse().ok()).unwrap_or(c.default == "true");
-                    let r = ui.checkbox(&mut on, "On");
+                    let r = ui.checkbox(&mut on, "On").on_hover_text(c.help);
                     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, format!("{} On", c.key)));
                     if r.changed() {
                         self.set(c.key, &on.to_string());
@@ -549,7 +618,7 @@ mod app {
                     let cur = set.unwrap_or(c.default.clone());
                     ui.horizontal(|ui| {
                         for o in options {
-                            let r = ui.selectable_label(cur == *o, *o);
+                            let r = ui.selectable_label(cur == *o, *o).on_hover_text(c.help);
                             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), cur == *o, format!("{} {o}", c.key)));
                             if r.clicked() && cur != *o {
                                 self.set(c.key, o);
@@ -646,12 +715,23 @@ mod app {
     impl eframe::App for App {
         fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
             if self.changed.swap(false, Ordering::AcqRel) {
-                self.reload();
+                if self.reload() {
+                    self.busy_tries = 0;
+                } else if self.busy_tries < 10 {
+                    // a bounded retry (at most 10 x 250 ms), not a standing timer
+                    self.busy_tries += 1;
+                    self.changed.store(true, Ordering::Release);
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.problem = Some(BUSY.into());
+                    self.changed.store(true, Ordering::Release);
+                }
             }
             // the presets folder is not watched: list it again when the window gets focus
             let focused = ctx.input(|i| i.viewport().focused) != Some(false);
             if focused && !self.focused {
                 self.presets = presets();
+                self.stock = stock_take();
             }
             self.focused = focused;
             if std::mem::take(&mut self.painted) {
@@ -708,6 +788,7 @@ mod app {
         }
 
         fn on_exit(&mut self) {
+            crate::log_line("exit: window closed");
             self.camera = None;
             // a pending snap nobody will wait for: serve must not take it in a later call
             if self.snapping.is_some()
