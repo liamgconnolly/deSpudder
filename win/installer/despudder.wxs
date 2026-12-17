@@ -52,17 +52,17 @@
       <!-- vcam.ps1's ACLs as protected SDDL: the data folder Administrators (BA) and SYSTEM (SY) only (ProgramData would
            let any user create files in it); logs also LocalService (LS, runs Frame Server) modify and Users (BU) read;
            models also Users read (vcamctl runs as the signed-in user). 0x1301bf = icacls M, 0x1200a9 = icacls RX. -->
-      <Component Directory="DATAFOLDER" Guid="{9040C1BD-7319-4B85-91C2-FA4E4C5CAB6F}">
+      <Component Id="DataFolder" Directory="DATAFOLDER" Guid="{9040C1BD-7319-4B85-91C2-FA4E4C5CAB6F}">
         <CreateFolder>
           <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)" />
         </CreateFolder>
       </Component>
-      <Component Directory="LOGSFOLDER" Guid="{6BB5B1DA-DC0E-4410-8AC4-4A24A757D5C1}">
+      <Component Id="LogsFolder" Directory="LOGSFOLDER" Guid="{6BB5B1DA-DC0E-4410-8AC4-4A24A757D5C1}">
         <CreateFolder>
           <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;LS)(A;OICI;0x1200a9;;;BU)" />
         </CreateFolder>
       </Component>
-      <Component Directory="MODELSFOLDER" Guid="{5A3628A0-08E9-40BF-97FC-CA36C66ACCF0}">
+      <Component Id="ModelsFolder" Directory="MODELSFOLDER" Guid="{5A3628A0-08E9-40BF-97FC-CA36C66ACCF0}">
         <CreateFolder>
           <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)" />
         </CreateFolder>
