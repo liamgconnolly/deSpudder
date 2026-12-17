@@ -58,6 +58,9 @@ pub struct Settings {
     /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
     /// three, three times the stage-1 work.
     pub dn_causal: Option<bool>,
+    /// The denoiser's net: "fastdvdnet" (the default) or "laver" (LaverNet: causal, no noise input, so `dn_sigma` and
+    /// `dn_auto`'s strength do not reach it; `dn_auto`'s idle, `dn_face` and `dn_reset` do).
+    pub dn_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
     pub net_level: Option<bool>,
     /// How much of the camera's colour the colour net's output keeps (`NetMix::chroma`, 0..1; default 1, B-w7).
@@ -273,6 +276,10 @@ impl Settings {
                     "true" | "false" if k == "dn_early" => s.dn_early = Some(v == "true"),
                     "true" | "false" => s.dn_gain = Some(v == "true"),
                     _ => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
+                },
+                "dn_model" => match v {
+                    "fastdvdnet" | "laver" => s.dn_model = Some(v.to_string()),
+                    _ => warn.push(format!("line {}: dn_model takes fastdvdnet or laver, got {v}", n + 1)),
                 },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),

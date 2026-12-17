@@ -1251,12 +1251,16 @@ mod win {
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
                 eprintln!("settings: bypass {}, light auto {:?}", self.bypass, s.tone_auto);
+                let laver = s.dn_model.as_deref() == Some("laver");
                 match s.dn_device() {
                     None => self.dn = None,
-                    Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
+                    Some(d)
+                        if self.dn.as_ref().is_some_and(|(o, l)| {
+                            *o == d && l.laver == laver && (laver || l.causal == (s.dn_causal == Some(true)))
+                        }) => {}
                     Some(d) => {
                         self.dn = None; // one net open at a time
-                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true))
+                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true), laver)
                             .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
                             .ok()
                             .map(|l| (d, l));
@@ -1267,7 +1271,7 @@ mod win {
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
+                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
                 }
                 self.dn_gain = s.dn_gain != Some(false);
                 self.dn_early = s.dn_early == Some(true);

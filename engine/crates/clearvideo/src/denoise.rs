@@ -32,6 +32,8 @@ type NetOut = Result<(Option<(Vec<f32>, Vec<f32>)>, [f32; 3])>;
 pub struct LowBand {
     /// No lookahead: the frames are delayed by one, not three.
     pub causal: bool,
+    /// The net is LaverNet (`dn_model = laver`; always causal), not FastDVDnet.
+    pub laver: bool,
     /// The net runs on its own thread, one frame behind: (low band, noise map, restart first) in, its answer out.
     tx: mpsc::SyncSender<(Vec<f32>, Vec<f32>, bool)>,
     rx: mpsc::Receiver<NetOut>,
@@ -78,16 +80,18 @@ pub struct LowBand {
 }
 
 impl LowBand {
-    /// `causal`: no lookahead (`VideoDenoiser::causal`), one frame of delay instead of three.
-    pub fn open(models_dir: &Path, device: &str, causal: bool) -> Result<LowBand> {
+    /// `causal`: no lookahead (`VideoDenoiser::causal`), one frame of delay instead of three. `laver`: LaverNet, which is
+    /// causal anyway.
+    pub fn open(models_dir: &Path, device: &str, causal: bool, laver: bool) -> Result<LowBand> {
+        let causal = causal || laver;
         let (tx, wrx) = mpsc::sync_channel::<(Vec<f32>, Vec<f32>, bool)>(1);
         let (wtx, rx) = mpsc::sync_channel::<NetOut>(1);
         let (dir, device) = (models_dir.to_path_buf(), device.to_string());
         // opened on its thread, so the OpenVINO objects never cross threads
         std::thread::Builder::new().name("dn-net".into()).spawn(move || {
-            let mut net = match VideoDenoiser::open(&dir, &device) {
+            let mut net = match VideoDenoiser::open(&dir, &device, laver) {
                 Ok(mut n) => {
-                    n.causal = causal;
+                    n.causal |= causal;
                     let _ = wtx.send(Ok((None, [0.0; 3])));
                     n
                 }
@@ -108,13 +112,39 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), slot_times: VecDeque::new(), count: 0, row: [0.0; 8], low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, switches: 0, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand {
+            causal,
+            laver,
+            tx,
+            rx,
+            pending: false,
+            frames: VecDeque::new(),
+            slot_times: VecDeque::new(),
+            count: 0,
+            row: [0.0; 8],
+            low: vec![0.0; DN_LEN],
+            prev: Vec::new(),
+            reset: 3.0,
+            resets: 0,
+            hold_reset: false,
+            sigma: 6.0,
+            auto: 0.0,
+            noise: None,
+            idle: false,
+            switches: 0,
+            face: None,
+            face_w: 1.0,
+            face_gain: 1.0,
+            map: vec![0.0; DN_W * DN_H],
+            times: Vec::new(),
+            delta: vec![0.0; 3 * DN_W * LH],
+        })
     }
 
-    /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
-    pub fn open_default(device: &str, causal: bool) -> Result<LowBand> {
+    /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` (and `export_lavernet.py`) writes: `<data>/models`, beside the prepared ones.
+    pub fn open_default(device: &str, causal: bool, laver: bool) -> Result<LowBand> {
         let prepared = cv_npu::models_dir();
-        LowBand::open(prepared.parent().unwrap_or(&prepared), device, causal)
+        LowBand::open(prepared.parent().unwrap_or(&prepared), device, causal, laver)
     }
 
     /// How many frames are kept: the net's lookahead (2, causal 0), the frame it is working on, and the newest.
@@ -126,7 +156,12 @@ impl LowBand {
     /// and its correction for `Nv12In::set_delta` (None: none, pass it on as such); while the history fills, the oldest
     /// frame kept, unchanged. The net works on this frame while the caller goes on: its answer is taken at the next
     /// call (hence three frames, not two).
-    pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<(i64, Option<(&[f32], u32, u32)>)> {
+    pub fn process(
+        &mut self,
+        nv12: &mut [u8],
+        fmt: Nv12Format,
+        time: i64,
+    ) -> Result<(i64, Option<(&[f32], u32, u32)>)> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         let t0 = std::time::Instant::now();
         let mut low = std::mem::take(&mut self.low);
@@ -171,7 +206,11 @@ impl LowBand {
     /// there is one.
     fn take(&mut self) -> Result<bool> {
         let t2 = std::time::Instant::now();
-        let (done, net_ms) = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { (None, [0.0; 3]) };
+        let (done, net_ms) = if self.pending {
+            self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??
+        } else {
+            (None, [0.0; 3])
+        };
         self.pending = false;
         let t3 = std::time::Instant::now();
         let corrected = done.map(|(inp, den)| delta_rgb(&inp, &den, &mut self.delta)).is_some();
@@ -179,7 +218,13 @@ impl LowBand {
             weigh_face(&mut self.delta, DN_W * LH, face, self.face_w);
         }
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
-        self.row[1..6].copy_from_slice(&[ms(t2, t3), ms(t3, std::time::Instant::now()), net_ms[0], net_ms[1], net_ms[2]]);
+        self.row[1..6].copy_from_slice(&[
+            ms(t2, t3),
+            ms(t3, std::time::Instant::now()),
+            net_ms[0],
+            net_ms[1],
+            net_ms[2],
+        ]);
         Ok(corrected)
     }
 
@@ -188,7 +233,10 @@ impl LowBand {
     fn send(&mut self, low: &[f32], low_ms: f32) -> Result<()> {
         // a light change: the net's 5-frame window would blend across it (ghosts), so it starts again and the next
         // frames pass unfiltered while it refills
-        let restart = self.reset > 0.0 && !self.hold_reset && self.prev.len() == DN_LEN && light_change(&self.prev, low, self.reset);
+        let restart = self.reset > 0.0
+            && !self.hold_reset
+            && self.prev.len() == DN_LEN
+            && light_change(&self.prev, low, self.reset);
         self.resets += restart as u32;
         if !restart && self.prev.len() == DN_LEN {
             if let Some(n) = temporal_noise(&self.prev, low) {
@@ -212,7 +260,9 @@ impl LowBand {
             if let Some(face) = self.face.filter(|_| lift != 1.0) {
                 weigh_face(&mut self.map, DN_W * DN_H, face, lift);
             }
-            self.tx.send((low.to_vec(), self.map.clone(), restart || was_idle)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
+            self.tx
+                .send((low.to_vec(), self.map.clone(), restart || was_idle))
+                .map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
         }
         self.pending = !self.idle;
         self.row[0] = low_ms;
@@ -229,13 +279,23 @@ impl LowBand {
         }
         // the net's own times over the frames it ran (an idle frame has none)
         let med = |k: usize| {
-            let mut v: Vec<f32> = self.times.iter().filter(|t| !(3..6).contains(&k) || t[7] > 0.0).map(|t| t[k]).collect();
+            let mut v: Vec<f32> =
+                self.times.iter().filter(|t| !(3..6).contains(&k) || t[7] > 0.0).map(|t| t[k]).collect();
             let m = v.len() / 2;
             if v.is_empty() { 0.0 } else { *v.select_nth_unstable_by(m, f32::total_cmp).1 }
         };
         let line = format!(
             "dn ms (median of {}): low band {:.2}, wait for net {:.2}, correction {:.2}; net thread (frames it ran): copy in {:.2}, infer {:.2}, copy out {:.2}; restarts {}; noise {:.2}, sigma {:.2} (median, codes), idle {:.0}%, on/off switches {}",
-            self.times.len(), med(0), med(1), med(2), med(3), med(4), med(5), self.resets, med(6), med(7),
+            self.times.len(),
+            med(0),
+            med(1),
+            med(2),
+            med(3),
+            med(4),
+            med(5),
+            self.resets,
+            med(6),
+            med(7),
             100.0 * self.times.iter().filter(|t| t[7] == 0.0).count() as f32 / self.times.len() as f32,
             self.switches
         );
@@ -370,10 +430,14 @@ mod tests {
             delta_rgb(&out, &lifted, &mut d);
             assert!(d.iter().all(|&v| v.abs() < 1e-3), "{fmt:?}");
             // the left quarter lifted by 10: +10 there in every channel, the rest untouched (a median, not a mean)
-            let left: Vec<f32> = out.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 4 { 10.0 / 255.0 } else { 0.0 }).collect();
+            let left: Vec<f32> =
+                out.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 4 { 10.0 / 255.0 } else { 0.0 }).collect();
             delta_rgb(&out, &left, &mut d);
             for c in 0..3 {
-                assert!((d[c * n + 100 * DN_W + 10] - 10.0).abs() < 1e-3 && d[c * n + 100 * DN_W + 300].abs() < 1e-3, "{fmt:?} {c}");
+                assert!(
+                    (d[c * n + 100 * DN_W + 10] - 10.0).abs() < 1e-3 && d[c * n + 100 * DN_W + 300].abs() < 1e-3,
+                    "{fmt:?} {c}"
+                );
             }
         }
     }
@@ -395,7 +459,8 @@ mod tests {
         let n = temporal_noise(&a, &b).unwrap();
         assert!((n - 2.0).abs() < 0.1, "{n}");
         // a move over a third of the frame: no estimate (the last is kept)
-        let moved: Vec<f32> = b.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 3 { 0.1 } else { 0.0 }).collect();
+        let moved: Vec<f32> =
+            b.iter().enumerate().map(|(i, v)| v + if i % DN_W < DN_W / 3 { 0.1 } else { 0.0 }).collect();
         assert_eq!(temporal_noise(&a, &moved), None);
         let _ = p;
         let n = DN_W * LH;

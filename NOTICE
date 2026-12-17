@@ -42,6 +42,12 @@ FastDVDnet video denoiser (https://github.com/m-tassano/fastdvdnet), MIT License
     commit and sha256), then exports its two stages to ONNX; they run with OpenVINO on the Intel NPU as the low-band
     video denoiser (engine/crates/clearvideo/src/denoise.rs).
 
+LaverNet video restoration (https://github.com/XLearning-SCU/2026-TPAMI-LaverNet), MIT License,
+Copyright (c) 2026 XLearning Group
+  - win/export_lavernet.py restates its network (models/network_lavernet_release.py) and downloads its published
+    TUD-Common weights (pinned by commit and sha256), then exports one recurrent step to ONNX; it runs with OpenVINO
+    on the Intel NPU as the alternative low-band denoiser (dn_model = laver).
+
 Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font License 1.1
   - engine/setup/emoji_atlas.py renders four glyphs from the installed Noto Color Emoji font into reactions.atlas,
     outside the repository; no font file is bundled.

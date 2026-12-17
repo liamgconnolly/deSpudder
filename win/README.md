@@ -119,6 +119,7 @@ in `win/` (`pyproject.toml` + `uv.lock`). Keep its environment in the data folde
        uv run --project win python win\fetch_models.py
        uv run --project win python win\export_svdlut.py   # SVDLUT backbone -> $D\models\svdlut_ppr10k_b_backbone.onnx; prints its sha256
        uv run --project win python win\export_fastdvdnet.py   # DN1 K5b candidate: FastDVDnet stages -> $D\models\fastdvdnet_s{1,2}_480x272.onnx
+       uv run --project win python win\export_lavernet.py   # optional, dn_model = laver: LaverNet's recurrent step -> $D\models\lavernet_480x272.onnx
        $env:CLEARVIDEO_WEIGHTS = "$D\models\weights"; uv run --project win python bench\export_heads.py --out $D\models\prepared   # its heads -> svdlut_ppr10k_b_heads.bin (the engine reads both; the file names carry the retoucher)
 
 `export_svdlut.py` downloads the PPR10K retoucher b checkpoint (sha256-pinned, as bench/setup.sh) into
@@ -517,6 +518,9 @@ denoises the frame's 480x272 low band and the change is added back to the full f
 (its noise level in code values; with `dn_auto` the cap; default 8), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`dn_model = laver` (the denoiser's net: `fastdvdnet`, the default, or LaverNet, a recurrent net with no lookahead: the
+video lags one frame, one run a frame; it has no noise input, so `dn_sigma` and `dn_auto`'s level do not reach it, while
+`dn_auto`'s idle, `dn_face` and `dn_reset` do; needs `export_lavernet.py`'s model),
 `dn_auto = 1` (adaptive denoise, default 1; 0 = off: its noise level follows the noise measured in the low band frame to
 frame, times this, at most `dn_sigma`; under 1 code value the net stops until it passes 1.5, saving the NPU in good
 light; the `dn ms` line every 300 frames prints the measured noise, the level used and the share of frames idle),
