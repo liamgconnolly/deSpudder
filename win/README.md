@@ -528,7 +528,7 @@ keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.1` / `vibranc
 step in the fused tone pass, each 0..1, default 0 = off: auto white balance strength (grey-world over near-neutral,
 unclipped pixels, EMA'd over about a second), a filmic S-curve on the luma about mid-grey, and a chroma boost that is
 largest on dull colours and mostly spares skin hues; the S-curve raises face grain by its midtone slope, about 1 +
-0.44 x contrast), `contrast_local = 0.3` (0..1, default 0: the S-curve on the tone map's edge-aware base luma instead,
+0.44 x contrast), `contrast_local = 0.3` (0..1, default 0.15: the S-curve on the tone map's edge-aware base luma instead,
 in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
 `tonemap = 0`), `dim_sat = 0.2` (0..0.5, default 0: extra chroma in a dim scene, x1.2 at 0.2 in the dark,
 fading out over `tone_auto`'s band (0.6..0.9 when off) in a lit scene, skin hues mostly spared), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),

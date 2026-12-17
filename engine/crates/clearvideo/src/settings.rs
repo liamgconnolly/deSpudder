@@ -13,6 +13,8 @@ pub const DN_SIGMA: f32 = 8.0;
 pub const DN_AUTO: f32 = 1.0;
 pub const FACE_GAIN: f64 = 1.1;
 pub const TONE_AUTO: (f32, f32) = (0.6, 0.9);
+/// Local contrast on the tone map's base (Liam, 2026-12-17: between B-w7 and B-w7 with 0.3).
+pub const CONTRAST_LOCAL: f32 = 0.15;
 /// vcamctl's tone map strength when neither the file nor `--tonemap` sets it.
 pub const TONEMAP: f32 = 0.0;
 
@@ -67,7 +69,7 @@ pub struct Settings {
     pub wb_auto: Option<f32>,
     pub contrast: Option<f32>,
     pub vibrance: Option<f32>,
-    /// Local contrast on the tone map's base luma (`ColourStep::local`, 0..1, default 0): grain keeps slope 1.
+    /// Local contrast on the tone map's base luma (`ColourStep::local`, 0..1, default `CONTRAST_LOCAL`): grain keeps slope 1.
     pub contrast_local: Option<f32>,
     /// Extra chroma in a dim scene (`ColourStep::dim_sat`, 0..0.5, default 0): all of it in the dark, fading out over
     /// `tone_auto`'s band in a lit scene; skin hues mostly spared.
@@ -328,7 +330,7 @@ impl Settings {
         p.colour.wb_auto = s.wb_auto.unwrap_or(p.colour.wb_auto);
         p.colour.contrast = s.contrast.unwrap_or(p.colour.contrast);
         p.colour.vibrance = s.vibrance.unwrap_or(p.colour.vibrance);
-        p.colour.local = s.contrast_local.unwrap_or(p.colour.local);
+        p.colour.local = s.contrast_local.unwrap_or(CONTRAST_LOCAL);
         p.colour.dim_sat = s.dim_sat.unwrap_or(p.colour.dim_sat);
         p.face_max_gain = s.face_gain.unwrap_or(FACE_GAIN);
         p.saturation = s.saturation.unwrap_or(p.saturation);
@@ -428,5 +430,6 @@ fn settings_parse_colour_keys() {
 fn empty_settings_are_b_w7() {
     let (_, p, _) = Settings::parse("").0.look();
     assert_eq!((p.net.level, p.net.chroma, p.net.chroma_exp, p.face_max_gain), (true, 1.0, 0.5, FACE_GAIN));
+    assert_eq!(p.colour.local, CONTRAST_LOCAL);
     assert_eq!(Settings::parse("tone_auto = off").0.tone_auto, Some(None));
 }
