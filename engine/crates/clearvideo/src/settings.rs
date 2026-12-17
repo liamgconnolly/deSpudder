@@ -61,6 +61,8 @@ pub struct Settings {
     /// The denoiser's net: "fastdvdnet" (the default) or "laver" (LaverNet: causal, no noise input, so `dn_sigma` and
     /// `dn_auto`'s strength do not reach it; `dn_auto`'s idle, `dn_face` and `dn_reset` do).
     pub dn_model: Option<String>,
+    /// How much of the denoiser's correction is added back (`LowBand::mix`, 0..1; default 1): LaverNet's strength.
+    pub dn_mix: Option<f32>,
     /// The face finder: "yunet" (the default) or "blaze" (BlazeFace full range, `win/prep_blazeface.py`).
     pub face_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
@@ -286,6 +288,10 @@ impl Settings {
                 "dn_model" => match v {
                     "fastdvdnet" | "laver" => s.dn_model = Some(v.to_string()),
                     _ => warn.push(format!("line {}: dn_model takes fastdvdnet or laver, got {v}", n + 1)),
+                },
+                "dn_mix" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => s.dn_mix = Some(x),
+                    _ => warn.push(format!("line {}: dn_mix takes 0..1, got {v}", n + 1)),
                 },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),

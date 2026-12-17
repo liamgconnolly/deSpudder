@@ -1271,7 +1271,8 @@ mod win {
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
+                    l.mix = s.dn_mix.unwrap_or(1.0);
+                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, face {}, mix {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.face_w, l.mix, s.dn_gain != Some(false));
                 }
                 self.dn_gain = s.dn_gain != Some(false);
                 self.dn_early = s.dn_early == Some(true);

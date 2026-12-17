@@ -67,6 +67,8 @@ pub struct LowBand {
     /// face keeps more of its texture than the rest of the frame.
     pub face: Option<[u32; 4]>,
     pub face_w: f32,
+    /// How much of the net's correction is added back (0..1; 1: all): LaverNet's strength knob (`dn_mix`).
+    pub mix: f32,
     /// The face lift applied after the denoiser (FaceTone's gain on the face; 1: none): the noise map is raised by it
     /// over the face, so the face is denoised for the noise it ends up with, not the camera's (settings `dn_gain`).
     pub face_gain: f32,
@@ -134,6 +136,7 @@ impl LowBand {
             switches: 0,
             face: None,
             face_w: 1.0,
+            mix: 1.0,
             face_gain: 1.0,
             map: vec![0.0; DN_W * DN_H],
             times: Vec::new(),
@@ -214,6 +217,9 @@ impl LowBand {
         self.pending = false;
         let t3 = std::time::Instant::now();
         let corrected = done.map(|(inp, den)| delta_rgb(&inp, &den, &mut self.delta)).is_some();
+        if corrected && self.mix != 1.0 {
+            self.delta.iter_mut().for_each(|d| *d *= self.mix);
+        }
         if corrected && let Some(face) = self.face.filter(|_| self.face_w != 1.0) {
             weigh_face(&mut self.delta, DN_W * LH, face, self.face_w);
         }
