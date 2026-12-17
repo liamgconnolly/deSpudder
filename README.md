@@ -19,7 +19,7 @@ A better-looking webcam for Intel Core Ultra X7/X9 (Panther Lake) laptops, power
 ![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-orange)
 [![Windows tools build](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml/badge.svg)](https://github.com/liamgconnolly/deSpudder/actions/workflows/mftool.yml)
 
-[What it does](#what-it-does) · [Using it](#using-it) · [How it works](#how-it-works) ·
+[What it does](#what-it-does) · [Installing](#installing) · [Using it](#using-it) · [How it works](#how-it-works) ·
 [Principles](#principles) · [Layout](#repository-layout) · [Building](#building-and-testing) · [Roadmap](#roadmap) ·
 [Licence](#licence-and-credits)
 
@@ -49,30 +49,68 @@ It sits between the webcam and your apps. The picture is cleaned up on the lapto
 shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser can select. Nothing leaves the laptop.
 
 > [!NOTE]
-> This page describes how deSpudder is meant to work when it is finished. It is still being built: the parts exist
-> and are being joined and measured on the laptop. The [roadmap](#roadmap) shows what is done. There is no installer
-> yet. deSpudder is non-commercial personal research.
+> This page describes how deSpudder is meant to work when it is finished. It is still being built: the engine runs
+> live on the laptop and is being tuned and measured there, and the first installer is built but still being tested.
+> The [roadmap](#roadmap) shows what is done. deSpudder is non-commercial personal research.
 
 ## What it does
 
 | Feature | Runs on | What it is for |
 |---|---|---|
 | Deblock and denoise | Arc GPU | removes compression blocks and grain, guided by optical flow to limit ghosting on movement |
-| Colour and tone | NPU + GPU | a colour net (SVDLUT) predicts colour tables for each frame; the GPU applies them |
+| Video denoise | NPU + GPU | a learned video denoiser (FastDVDnet) cleans the slow, blotchy noise of a small webcam sensor on a low-resolution copy of each frame; fine detail is left as the camera saw it. It adapts to how noisy the picture is and rests when the picture is clean |
+| Colour and tone | NPU + GPU | a colour net (SVDLUT) predicts colour tables for each frame and the GPU applies them, keeping the camera's own colour so skin stays true; a light local contrast that does not raise grain |
+| Light fixes | Arc GPU | lift a dim scene and hold bright highlights, fading out by themselves in a well-lit room |
 | Face lighting | NPU + GPU | finds faces (YuNet) and gently lifts a face that is in shadow; lighting only, never retouching |
 | Sharpen | Arc GPU | restores detail after the clean-up |
 | Background blur or replace | NPU + GPU | person matting (Longpipe); off unless asked for |
 | Gesture reactions | NPU + GPU | hand landmarks (MediaPipe) trigger overlays; off unless asked for |
 | Virtual camera | Windows | publishes the result to every app as a normal camera, through Media Foundation |
 
+## Installing
+
+deSpudder installs from one Windows Installer package (MSI) plus a separate models download. Both are built by GitHub
+Actions: the MSI by the `release` workflow and the models by the `models` workflow. The models ship apart because
+the colour net's weights are licensed for non-commercial research only (see [Licence](#licence-and-credits)).
+
+1. Download the `msi` artifact of the latest `release` run and the `models` artifact of the latest `models` run, and
+   check each against the `SHA256.txt` beside it.
+2. Install the MSI (one administrator prompt). It installs the engine, the virtual camera and the OpenVINO runtime
+   into `C:\Program Files\deSpudder`, and adds a task that starts the engine when you sign in.
+3. From an administrator PowerShell, extract the models into place:
+
+   ```powershell
+   Expand-Archive models.zip "$env:ProgramData\deSpudder\models"
+   ```
+
+4. Sign out and back in (or restart). The "deSpudder" camera is then listed in every app.
+
+To uninstall, use **Settings > Apps > Installed apps** or `msiexec /x` with the MSI. This stops the engine, removes
+the camera, the task, the program folder and `C:\ProgramData\deSpudder`. Your own settings in
+`%APPDATA%\deSpudder` stay until you delete them.
+
+The installer is unsigned for now, so Windows SmartScreen will warn before it runs, and a laptop with Smart App
+Control switched on may refuse it. It needs Windows 11 and up-to-date Intel NPU and Arc graphics drivers.
+
 ## Using it
 
-1. Install deSpudder. It registers a virtual camera and starts with Windows.
-2. In your video-call app, choose the deSpudder camera instead of the built-in one.
-3. That is all. The engine only runs while an app is using the camera, so it costs nothing when the camera is off.
+1. In your video-call app, choose the deSpudder camera instead of the built-in one.
+2. That is all. The webcam and the NPU only work while an app is using the camera, so it costs almost nothing when
+   the camera is off.
 
-Settings cover the optional extras (background blur or replacement, reactions) and the strength of the clean-up,
-colour and face lighting. The defaults aim for a natural picture with nothing to tune.
+The defaults aim for a natural picture with nothing to tune. To change the look, edit
+`%APPDATA%\deSpudder\settings.txt` (one `key = value` per line). Changes apply on the next frame, with no restart
+and no camera reload. `vcamctl` (in `C:\Program Files\deSpudder`) also drives the running engine from a terminal:
+
+```powershell
+vcamctl set dim_sat=0.2          # change one or more settings live
+vcamctl preset B-w7              # apply a saved look: %APPDATA%\deSpudder\presets\B-w7.txt (examples in win/presets)
+vcamctl cycle B-w7,B-w7-dimsat   # alternate between presets, labelled in the corner, to compare by eye
+vcamctl snap --presets B-w7,C1-local   # one side-by-side picture of each, with colour and grain numbers
+```
+
+Snapshots are saved on the laptop only. Every setting, with its default, is listed in
+[win/README.md](win/README.md). Camera controls that deSpudder changes are always put back when it stops.
 
 ## How it works
 
@@ -87,7 +125,9 @@ flowchart LR
 ```
 
 1. **Capture:** the webcam delivers NV12 1080p30 through Media Foundation.
-2. **Clean (GPU):** deblocking and denoising guided by optical flow, to limit ghosting on movement.
+2. **Clean (GPU, NPU):** deblocking and denoising guided by optical flow, to limit ghosting on movement. A learned
+   video denoiser works on a low-resolution copy of each frame on the NPU and its correction is added back on the GPU.
+   It looks two frames ahead, so the picture runs a few frames behind the sound, which is fine for calls.
 3. **Nets (NPU):** YuNet finds faces; SVDLUT, a colour and tone net, predicts colour tables from a thumbnail;
    Longpipe separates the person from the background; the MediaPipe palm detector and hand landmarks read gestures.
    Running them on the NPU keeps the CPU and GPU nearly idle, which is where the power saving comes from.
@@ -95,8 +135,8 @@ flowchart LR
 5. **Output:** the frame goes into a shared D3D11 texture ring that the virtual camera's media source reads, so no
    frame is copied through the CPU on the way to the app.
 
-Frames stay on the GPU from capture to output. Nets that do not need every frame run less often, and optional
-features that are switched off cost nothing.
+Frames stay on the GPU from capture to output; the CPU copies each frame in once and does little else. Nets that do
+not need every frame run less often, and optional features that are switched off cost nothing.
 
 ## Principles
 
@@ -122,15 +162,24 @@ engine/crates/cv-npu       the five nets on OpenVINO (Intel NPU), their decoders
 engine/crates/clearvideo   pipeline orchestration (pipeline, face tracking, look, stats)
 engine/setup/emoji_atlas.py  builds the reactions atlas from Noto Color Emoji (needs fontconfig: Linux only today)
 bench/                     Python prototype of the whole pipeline: the reference
-win/                       Windows tools (mftool, ovbench, vkprobe, vcam) and Python helpers (uv project)
+win/                       Windows tools (mftool, ovbench, vkprobe, vcam: the engine program vcamctl and the virtual
+                           camera) and Python helpers (uv project)
+win/installer/             the MSI's WiX source, its sign-in task and install actions
+win/presets/               saved looks for vcamctl preset, cycle and snap
+docs/research/             research notes (auto exposure)
 plans/                     closed round plans, kept for the record
 ```
 
 ## Building and testing
 
-The Windows tools are built on GitHub Actions by `.github/workflows/mftool.yml`, which runs `cargo test --release
---locked` and `cargo build --release --locked` for `win/mftool`, `win/ovbench`, `win/vkprobe` and `win/vcam` on
-`windows-latest` and uploads one artifact per tool. To build one locally, run `cargo build --release` in its folder;
+GitHub Actions builds everything on `windows-latest`:
+
+- `mftool.yml`: tests and builds `win/mftool`, `win/ovbench`, `win/vkprobe` and `win/vcam`, one artifact per tool.
+- `engine.yml`: the engine's test binaries and the `replay` and `render` examples, so the laptop runs them without
+  Rust or `glslc`.
+- `release.yml`: the MSI (see [Installing](#installing)).
+- `models.yml`: the models zip, built from pinned, checksum-checked sources.
+ To build one locally, run `cargo build --release` in its folder;
 this needs Rust with the MSVC toolchain on Windows (`win/vcam` pins its toolchain in `rust-toolchain.toml`).
 
 The Python side is a uv project in `win/` (`pyproject.toml`, `uv.lock`, Python 3.12):
@@ -167,10 +216,15 @@ Where the build stands against the design above.
 - [x] Windows virtual camera that a test app can read
 - [x] AMD backend and Linux capture, output and packaging layers removed (tests, the reactions atlas lookup and
       `bench/` are still Linux-bound)
-- [ ] Windows engine program: webcam in, GPU stages, nets, virtual camera out
+- [x] Windows engine program: webcam in, GPU stages, nets, virtual camera out, live
+- [x] Learned video denoiser on the NPU
+- [x] Live settings, presets and side-by-side snapshots for tuning the look on the laptop
+- [x] Default look chosen by eye on the laptop
 - [ ] Whole-pipeline replay check against the Python reference, on Windows
-- [ ] Measured frame rate, added power, latency and image quality on the laptop
-- [ ] Settings and an installer
+- [ ] Added power brought down (measured; not yet low enough) and latency measured end to end
+- [ ] Installer tested on the laptop, then signed
+- [ ] Mirrored preview to match the Windows Camera app
+- [ ] A tray app for on/off and presets
 - [ ] Linux, rebuilt from scratch
 
 ## Upstream, Linux and AMD
