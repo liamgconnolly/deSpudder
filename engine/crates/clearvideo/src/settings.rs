@@ -23,6 +23,9 @@ pub const TONEMAP: f32 = 0.0;
 pub const TONE_MID: bool = true;
 /// FastDVDnet's history restart threshold (`dn_reset`), in code values of frame mean.
 pub const DN_RESET: f32 = 3.0;
+/// The denoiser's least noise level in a dark frame (`dn_floor`, code values; `LowBand::floor`): the measured
+/// frame-to-frame noise of the low band falls in the dark, where the slow blotch is worst (Results, 2026-12-17).
+pub const DN_FLOOR: f32 = 4.0;
 /// The colour net's kept camera colour and its chroma exponent (`net_chroma`, `net_chroma_exp`; B-w7).
 pub const NET_CHROMA: f32 = 1.0;
 pub const NET_CHROMA_EXP: f32 = 0.5;
@@ -72,6 +75,8 @@ pub struct Settings {
     pub dn_model: Option<String>,
     /// How much of the denoiser's correction is added back (`LowBand::mix`, 0..1; default 1): LaverNet's strength.
     pub dn_mix: Option<f32>,
+    /// The denoiser's least noise level in a dark frame (`LowBand::floor`, code values 0..30; default `DN_FLOOR`).
+    pub dn_floor: Option<f32>,
     /// The face finder: "yunet" (the default) or "blaze" (BlazeFace full range, `win/prep_blazeface.py`).
     pub face_model: Option<String>,
     /// The colour net keeps the frame's brightness (`NetMix::level`; default true, B-w7).
@@ -301,6 +306,10 @@ impl Settings {
                 "dn_mix" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=1.0).contains(&x) => s.dn_mix = Some(x),
                     _ => warn.push(format!("line {}: dn_mix takes 0..1, got {v}", n + 1)),
+                },
+                "dn_floor" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=30.0).contains(&x) => s.dn_floor = Some(x),
+                    _ => warn.push(format!("line {}: dn_floor takes 0..30, got {v}", n + 1)),
                 },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),

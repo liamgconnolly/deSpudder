@@ -521,7 +521,7 @@ many code values between frames, a light change, so it doesn't blend across it; 
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
 `dn_model = laver` (the denoiser's net: `fastdvdnet`, the default, or LaverNet, a recurrent net with no lookahead: the
 video lags one frame, one run a frame; it has no noise input, so `dn_sigma` and `dn_auto`'s level do not reach it, while
-`dn_auto`'s idle, `dn_face` and `dn_reset` do; needs `export_lavernet.py`'s model), `dn_mix = 0.6` (how much of the denoiser's correction is added back, 0..1,
+`dn_auto`'s idle, `dn_face` and `dn_reset` do; needs `export_lavernet.py`'s model), `dn_floor = 4` (the least noise level the denoiser assumes in a dark frame, code values, full below a low-band green mean of 0.15 and none above 0.30; 0: off; the measured noise falls in the dark), `dn_mix = 0.6` (how much of the denoiser's correction is added back, 0..1,
 default 1: LaverNet's strength knob; works for FastDVDnet too),
 `face_model = blaze` (the face finder: `yunet`, the default, or MediaPipe's BlazeFace full range on the same 640x360
 luma; needs `prep_blazeface.py`'s model before the engine starts; the `faces:` line every 300 frames counts detections

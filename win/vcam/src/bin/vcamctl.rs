@@ -1166,6 +1166,8 @@ mod win {
         /// `bypass = true`: the webcam through the NV12 passes only (made at the first use).
         raw: Option<clearvideo::pipeline::Pipeline>,
         bypass: bool,
+        /// The last frame saw an NPU outage.
+        npu_was_down: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// A new denoiser compiling on its thread after a switch; `dn` keeps running until it is ready.
@@ -1238,6 +1240,7 @@ mod win {
                 card_s: CARD_S,
                 raw: None,
                 bypass: false,
+                npu_was_down: false,
                 dn: None,
                 dn_next: None,
                 dn_gain: false,
@@ -1307,7 +1310,8 @@ mod win {
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
                     l.face_w = s.dn_face.unwrap_or(1.0);
                     l.mix = s.dn_mix.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, face {}, mix {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.face_w, l.mix, s.dn_gain != Some(false));
+                    l.floor = s.dn_floor.unwrap_or(clearvideo::settings::DN_FLOOR);
+                    eprintln!("settings: denoiser on {d}{}, sigma {}, reset {}, causal {}, auto {}, floor {}, face {}, mix {}, gain {}", if l.laver { " (LaverNet)" } else { "" }, l.sigma, l.reset, l.causal, l.auto, l.floor, l.face_w, l.mix, s.dn_gain != Some(false));
                 }
                 self.dn_gain = s.dn_gain != Some(false);
                 self.dn_early = s.dn_early == Some(true);
@@ -1389,6 +1393,11 @@ mod win {
                 if let Some(r) = l.report() {
                     eprintln!("engine: {r}");
                 }
+                if let Some(w) = l.window() {
+                    let e = CAM_EXPOSURE_NOW.load(Ordering::Relaxed);
+                    let e = if e == CAM_NONE { "?".to_string() } else { e.to_string() };
+                    eprintln!("engine: {w}, camera exposure {e} (log2 s; gain not readable)");
+                }
                 l.face = face;
                 l.face_gain = if self.dn_gain { self.pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
                 // an AE step's jump reaches the denoiser (undelayed frames) while the step is still pending
@@ -1454,7 +1463,22 @@ mod win {
                 CAM_EXPOSURE.store(e, Ordering::Relaxed);
             }
             let (wseq, slot) = next_slot(o);
-            if self.bypass {
+            // An NPU outage: the frames pass through (no frozen tables) while the nets reopen off the frame path, and
+            // the denoiser is dropped so no OpenVINO handle on the lost device stays; it reopens with the settings.
+            let npu_down = self.pipe.npu_down();
+            if npu_down {
+                if !self.npu_was_down {
+                    eprintln!("engine: NPU outage: passing the webcam through until the nets are back");
+                    (self.dn, self.dn_next) = (None, None);
+                }
+                if self.pipe.poll_npu() {
+                    eprintln!("engine: NPU back: enhancing again (outages, reopens: {:?})", self.pipe.npu_counts());
+                    self.watch.force();
+                }
+            }
+            self.npu_was_down = npu_down;
+            let pass = self.bypass || self.pipe.npu_down();
+            if pass {
                 if self.raw.is_none() {
                     self.raw = Some(clearvideo::pipeline::Pipeline::new(&self.gpu, false)?);
                 }
@@ -1469,7 +1493,7 @@ mod win {
                     }
                 };
                 let mid: Option<&mut dyn FnMut(&[f32])> = (self.dn_early && out_slot.is_some()).then_some(&mut send);
-                let pipe = if self.bypass { self.raw.as_mut().unwrap() } else { &mut self.pipe };
+                let pipe = if pass { self.raw.as_mut().unwrap() } else { &mut self.pipe };
                 pipe.process_nv12_mid(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot], mid)?;
             }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
@@ -1963,6 +1987,10 @@ mod win {
                         }
                     }
                     got += 1;
+                    // the camera's exposure as it is now (auto moves it), for the engine's once-a-second dn line
+                    if got % 30 == 0 {
+                        CAM_EXPOSURE_NOW.store(cam.get(CAMERA, CameraControl_Exposure.0).map_or(CAM_NONE, |(v, _)| v), Ordering::Relaxed);
+                    }
                     let _ = SetEvent(evt);
                 }
                 Ok(got)

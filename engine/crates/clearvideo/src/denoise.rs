@@ -62,6 +62,11 @@ pub struct LowBand {
     /// (no correction, no NPU work) until it climbs back over 1.5.
     pub auto: f32,
     noise: Option<f32>,
+    /// The least sigma in a dark frame (code values; 0: off): it reaches full strength as the low band's green mean
+    /// falls from `DARK_FROM` to `DARK_FULL` (`dn_floor`).
+    pub floor: f32,
+    /// This window's per-frame (green mean, green p95, dark weight, sigma used, idle) of the low band, for `window`.
+    win: Vec<[f32; 5]>,
     idle: bool,
     /// Idle on/off changes since the last report.
     switches: u32,
@@ -136,6 +141,8 @@ impl LowBand {
             sigma: 6.0,
             auto: 0.0,
             noise: None,
+            floor: 0.0,
+            win: Vec::new(),
             idle: false,
             switches: 0,
             face: None,
@@ -280,8 +287,10 @@ impl LowBand {
         }
         self.prev.clear();
         self.prev.extend_from_slice(low);
+        let (mean, p95) = green_level(low);
+        let dark = ((DARK_FROM - mean) / (DARK_FROM - DARK_FULL)).clamp(0.0, 1.0);
         let sigma = match self.noise {
-            Some(n) if self.auto > 0.0 => (self.auto * n).min(self.sigma),
+            Some(n) if self.auto > 0.0 => (self.auto * n).max(dark * self.floor).min(self.sigma),
             _ => self.sigma,
         };
         let lift = if self.face.is_some() { self.face_gain.max(1.0) } else { 1.0 };
@@ -304,8 +313,31 @@ impl LowBand {
         self.row[0] = low_ms;
         self.row[6] = self.noise.unwrap_or(0.0);
         self.row[7] = if self.idle || self.opening { 0.0 } else { sigma };
+        self.win.push([mean, p95, dark, self.row[7], self.idle as u8 as f32]);
         self.times.push(self.row);
         Ok(())
+    }
+
+    /// Every 30 frames (about a second), a line of the noise gate's inputs: the measured noise (smoothed), the low
+    /// band's green mean and p95 (0..1), the dark weight of `floor`, the mean sigma used and the idle share. None
+    /// between.
+    pub fn window(&mut self) -> Option<String> {
+        if self.win.len() < 30 {
+            return None;
+        }
+        let n = self.win.len() as f32;
+        let avg = |k: usize| self.win.iter().map(|r| r[k]).sum::<f32>() / n;
+        let line = format!(
+            "dn window: noise {:.2}, mean {:.3}, p95 {:.3}, dark {:.2}, sigma {:.2}, idle {:.0}%",
+            self.noise.unwrap_or(0.0),
+            avg(0),
+            avg(1),
+            avg(2),
+            avg(3),
+            100.0 * avg(4)
+        );
+        self.win.clear();
+        Some(line)
     }
 
     /// Every 300 frames, a line of median wall times (ms) for the denoiser's steps; None between.
@@ -321,7 +353,7 @@ impl LowBand {
             if v.is_empty() { 0.0 } else { *v.select_nth_unstable_by(m, f32::total_cmp).1 }
         };
         let line = format!(
-            "dn ms (median of {}): low band {:.2}, wait for net {:.2}, correction {:.2}; net thread (frames it ran): copy in {:.2}, infer {:.2}, copy out {:.2}; restarts {}; noise {:.2}, sigma {:.2} (median, codes), idle {:.0}%, on/off switches {}",
+            "dn ms (median of {}): low band {:.2}, wait for net {:.2}, correction {:.2}; net thread (frames it ran): copy in {:.2}, infer {:.2}, copy out {:.2}; restarts (light changes) {}; noise {:.2}, sigma {:.2} (median, codes), idle {:.0}%, on/off switches {}",
             self.times.len(),
             med(0),
             med(1),
@@ -356,13 +388,27 @@ fn light_change(a: &[f32], b: &[f32], codes: f32) -> bool {
 /// The frame-to-frame noise SD of a low band, in code values: the lower quartile of green's absolute change between
 /// two frames (every 5th value) over 0.3186 sqrt 2, a Gaussian's. None when the frame moved: motion adds large changes,
 /// so the median runs more than 2.3 times the quartile (2.12 for noise alone), and the last estimate is kept.
+/// The dark weight's ramp: none at a low-band green mean of `DARK_FROM` and above, full at `DARK_FULL` and below.
+const DARK_FROM: f32 = 0.30;
+const DARK_FULL: f32 = 0.15;
+
+/// The low band's green plane: (mean, p95), from every 5th value.
+fn green_level(low: &[f32]) -> (f32, f32) {
+    let p = DN_W * DN_H;
+    let mut g: Vec<f32> = low[p..2 * p].iter().step_by(5).copied().collect();
+    let mean = g.iter().sum::<f32>() / g.len() as f32;
+    let k = g.len() * 95 / 100;
+    (mean, *g.select_nth_unstable_by(k, f32::total_cmp).1)
+}
+
 fn temporal_noise(a: &[f32], b: &[f32]) -> Option<f32> {
     let p = DN_W * DN_H;
     let mut d: Vec<f32> = a[p..2 * p].iter().zip(&b[p..2 * p]).step_by(5).map(|(x, y)| (x - y).abs()).collect();
     let (q, mid) = (d.len() / 4, d.len() / 2);
     let med = *d.select_nth_unstable_by(mid, f32::total_cmp).1;
     let quart = *d[..mid].select_nth_unstable_by(q, f32::total_cmp).1;
-    (med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
+    // a repeated frame (the camera below 30 fps in the dark) differs by nothing: no measurement, not zero noise
+    (med > 0.0 && med <= 2.3 * quart).then_some(quart * 255.0 / (0.3186 * std::f32::consts::SQRT_2))
 }
 
 /// Scales each `n`-long plane of `buf` (rows of DN_W) by `wt` over the face box's ellipse (1080p box), back to 1 by 1.3
@@ -445,6 +491,20 @@ mod tests {
             c.copy_from_slice(&[u, v]);
         }
         f
+    }
+
+    #[test]
+    fn green_level_and_dark_ramp() {
+        let p = DN_W * DN_H;
+        let mut low = vec![0.5; DN_LEN];
+        low[p..2 * p].iter_mut().enumerate().for_each(|(i, v)| *v = if i % 10 < 5 { 0.1 } else { 0.2 });
+        let (mean, p95) = green_level(&low);
+        assert!((mean - 0.15).abs() < 0.01 && (p95 - 0.2).abs() < 1e-6, "{mean} {p95}");
+        // the ramp: none from DARK_FROM up, full from DARK_FULL down
+        let w = |m: f32| ((DARK_FROM - m) / (DARK_FROM - DARK_FULL)).clamp(0.0, 1.0);
+        // a repeated frame is no noise reading
+        assert_eq!(temporal_noise(&low, &low), None);
+        assert!(w(0.5) == 0.0 && w(0.1) == 1.0 && (w(0.225) - 0.5).abs() < 1e-5);
     }
 
     #[test]
