@@ -30,7 +30,20 @@ real life, in every video-call app, while adding as little power draw as it can.
 [ClearVideo](https://github.com/LLJY/clearvideo), rebuilt for Intel hardware and Windows.
 
 It is written for any laptop with a Panther Lake X7/X9 chip, its NPU and its Arc GPU, but it has only been tested on
-one: the **Framework Laptop 13 Pro**. Other Panther Lake laptops should work and are untested.
+one: the **Framework Laptop 13 Pro** (Core Ultra X9 388H). Other Panther Lake laptops should work and are untested.
+
+### Which chips should work
+
+deSpudder needs an Intel NPU (the nets) and an Intel GPU with Vulkan (the image work). Only the X9 388H has been run.
+
+| Chips | Expected | Why |
+|---|---|---|
+| Core Ultra X9 388H, X7 368H, X7 358H (Series 3, Panther Lake) | Should work | The tested chip's family: the same 50 TOPS NPU and Arc B390 GPU |
+| Core Ultra 9 386H, 7 366H, 7 356H, 5 338H, 5 336H; Core Ultra 7 365, 7 355, 5 335, 5 325, 5 332, 5 322 (Series 3, Panther Lake) | Should work, more slowly | The same generation of NPU; a smaller GPU (2 to 10 Xe cores against 12), so the image work takes longer and may cost more power |
+| Earlier Core Ultra with an NPU (Series 1 Meteor Lake, Series 2 Lunar Lake and Arrow Lake H) | Might work | An older, slower NPU and GPU: the models may need recompiling and 30 fps is not assured |
+| Chips without an NPU (11th to 14th generation Core, Iris Xe) | Not supported | The nets need the NPU |
+
+Series 3 models from Intel's [Core Ultra Series 3 quick reference guide](https://www.intel.com/content/www/us/en/content-details/871380/intel-core-ultra-series-3-processors-quick-reference-guide.html).
 
 It sits between the webcam and your apps. The picture is cleaned up on the laptop's own Intel NPU and Arc GPU and
 shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser can select. Nothing leaves the laptop.
