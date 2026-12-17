@@ -43,7 +43,7 @@ deSpudder needs an Intel NPU (the nets) and an Intel GPU with Vulkan (the image 
 | Earlier Core Ultra with an NPU (Series 1 Meteor Lake, Series 2 Lunar Lake and Arrow Lake H) | Might work | An older, slower NPU and GPU: the models may need recompiling and 30 fps is not assured |
 | Chips without an NPU (11th to 14th generation Core, Iris Xe) | Not supported | The nets need the NPU |
 
-Series 3 models from Intel's [Core Ultra Series 3 quick reference guide](https://www.intel.com/content/www/us/en/content-details/871380/intel-core-ultra-series-3-processors-quick-reference-guide.html).
+Series 3 models from Intel's [Core Ultra Series 3 quick reference guide](https://cdrdv2-public.intel.com/871380/Intel%20Core%20Ultra%20Series%203%20Processors%20-%20Quick%20Reference%20Guide%20v1.pdf).
 
 It sits between the webcam and your apps. The picture is cleaned up on the laptop's own Intel NPU and Arc GPU and
 shows up as an ordinary camera that Teams, Zoom, Meet, Discord, OBS or a browser can select. Nothing leaves the laptop.
