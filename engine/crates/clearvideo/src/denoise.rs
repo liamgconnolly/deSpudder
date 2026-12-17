@@ -29,13 +29,15 @@ pub struct LowBand {
     prev: Vec<f32>,
     /// The light-change reset's threshold: green's mean absolute change between frames, in code values (0: off).
     pub reset: f32,
+    /// How many times the reset fired.
+    pub resets: u32,
     /// The noise map: the noise SD in 8-bit code values (the net's sigma x 255).
     pub sigma: f32,
 }
 
 impl LowBand {
     pub fn open(models_dir: &Path, device: &str) -> Result<LowBand> {
-        Ok(LowBand { net: VideoDenoiser::open(models_dir, device)?, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, sigma: 8.0 })
+        Ok(LowBand { net: VideoDenoiser::open(models_dir, device)?, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0 })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -53,6 +55,7 @@ impl LowBand {
         // the next frames pass unfiltered while it refills
         if self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset) {
             self.net.reset();
+            self.resets += 1;
         }
         self.prev.clone_from(&self.low);
         let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };

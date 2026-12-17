@@ -231,6 +231,9 @@ fn main() -> Result<()> {
             .collect();
         println!("swirl {b:?}: block-mean residual autocorrelation, {}", r.join(", "));
     }
+    if let Some(l) = &dn {
+        println!("dn: history restarted {} times (light or scene changes over {} codes)", l.resets, l.reset);
+    }
     if !ghost.is_empty() {
         let mut p99: Vec<f64> = ghost.iter().map(|g| g.0).collect();
         p99.sort_by(f64::total_cmp);
