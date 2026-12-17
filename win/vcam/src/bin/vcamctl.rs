@@ -81,7 +81,7 @@ mod win {
         KSPROPERTY_TYPE_SET, PROPSETID_VIDCAP_CAMERACONTROL,
     };
     use windows::Win32::System::Com::*;
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::Win32::System::Console::{STD_ERROR_HANDLE, SetConsoleCtrlHandler, SetStdHandle};
     use windows::Win32::System::Memory::*;
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::*;
@@ -160,6 +160,19 @@ mod win {
                 TONEMAP.store(TONEMAP_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 TONE_MID.store(TONE_MID_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
+                if has("--log") {
+                    start_log();
+                }
+                // a fresh process started by one whose NPU stayed down: the camera is free once that one has gone
+                if let Some(pid) = arg::<u32>(&args, "--wait-pid")? {
+                    eprintln!("{} serve: waiting for the previous engine (pid {pid}) to exit", utc_now());
+                    unsafe {
+                        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                            WaitForSingleObject(h, 30_000);
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                }
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
             }
@@ -170,7 +183,7 @@ mod win {
             Some("snap") => (snap(arg(&args, "--presets")?, arg(&args, "--out")?, args.iter().any(|a| a == "--no-live"))?, 0),
             Some("restore-camera") => (restore_camera(arg(&args, "--device")?.unwrap_or(0))?, 0),
             Some("consume") => consume(args.iter().any(|a| a == "--gpu"), arg(&args, "--frames")?.unwrap_or(300))?,
-            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--out f.json] | enum [--out f.json] | restore-camera [--device N] | set key=value ... | preset NAME | cycle a,b,c [--secs 6] [--rounds 2] | snap [--presets a,b,c] [--no-live] [--out DIR]".into()),
+            _ => return Err("usage: vcamctl run [--seconds N] [--cpu] [--d3d-aware] [--own-allocator [plain|keyed|nt|nt-nomutex]] [--webcam [--device N] [--clean] [--enhance [--tonemap S [--tone-mid]]] [--backlight N]] [--out f.json] | consume [--gpu] [--frames N] [--out f.json] | serve [--enhance [--tonemap S [--tone-mid]]] [--device N] [--backlight N] [--log] [--out f.json] | enum [--out f.json] | restore-camera [--device N] | set key=value ... | preset NAME | cycle a,b,c [--secs 6] [--rounds 2] | snap [--presets a,b,c] [--no-live] [--out DIR]".into()),
         };
         let text = serde_like(&json);
         println!("{text}");
@@ -537,7 +550,12 @@ mod win {
                             }
                         }
                         if enhance && webcam.is_some() && engine.is_none() {
-                            engine = Some(Engine::new(adapter).map_err(|e| format!("engine: {e:#}"))?);
+                            match Engine::new(adapter) {
+                                Ok(e) => engine = Some(e),
+                                // serve: the webcam passes through this call; the next start tries again
+                                Err(e) if serve => eprintln!("{} engine: {e:#}; passing the webcam through", utc_now()),
+                                Err(e) => Err(format!("engine: {e:#}"))?,
+                            }
                         }
                         match Opened::open(&suffix, &dev1, &ctx, engine.as_ref().map(|e| &e.gpu)) {
                             Ok(o) => {
@@ -559,6 +577,18 @@ mod win {
                         eprintln!("source stopped");
                         close(opened.take(), &mut reads_total, &mut gpu_total, &mut cpu_total, &mut matched_reads, &written);
                         end_capture(&mut cap, &mut cams);
+                        // The NPU stayed lost through the call: a reopen in this process has never brought it back
+                        // (RC1), a fresh process did. Between calls, so no app loses the camera mid-call.
+                        if serve && engine.as_ref().is_some_and(|e| e.pipe.npu_down()) {
+                            match respawn() {
+                                Ok(pid) => {
+                                    eprintln!("{} engine: the NPU stayed down; started a fresh engine (pid {pid}) and exiting", utc_now());
+                                    end_reason = "restarted for the NPU";
+                                    break;
+                                }
+                                Err(e) => eprintln!("{} engine: could not start a fresh engine: {e}", utc_now()),
+                            }
+                        }
                     }
                     3 => {
                         next += FRAME_100NS;
@@ -1076,6 +1106,50 @@ mod win {
     }
 
     /// `%APPDATA%\deSpudder\<name>`: the live settings and the files the live tools hand over.
+    /// The time of day in UTC, `HH:MM:SSZ`, for the log lines that a reader lines up with other logs.
+    fn utc_now() -> String {
+        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60)
+    }
+
+    /// `serve --log`: stderr to `%LOCALAPPDATA%\deSpudder\serve.log` (appended; past 5 MB the old one becomes
+    /// serve.old.log), so the logon task's engine, which has no console anyone reads, keeps its lines.
+    fn start_log() {
+        let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|a| std::path::Path::new(&a).join("deSpudder")) else { return };
+        let path = dir.join("serve.log");
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 << 20) {
+            let _ = std::fs::rename(&path, dir.join("serve.old.log"));
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::os::windows::io::IntoRawHandle;
+            // std's stderr looks the handle up on every write
+            if unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(f.into_raw_handle())) }.is_ok() {
+                let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                eprintln!("\n{} serve: started (pid {}, unix time {unix}, version {})", utc_now(), std::process::id(), env!("CARGO_PKG_VERSION"));
+            }
+        }
+    }
+
+    /// Starts this program again with the same arguments, waiting for this process to exit (`--wait-pid`), with no
+    /// window; returns its pid.
+    fn respawn() -> std::io::Result<u32> {
+        use std::os::windows::process::CommandExt;
+        let mut args: Vec<String> = vec![];
+        let mut it = std::env::args().skip(1);
+        while let Some(a) = it.next() {
+            if a == "--wait-pid" {
+                it.next();
+            } else {
+                args.push(a);
+            }
+        }
+        args.extend(["--wait-pid".to_string(), std::process::id().to_string()]);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let child = std::process::Command::new(std::env::current_exe()?).args(args).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        Ok(child.id())
+    }
+
     fn app_file(name: &str) -> Option<std::path::PathBuf> {
         std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("deSpudder").join(name))
     }
@@ -1168,6 +1242,8 @@ mod win {
         bypass: bool,
         /// The last frame saw an NPU outage.
         npu_was_down: bool,
+        /// The last slow-frame line.
+        slow_at: Option<Instant>,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// A new denoiser compiling on its thread after a switch; `dn` keeps running until it is ready.
@@ -1241,6 +1317,7 @@ mod win {
                 raw: None,
                 bypass: false,
                 npu_was_down: false,
+                slow_at: None,
                 dn: None,
                 dn_next: None,
                 dn_gain: false,
@@ -1398,7 +1475,7 @@ mod win {
                 if let Some(w) = l.window() {
                     let e = CAM_EXPOSURE_NOW.load(Ordering::Relaxed);
                     let e = if e == CAM_NONE { "?".to_string() } else { e.to_string() };
-                    eprintln!("engine: {w}, camera exposure {e} (log2 s; gain not readable)");
+                    eprintln!("{} engine: {w}, camera exposure {e} (log2 s; gain not readable)", utc_now());
                 }
                 l.face = face;
                 l.face_gain = if self.dn_gain { self.pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
@@ -1470,12 +1547,13 @@ mod win {
             let npu_down = self.pipe.npu_down();
             if npu_down {
                 if !self.npu_was_down {
-                    eprintln!("engine: NPU outage: passing the webcam through until the nets are back");
+                    eprintln!("{} engine: NPU outage: passing the webcam through until the nets are back", utc_now());
                     (self.dn, self.dn_next) = (None, None);
                 }
                 if self.pipe.poll_npu() {
-                    eprintln!("engine: NPU back: enhancing again (outages, reopens: {:?})", self.pipe.npu_counts());
-                    // the settings again: the denoiser reopens
+                    eprintln!("{} engine: NPU back: enhancing again (outages, reopens: {:?})", utc_now(), self.pipe.npu_counts());
+                    // the averages restart (stale after the outage), and the settings again: the denoiser reopens
+                    self.pipe.end_session();
                     self.watch.force();
                 }
             }
@@ -1515,7 +1593,13 @@ mod win {
                 self.dn = None;
             }
             if self.ms.len() < 1_000_000 {
-                self.ms.push(t.elapsed().as_secs_f32() * 1e3);
+                let ms = t.elapsed().as_secs_f32() * 1e3;
+                self.ms.push(ms);
+                // a stall is visible in the log, not only in the exit's median and p95 (at most one line a second)
+                if ms > 100.0 && self.slow_at.is_none_or(|s| s.elapsed() >= Duration::from_secs(1)) {
+                    eprintln!("{} engine: slow frame {ms:.0} ms (NPU down {})", utc_now(), self.pipe.npu_down());
+                    self.slow_at = Some(Instant::now());
+                }
                 // Highlights clip at 250 in full range, 233 in studio (white is 235).
                 let out_stats = log_stats.then(|| luma_stats(&self.out.last()[..(W * H) as usize], 250, face));
                 for (k, (clip, mean, _)) in [raw_stats.filter(|_| log_stats), out_stats].into_iter().flatten().enumerate() {

@@ -661,7 +661,8 @@ Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
   runtime of the pinned wheel (NPU and GPU plugins only; vcamctl loads it from beside itself, so no PATH change), the
   VC++ runtime OpenVINO needs, LICENSE, NOTICE, and the installer's `task.xml` and `msi.ps1`.
 - `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
-- The logon task "deSpudder": `vcamctl serve --enhance` for each user who signs in, with no window.
+- The logon task "deSpudder": `vcamctl serve --enhance --log` for each user who signs in, with no window; `--log`
+  appends stderr to `%LOCALAPPDATA%\deSpudder\serve.log` (past 5 MB it becomes serve.old.log).
 
 The models are not in the MSI: the `models` workflow builds them as an artifact (`models.zip`, with its SHA256 and
 NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shell, so that

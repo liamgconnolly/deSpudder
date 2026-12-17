@@ -33,7 +33,7 @@
   <Actions Context="Users">
     <Exec>
       <Command>%SystemRoot%\System32\conhost.exe</Command>
-      <Arguments>--headless "%ProgramFiles%\deSpudder\vcamctl.exe" serve --enhance</Arguments>
+      <Arguments>--headless "%ProgramFiles%\deSpudder\vcamctl.exe" serve --enhance --log</Arguments>
     </Exec>
   </Actions>
 </Task>
