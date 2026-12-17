@@ -123,6 +123,9 @@ mod win {
                 let tm = arg::<f32>(&args, "--tonemap")?;
                 TONEMAP_START.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID_START.store((tm.is_none() && clearvideo::settings::TONE_MID) || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // the JSON keys report the start values until the first settings read
+                TONEMAP.store(TONEMAP_START.load(Ordering::Relaxed), Ordering::Relaxed);
+                TONE_MID.store(TONE_MID_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 if has("--own-allocator") && (has("--cpu") || has("--d3d-aware")) {
                     return Err("--own-allocator makes its own GPU samples: it does not combine with --cpu or --d3d-aware".into());
@@ -153,6 +156,9 @@ mod win {
                 let tm = arg::<f32>(&args, "--tonemap")?;
                 TONEMAP_START.store(tm.unwrap_or(clearvideo::settings::TONEMAP).to_bits(), Ordering::Relaxed);
                 TONE_MID_START.store((tm.is_none() && clearvideo::settings::TONE_MID) || args.iter().any(|a| a == "--tone-mid"), Ordering::Relaxed);
+                // the JSON keys report the start values until the first settings read
+                TONEMAP.store(TONEMAP_START.load(Ordering::Relaxed), Ordering::Relaxed);
+                TONE_MID.store(TONE_MID_START.load(Ordering::Relaxed), Ordering::Relaxed);
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let webcam = Some((arg(&args, "--device")?.unwrap_or(0), true));
                 (run(None, false, (false, 0), webcam, has("--enhance"), true)?, 0)
@@ -1232,9 +1238,9 @@ mod win {
                 && let Some(req) = self.watch.snap_request()
             {
                 self.snap = Snap::parse(&req);
-                // no folder named: refused, not a default one (the working folder can be the repo)
+                // no folder or a relative one: refused, never the working folder (it can be the repo)
                 if let (None, Some(p)) = (&self.snap, app_file("snap-result.txt")) {
-                    let _ = clearvideo::snap::write_atomic(&p, "error\tno dir in the snap request\n");
+                    let _ = clearvideo::snap::write_atomic(&p, "error\tno dir, or a relative one, in the snap request (it must be absolute)\n");
                 }
             }
             if let Some((s, text, mut warn)) = self.watch.poll() {
@@ -1514,7 +1520,8 @@ mod win {
             let mut spent = vec![];
             for (name, text) in &job.versions {
                 let t_v = Instant::now();
-                let (s, warn) = Settings::parse(text);
+                let (s, mut warn) = Settings::parse(text);
+                warn.extend(s.look_error().map(|e| format!("look keys: {e}")));
                 s.apply(&mut self.pipe);
                 let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP_START.load(Ordering::Relaxed)));
                 self.pipe.set_tonemap(tm, s.tone_mid.unwrap_or(TONE_MID_START.load(Ordering::Relaxed)));

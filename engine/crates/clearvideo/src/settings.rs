@@ -367,9 +367,10 @@ impl Settings {
         (look, p, d)
     }
 
-    /// `Look::parse`'s error for the look lines (which `look()` then drops, all of them), None when they parse.
+    /// `Look::parse`'s error for the look lines (which `look()` then drops, all of them) on one line, so applied.txt
+    /// and a snap's numbers line stay one line each; None when they parse. Its line numbers count the look lines only.
     pub fn look_error(&self) -> Option<String> {
-        Look::parse(&self.look).err().map(|e| format!("{e:#}"))
+        Look::parse(&self.look).err().map(|e| format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" ") + " (line within the look keys)")
     }
 
     /// The denoiser's OpenVINO device ("NPU", "GPU", "CPU"), None when off.
@@ -480,5 +481,6 @@ fn default_consts_parse_clean() {
     assert!(w.is_empty() && s.look_error().is_none(), "{w:?}");
     let ((_, p, _), (_, d, _)) = (s.look(), Settings::parse("").0.look());
     assert_eq!((p.net.chroma, p.net.chroma_exp), (d.net.chroma, d.net.chroma_exp));
-    assert!(Settings::parse("denoise = loud\n").0.look_error().is_some());
+    let e = Settings::parse("denoise = loud\n").0.look_error().unwrap();
+    assert!(!e.contains('\n') && e.contains("denoise"), "{e}");
 }

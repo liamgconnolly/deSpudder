@@ -25,13 +25,17 @@ pub fn drop_keys(text: &str, keys: &[&str]) -> String {
 }
 
 /// Writes `text` to `path` through a temp file in the same folder renamed over it, so a reader (serve, the settings
-/// app, vcamctl) never sees half a file; a rename refused while another process has the file open is retried once.
+/// app, vcamctl) never sees half a file; a rename refused while another process has the file open is retried.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!("{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
-    let r = std::fs::write(&tmp, text).and_then(|_| {
+    // no fsync: serve calls this on its frame thread (applied.txt, snap-result.txt) and must not stall a frame
+    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(text.as_bytes()));
+    // a reader that does not share delete (antivirus, an editor) can block the rename: one retry, as the spec asks
+    let r = written.and_then(|_| {
         std::fs::rename(&tmp, path).or_else(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
             std::fs::rename(&tmp, path)
@@ -63,13 +67,15 @@ pub fn snap_request(dir: &str, versions: &[(&str, &str)]) -> String {
     req
 }
 
-/// A snap request's folder (None when it names none: serve then refuses it) and its (label, settings file) versions.
+/// A snap request's folder (None when it names none or a relative one, which would land under serve's working folder,
+/// maybe the repo: serve then refuses it) and its (label, settings file) versions.
 pub fn parse_snap_request(text: &str) -> (Option<String>, Vec<(String, String)>) {
     let (mut dir, mut versions) = (None, vec![]);
     for l in text.lines() {
         let f: Vec<&str> = l.split('\t').collect();
         match f[..] {
-            ["dir", d] if !d.is_empty() => dir = Some(d.to_string()),
+            ["dir", d] if std::path::Path::new(d).is_absolute() => dir = Some(d.to_string()),
+            ["dir", _] => dir = None,
             ["version", name, path] => versions.push((name.to_string(), path.to_string())),
             _ => {}
         }
@@ -272,12 +278,28 @@ mod tests {
 
     #[test]
     fn snap_request_round_trips() {
-        let r = snap_request(r"C:\Users\l\snaps", &[("live", "live"), ("b-w7", r"C:\p\b-w7.txt")]);
+        // absolute on the host the test runs on
+        let snaps = std::env::temp_dir().join("snaps").display().to_string();
+        let r = snap_request(&snaps, &[("live", "live"), ("b-w7", r"C:\p\b-w7.txt")]);
         let (dir, v) = parse_snap_request(&r);
-        assert_eq!(dir.as_deref(), Some(r"C:\Users\l\snaps"));
+        assert_eq!(dir, Some(snaps));
         assert_eq!(v, [("live".to_string(), "live".to_string()), ("b-w7".into(), r"C:\p\b-w7.txt".into())]);
         assert_eq!(parse_snap_request("version\tlive\tlive\n").0, None);
         assert_eq!(parse_snap_request("dir\t\n").0, None);
+        assert_eq!(parse_snap_request("dir\tsnaps\n").0, None);
+        assert_eq!(parse_snap_request("dir\t.\n").0, None);
+    }
+
+    #[test]
+    fn write_atomic_failures_keep_the_error_and_no_temp() {
+        let d = std::env::temp_dir().join(format!("cv-wa-fail-{}", std::process::id()));
+        // folder missing: the create's NotFound comes back at once
+        assert_eq!(write_atomic(&d.join("x.txt"), "a").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // the target is a folder: the rename fails twice and the temp file is removed
+        std::fs::create_dir_all(d.join("t.txt")).unwrap();
+        assert!(write_atomic(&d.join("t.txt"), "a").is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
