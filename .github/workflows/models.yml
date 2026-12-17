@@ -5,7 +5,7 @@
 name: models
 on:
   push:
-    tags-ignore: ["**"] # a release tag builds the models through release.yml
+    branches: ["**"] # not on tags: a release tag builds the models through release.yml
     paths: [".github/workflows/models.yml", "win/fetch_models.py", "win/export_*.py", "win/prep_models.py", "bench/export_heads.py"]
   workflow_dispatch:
   workflow_call: # release.yml, on a release tag
