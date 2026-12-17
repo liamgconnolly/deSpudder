@@ -37,6 +37,11 @@ MediaPipe hand models, Apache License 2.0, via OpenCV Zoo:
   - bench/setup.sh and win/fetch_models.py download the 2023feb ONNX models; both run with OpenVINO on the Intel NPU
     for gesture reactions.
 
+FastDVDnet video denoiser (https://github.com/m-tassano/fastdvdnet), MIT License, Copyright (c) Matias Tassano
+  - win/export_fastdvdnet.py restates its network (models.py) and downloads its published weights (model.pth, pinned by
+    commit and sha256), then exports its two stages to ONNX; they run with OpenVINO on the Intel NPU as the low-band
+    video denoiser (engine/crates/clearvideo/src/denoise.rs).
+
 Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font License 1.1
   - engine/setup/emoji_atlas.py renders four glyphs from the installed Noto Color Emoji font into reactions.atlas,
     outside the repository; no font file is bundled.
