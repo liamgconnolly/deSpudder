@@ -64,6 +64,108 @@ impl LowBand {
     }
 }
 
+/// DN1 K6: a long-window recursive filter of the frame's low band (4x4 luma, 2x2 chroma box means at 480x270, in
+/// code values), for the camera's slowly drifting blotches that a 5-frame window cannot reach. Per low pixel the
+/// state keeps weight w = a exp(-(e / (k sigma))^2) against the new frame, e the 3x3 box mean of the luma change
+/// (the frame's mean change taken out, so lighting moves at once), sigma the MAD estimate of the unboxed change this
+/// frame (the low band's own noise, which the drift is comparable to): drift below k sigma averages away over about
+/// 1 / (1 - a) frames, motion above it passes. The change goes back into the
+/// full frame as `LowBand` does (bilinear, fine detail untouched). No delay.
+pub struct LowRec {
+    state: Option<[Vec<f32>; 3]>,
+    low: [Vec<f32>; 3],
+    e: Vec<f32>,
+    /// The history cap a (0..1) and the rejection threshold k (in sigmas).
+    pub a: f32,
+    pub k: f32,
+}
+
+impl LowRec {
+    pub fn new(a: f32, k: f32) -> LowRec {
+        let n = DN_W * LH;
+        LowRec { state: None, low: [vec![0.0; n], vec![0.0; n], vec![0.0; n]], e: vec![0.0; n], a, k }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    /// Filters `nv12` (tight 1920x1080) in place.
+    pub fn process(&mut self, nv12: &mut [u8]) -> Result<()> {
+        ensure!(nv12.len() == W * H * 3 / 2, "lowrec: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
+        low_ycc(nv12, &mut self.low);
+        let Some(st) = &mut self.state else {
+            self.state = Some(self.low.clone());
+            return Ok(());
+        };
+        let n = DN_W * LH;
+        let mean = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x - y).sum::<f32>() / n as f32;
+        let m: [f32; 3] = std::array::from_fn(|c| mean(&self.low[c], &st[c]));
+        // the state follows the frame's mean change at once (lighting, exposure)
+        for c in 0..3 {
+            st[c].iter_mut().for_each(|v| *v += m[c]);
+        }
+        let d: Vec<f32> = self.low[0].iter().zip(&st[0]).map(|(l, s)| l - s).collect();
+        box3(&d, &mut self.e);
+        let mut mag: Vec<f32> = d.iter().map(|v| v.abs()).collect();
+        let mid = mag.len() / 2;
+        let sigma = (1.4826 * *mag.select_nth_unstable_by(mid, f32::total_cmp).1).max(0.25);
+        let thr = 1.0 / (self.k * sigma).powi(2);
+        for i in 0..n {
+            let w = self.a * (-(self.e[i] * self.e[i]) * thr).exp();
+            for c in 0..3 {
+                let v = self.low[c][i] + w * (st[c][i] - self.low[c][i]);
+                st[c][i] = v;
+                self.low[c][i] = v - self.low[c][i]; // the change, for the add-back
+            }
+        }
+        let (luma, uv) = nv12.split_at_mut(W * H);
+        up_add(&self.low[0], 4, W, H, 1, luma);
+        up_add(&self.low[1], 2, W / 2, H / 2, 2, uv);
+        up_add(&self.low[2], 2, W / 2, H / 2, 2, &mut uv[1..]);
+        Ok(())
+    }
+}
+
+/// The low band of `nv12` in code values: Y (4x4 means), Cb and Cr (2x2 chroma means), each `DN_W` x `LH`.
+fn low_ycc(nv12: &[u8], out: &mut [Vec<f32>; 3]) {
+    let uv = &nv12[W * H..];
+    for r in 0..LH {
+        for lx in 0..DN_W {
+            let mut s = 0u32;
+            for yy in 4 * r..4 * r + 4 {
+                s += nv12[yy * W + 4 * lx..yy * W + 4 * lx + 4].iter().map(|&v| v as u32).sum::<u32>();
+            }
+            let (mut su, mut sv) = (0u32, 0u32);
+            for cy in 2 * r..2 * r + 2 {
+                for cx in 2 * lx..2 * lx + 2 {
+                    su += uv[cy * W + 2 * cx] as u32;
+                    sv += uv[cy * W + 2 * cx + 1] as u32;
+                }
+            }
+            let i = r * DN_W + lx;
+            out[0][i] = s as f32 / 16.0;
+            out[1][i] = su as f32 / 4.0;
+            out[2][i] = sv as f32 / 4.0;
+        }
+    }
+}
+
+/// 3x3 box mean of a `DN_W` x `LH` plane (edges replicated).
+fn box3(src: &[f32], dst: &mut [f32]) {
+    for r in 0..LH {
+        for x in 0..DN_W {
+            let mut s = 0.0;
+            for dr in [r.saturating_sub(1), r, (r + 1).min(LH - 1)] {
+                for dx in [x.saturating_sub(1), x, (x + 1).min(DN_W - 1)] {
+                    s += src[dr * DN_W + dx];
+                }
+            }
+            dst[r * DN_W + x] = s / 9.0;
+        }
+    }
+}
+
 /// (y scale, c scale, y offset) of the code values: y = (Y - off) / ys, c = (C - 128) / cs.
 fn scales(fmt: Nv12Format) -> (f32, f32, f32) {
     if fmt.full_range { (255.0, 255.0, 0.0) } else { (219.0, 224.0, 16.0) }
@@ -193,6 +295,46 @@ mod tests {
             assert_eq!(g[mid + 3 * W / 4], (90.0 - ys as f32).round() as u8, "{fmt:?}");
             assert_eq!(&g[W * H + W / 2..W * H + W / 2 + 2], &f[W * H..W * H + 2], "grey change leaves chroma: {fmt:?}");
         }
+    }
+
+    #[test]
+    fn lowrec_averages_drift_and_passes_motion() {
+        let mut f = frame(100, 128, 128);
+        let mut rec = LowRec::new(0.95, 3.0);
+        let mut seed = 12345u32;
+        // random noise per 4x4 block (-2..=2, new each frame) plus a 64-px blotch drifting +-3 with a 16-frame period
+        let mut fill = |f: &mut Vec<u8>, blob: i32| {
+            for by in 0..H / 4 {
+                for bx in 0..W / 4 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let n = (seed % 5) as i32 - 2;
+                    let b = if (100..116).contains(&bx) && (100..116).contains(&by) { blob } else { 0 };
+                    for y in 4 * by..4 * by + 4 {
+                        f[y * W + 4 * bx..y * W + 4 * bx + 4].fill((100 + n + b) as u8);
+                    }
+                }
+            }
+        };
+        let blob_mean = |f: &[u8]| (400..464).flat_map(|y| (400..464).map(move |x| f[y * W + x] as f32)).sum::<f32>() / 4096.0 - 100.0;
+        let mut amp = 0f32;
+        for t in 0..80 {
+            fill(&mut f, (3.0 * (t as f32 * std::f32::consts::TAU / 16.0).sin()).round() as i32);
+            rec.process(&mut f).unwrap();
+            if t >= 48 {
+                amp = amp.max(blob_mean(&f).abs());
+            }
+        }
+        assert!(amp < 1.8, "blotch amplitude {amp} (was 3)"); // 1.63 at a 0.95, k 3
+        // a large step (motion) passes at once
+        fill(&mut f, 60);
+        rec.process(&mut f).unwrap();
+        assert!((blob_mean(&f) - 60.0).abs() < 3.0, "{}", blob_mean(&f));
+        // a uniform lighting change passes at once
+        let mut g = frame(150, 128, 128);
+        rec.process(&mut g).unwrap();
+        assert!((g[100 * W + 100] as i32 - 150).abs() <= 2, "{}", g[100 * W + 100]);
     }
 
     /// The CPU side's cost per frame (run with --release --ignored --nocapture).

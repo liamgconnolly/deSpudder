@@ -1004,6 +1004,8 @@ mod win {
         bypass: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
+        /// DN1 K6a: the low band's long-window recursion (settings `lowrec`).
+        rec: Option<clearvideo::denoise::LowRec>,
     }
 
     impl Engine {
@@ -1028,6 +1030,7 @@ mod win {
                 raw: None,
                 bypass: false,
                 dn: None,
+                rec: None,
             })
         }
 
@@ -1063,6 +1066,15 @@ mod win {
                     l.sigma = s.dn_sigma.unwrap_or(8.0);
                     eprintln!("settings: denoiser on {d}, sigma {}", l.sigma);
                 }
+                // a new history only when it was off: a change of a or k keeps the state
+                match (s.lowrec(), &mut self.rec) {
+                    (None, r) => *r = None,
+                    (Some(n), Some(r)) => (r.a, r.k) = (n.a, n.k),
+                    (Some(n), r) => *r = Some(n),
+                }
+                if let Some(r) = &self.rec {
+                    eprintln!("settings: lowrec a {} k {}", r.a, r.k);
+                }
                 self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }
             if self.card.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > CARD_S) {
@@ -1092,6 +1104,12 @@ mod win {
                         self.dn = None;
                     }
                 }
+            }
+            if let Some(r) = &mut self.rec
+                && let Err(e) = r.process(&mut self.frame)
+            {
+                eprintln!("engine: lowrec: {e:#} (off)");
+                self.rec = None;
             }
             let input = &mut self.input.as_mut().unwrap().1;
             input.load(&self.frame)?;

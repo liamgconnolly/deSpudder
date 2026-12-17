@@ -86,6 +86,10 @@ fn main() -> Result<()> {
             Some(l)
         }
     };
+    let mut rec = settings.lowrec();
+    if let Some(r) = &rec {
+        eprintln!("render: lowrec a {} k {}", r.a, r.k);
+    }
     let (p, d) = settings.apply(&mut pipe);
     pipe.settle();
     let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.0);
@@ -157,12 +161,17 @@ fn main() -> Result<()> {
         let img = nv12_in.convert(&gpu, &frame)?;
         // the input through the same NV12 output pass, so both halves (and the noise numbers) share range and matrix
         left.copy_from_slice(nv12_out.convert(&gpu, img)?);
-        let img = match &mut dn {
-            Some(l) => {
-                l.process(&mut frame, fmt, i as i64)?;
+        let img = match (&mut dn, &mut rec) {
+            (None, None) => img,
+            (dn, rec) => {
+                if let Some(l) = dn {
+                    l.process(&mut frame, fmt, i as i64)?;
+                }
+                if let Some(r) = rec {
+                    r.process(&mut frame)?;
+                }
                 nv12_in.convert(&gpu, &frame)?
             }
-            None => img,
         };
         let done = pipe.process_image(&gpu, img, frame_ns(i as u64))?;
         let right = nv12_out.convert(&gpu, done)?;
