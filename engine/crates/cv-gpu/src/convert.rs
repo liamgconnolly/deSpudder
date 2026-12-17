@@ -362,6 +362,14 @@ impl Nv12In {
         Ok(())
     }
 
+    /// `low_band` through a shared reference, for a caller in the middle of a frame (`Pipeline::process_nv12`'s hook).
+    ///
+    /// # Safety
+    /// The submission `record` went into has completed, and no new one is recorded while the slice lives.
+    pub unsafe fn low_band_shared(&self) -> Option<&[f32]> {
+        self.low.as_ref().map(|(_, b, ..)| bytemuck_f32(unsafe { b.mapped_shared() }))
+    }
+
     /// The low band the last completed `record` wrote (`set_low`); None without one.
     pub fn low_band(&mut self) -> Option<&[f32]> {
         self.low.as_mut().map(|(_, b, ..)| bytemuck_f32(b.mapped()))

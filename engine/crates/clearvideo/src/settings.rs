@@ -80,6 +80,9 @@ pub struct Settings {
     /// (`LowBand::face_gain`, from `Scalars::face_lift`), so a lifted face is denoised for the noise it ends up with
     /// (default true, B-w7).
     pub dn_gain: Option<bool>,
+    /// T1 K3: the denoiser's frame goes to the net as soon as its low band is on the GPU's side of the frame, so its
+    /// NPU work runs with the frame's other nets (one burst), not after them (default false).
+    pub dn_early: Option<bool>,
     /// Light fixes that fade out in a well-lit scene (`PostChain::set_light_auto`): the scene p95 (sRGB) band
     /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none (default `TONE_AUTO`, B-w7),
     /// or "off" (Some(None)).
@@ -263,8 +266,9 @@ impl Settings {
                     }
                     _ => warn.push(format!("line {}: {k} takes an integer or auto, got {v}", n + 1)),
                 },
-                "dn_causal" | "dn_gain" => match v {
+                "dn_causal" | "dn_gain" | "dn_early" => match v {
                     "true" | "false" if k == "dn_causal" => s.dn_causal = Some(v == "true"),
+                    "true" | "false" if k == "dn_early" => s.dn_early = Some(v == "true"),
                     "true" | "false" => s.dn_gain = Some(v == "true"),
                     _ => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
                 },
@@ -415,6 +419,7 @@ fn settings_parse_colour_keys() {
     let (s, w) = Settings::parse("dim_sat = 0.2\ndim_sat = 0.8\n");
     assert_eq!((s.dim_sat, w.len()), (Some(0.2), 1));
     assert_eq!(s.look().1.colour.dim_sat, 0.2);
+    assert_eq!(Settings::parse("dn_early = true").0.dn_early, Some(true));
 }
 
 #[test]

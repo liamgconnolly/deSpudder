@@ -337,7 +337,7 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return out.convert(gpu, frame);
         };
-        e.frame(gpu, Src::Image(frame), ts_ns, Some(&out), None)?;
+        e.frame(gpu, Src::Image(frame), ts_ns, Some(&out), None, None)?;
         Ok(out.packed())
     }
 
@@ -348,7 +348,7 @@ impl Pipeline {
         let Some(e) = &mut self.enhance else {
             return Ok(frame);
         };
-        e.frame(gpu, Src::Image(frame), ts_ns, None, None)?;
+        e.frame(gpu, Src::Image(frame), ts_ns, None, None, None)?;
         Ok(e.post.output())
     }
 
@@ -356,14 +356,33 @@ impl Pipeline {
     /// texture, in two GPU submissions: the NV12 conversion with the pre-chain, the NV12 output with the post-chain
     /// (the nets run between them). The bypass converts in and out in one.
     pub fn process_nv12(&mut self, gpu: &Gpu, input: &Nv12In, ts_ns: u64, out: &Nv12Out, dst: &ExtNv12) -> Result<()> {
+        self.process_nv12_mid(gpu, input, ts_ns, out, dst, None)
+    }
+
+    /// `process_nv12`, calling `mid` with the input's low band (`Nv12In::set_low`) as soon as the conversion's
+    /// submission completed, before the frame's nets run (T1 K3: the denoiser's NPU work starts with theirs, one
+    /// burst a frame). Without the enhance chain `mid` is called after its one submission.
+    pub fn process_nv12_mid(
+        &mut self,
+        gpu: &Gpu,
+        input: &Nv12In,
+        ts_ns: u64,
+        out: &Nv12Out,
+        dst: &ExtNv12,
+        mid: Option<&mut dyn FnMut(&[f32])>,
+    ) -> Result<()> {
         let Some(e) = &mut self.enhance else {
             let mut cmd = gpu.begin()?;
             input.record(&mut cmd);
             out.record_write(&mut cmd, input.image(), dst)?;
             cmd.submit_wait()?;
+            // SAFETY: the submission completed and nothing is recorded while the slice lives
+            if let (Some(m), Some(low)) = (mid, unsafe { input.low_band_shared() }) {
+                m(low);
+            }
             return Ok(());
         };
-        e.frame(gpu, Src::Nv12(input), ts_ns, None, Some((out, dst)))
+        e.frame(gpu, Src::Nv12(input), ts_ns, None, Some((out, dst)), mid)
     }
 
     pub fn timings(&self) -> Timings<'_> {
@@ -427,6 +446,7 @@ impl Pipeline {
 
 /// A frame's input: the working image, or a webcam frame loaded into an `Nv12In` (converted in the pre-chain's
 /// submission).
+#[derive(Clone, Copy)]
 enum Src<'x> {
     Image(&'x Image),
     Nv12(&'x Nv12In),
@@ -559,6 +579,7 @@ impl Enhance {
         ts_ns: u64,
         out: Option<&PackOut>,
         nv12: Option<(&Nv12Out, &ExtNv12)>,
+        mid: Option<&mut dyn FnMut(&[f32])>,
     ) -> Result<()> {
         let frame = self.frames;
         self.frames += 1;
@@ -597,6 +618,12 @@ impl Enhance {
             Src::Image(input) => self.pre.submit(gpu, input, face_luma, work)?,
             Src::Nv12(input) => self.pre.submit_nv12(gpu, input, face_luma, work)?,
         };
+        if let (Some(m), Src::Nv12(input)) = (mid, src) {
+            // SAFETY: the pre-chain's submission (the conversion's) completed; the next is recorded after `m` returns
+            if let Some(low) = unsafe { input.low_band_shared() } {
+                m(low);
+            }
+        }
         if let Some(source) = fresh {
             self.masks.uploaded(source);
         }

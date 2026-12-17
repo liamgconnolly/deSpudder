@@ -530,7 +530,9 @@ largest on dull colours and mostly spares skin hues; the S-curve raises face gra
 in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
 `tonemap = 0`), `dim_sat = 0.2` (0..0.5, default 0: extra chroma in a dim scene, x1.2 at 0.2 in the dark,
 fading out over `tone_auto`'s band (0.6..0.9 when off) in a lit scene, skin hues mostly spared), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
-`dn_gain = true` (default true: the denoiser's noise map is raised over the face by the face lift applied after it, in
+`dn_early = true` (default false; T1: the denoiser's frame goes to the net in the middle of the frame, as soon as
+its low band is computed on the GPU, so its NPU work runs in one burst with the frame's other nets instead of after
+them), `dn_gain = true` (default true: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
 `tone_auto = 0.6,0.9` (default; `off` turns it off: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95
 of 0.6 to none at 0.9, sRGB, so a well-lit scene keeps its shadows and face level; an `engine: light:` line every 300

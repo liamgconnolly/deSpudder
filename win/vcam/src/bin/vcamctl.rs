@@ -1144,6 +1144,8 @@ mod win {
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// settings `dn_gain`: the noise map follows the face lift (`LowBand::face_gain`).
         dn_gain: bool,
+        /// settings `dn_early` (T1 K3): the denoiser's send in the middle of the frame, with the other nets.
+        dn_early: bool,
         /// AE1 (settings `ae = engine`): its knobs and backlight compensation, and the controller with the capture
         /// session it started in (a new session starts it again from the camera's exposure).
         ae_want: Option<(clearvideo::ae::AeParams, i32)>,
@@ -1205,6 +1207,7 @@ mod win {
                 bypass: false,
                 dn: None,
                 dn_gain: false,
+                dn_early: false,
                 ae_want: None,
                 ae: None,
                 snap: None,
@@ -1267,6 +1270,7 @@ mod win {
                     eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain != Some(false));
                 }
                 self.dn_gain = s.dn_gain != Some(false);
+                self.dn_early = s.dn_early == Some(true);
                 self.card_s = s.label_secs.unwrap_or(CARD_S);
                 self.card = s.label.clone().filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
                 // camera controls, set by the capture thread mid-stream (restored when the session ends)
@@ -1397,16 +1401,31 @@ mod win {
                 if self.raw.is_none() {
                     self.raw = Some(clearvideo::pipeline::Pipeline::new(&self.gpu, false)?);
                 }
-                self.raw.as_mut().unwrap().process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
-            } else {
-                self.pipe.process_nv12(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot])?;
+            }
+            // T1 K3 (dn_early): the newest frame's low band to the net in the middle of the frame; else at its end
+            let mut sent = None;
+            {
+                let dn = &mut self.dn;
+                let mut send = |low: &[f32]| {
+                    if let Some((_, l)) = dn {
+                        sent = Some(l.end(low));
+                    }
+                };
+                let mid: Option<&mut dyn FnMut(&[f32])> = (self.dn_early && out_slot.is_some()).then_some(&mut send);
+                let pipe = if self.bypass { self.raw.as_mut().unwrap() } else { &mut self.pipe };
+                pipe.process_nv12_mid(&self.gpu, input, time as u64 * 100, &self.out, &o.ext[slot], mid)?;
             }
             unsafe { publish(o, wseq, slot, time) }.map_err(anyhow::Error::msg)?;
             // the newest frame's low band, computed with this frame's GPU work, to the net
-            if out_slot.is_some()
-                && let Some((d, l)) = &mut self.dn
+            if sent.is_none()
+                && out_slot.is_some()
+                && let Some((_, l)) = &mut self.dn
                 && let Some(low) = input.low_band()
-                && let Err(e) = l.end(low)
+            {
+                sent = Some(l.end(low));
+            }
+            if let Some(Err(e)) = sent
+                && let Some((d, _)) = &self.dn
             {
                 eprintln!("engine: denoiser on {d}: {e:#} (off)");
                 self.dn = None;
