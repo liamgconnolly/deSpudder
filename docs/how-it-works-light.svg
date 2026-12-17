@@ -12,5 +12,5 @@
 <path d="M351.0 150 L380 96" stroke="#8c959f" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
 <path d="M490 96 L525.0 147" stroke="#8c959f" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
 <text x="356" y="128" class="s" style="text-anchor:end">small copies</text>
-<text x="440" y="260" class="l">THE FULL-SIZE FRAME STAYS ON THE GPU FROM CAPTURE TO YOUR APP</text>
+<text x="440" y="260" class="l">EACH FRAME IS COPIED TO THE GPU ONCE AND STAYS THERE UNTIL YOUR APP READS IT</text>
 </svg>

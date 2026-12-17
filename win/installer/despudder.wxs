@@ -33,7 +33,9 @@
             Message="A development install of the deSpudder camera (made with vcam.ps1) is registered on this PC: [DEVVCAM]. Stop any running vcamctl, then in an administrator PowerShell in the repository's win\vcam folder run: powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo. Then run this installer again." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="deSpudder" />
+      <Directory Id="INSTALLFOLDER" Name="deSpudder">
+        <Directory Id="PRESETSFOLDER" Name="presets" />
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="CommonAppDataFolder">
@@ -48,6 +50,11 @@
         <Exclude Files="$(Stage)\vcamsrc.dll" />
         <Exclude Files="$(Stage)\deSpudder.exe" />
       </Files>
+
+      <!-- The empty preset: the app and vcamctl find presets\ beside the exe; a click on it resets every setting. -->
+      <Component Directory="PRESETSFOLDER">
+        <File Id="presetDefaults" Source="$(Stage)\presets\defaults.txt" KeyPath="yes" />
+      </Component>
 
       <!-- The settings and preview app, with its Start menu entry (all users). -->
       <Component Directory="INSTALLFOLDER">

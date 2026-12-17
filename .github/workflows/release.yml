@@ -50,6 +50,7 @@ jobs:
         run: |
           $s = "$env:RUNNER_TEMP\stage"; New-Item -ItemType Directory -Force $s | Out-Null
           Copy-Item win/vcam/target/release/vcamctl.exe, win/vcam/target/release/vcamsrc.dll, win/ui/target/release/deSpudder.exe, LICENSE, NOTICE, win/installer/task.xml, win/installer/msi.ps1 $s
+          New-Item -ItemType Directory -Force "$s\presets" | Out-Null; Copy-Item win/presets/defaults.txt "$s\presets"
           Invoke-WebRequest $env:OV_WHEEL -OutFile "$env:RUNNER_TEMP\ov.zip"
           if ((Get-FileHash "$env:RUNNER_TEMP\ov.zip" -Algorithm SHA256).Hash -ne $env:OV_SHA256) { throw "openvino wheel: sha256 mismatch" }
           Expand-Archive "$env:RUNNER_TEMP\ov.zip" "$env:RUNNER_TEMP\ov"
