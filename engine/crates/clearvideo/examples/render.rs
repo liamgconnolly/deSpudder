@@ -159,7 +159,7 @@ fn main() -> Result<()> {
         left.copy_from_slice(nv12_out.convert(&gpu, img)?);
         let img = match &mut dn {
             Some(l) => {
-                l.process(&mut frame, fmt)?;
+                l.process(&mut frame, fmt, i as i64)?;
                 nv12_in.convert(&gpu, &frame)?
             }
             None => img,

@@ -23,7 +23,8 @@ const LH: usize = H / 4;
 
 pub struct LowBand {
     net: VideoDenoiser,
-    frames: VecDeque<Vec<u8>>,
+    /// The last three full frames and their times.
+    frames: VecDeque<(i64, Vec<u8>)>,
     low: Vec<f32>,
     /// The noise map: the noise SD in 8-bit code values (the net's sigma x 255).
     pub sigma: f32,
@@ -40,21 +41,21 @@ impl LowBand {
         LowBand::open(prepared.parent().unwrap_or(&prepared), device)
     }
 
-    /// Replaces `nv12` (tight 1920x1080) with the frame two before it, its low band denoised. Returns false while the
-    /// history fills (the frame passes through unchanged).
-    pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format) -> Result<bool> {
+    /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame two before it, its low band denoised, and
+    /// returns that frame's time; while the history fills the frame passes through unchanged (its own time).
+    pub fn process(&mut self, nv12: &mut [u8], fmt: Nv12Format, time: i64) -> Result<i64> {
         ensure!(nv12.len() == W * H * 3 / 2, "denoiser: {} bytes, expected a 1920x1080 NV12 frame", nv12.len());
         low_rgb(nv12, fmt, &mut self.low);
-        let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap() } else { vec![0; nv12.len()] };
+        let mut slot = if self.frames.len() == 3 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
         slot.copy_from_slice(nv12);
-        self.frames.push_back(slot);
-        let Some((inp, den)) = self.net.push(&self.low, self.sigma / 255.0)? else { return Ok(false) };
+        self.frames.push_back((time, slot));
+        let Some((inp, den)) = self.net.push(&self.low, self.sigma / 255.0)? else { return Ok(time) };
         if self.frames.len() < 3 {
-            return Ok(false);
+            return Ok(time);
         }
-        nv12.copy_from_slice(&self.frames[0]);
+        nv12.copy_from_slice(&self.frames[0].1);
         add_delta(nv12, fmt, inp, den);
-        Ok(true)
+        Ok(self.frames[0].0)
     }
 
     pub fn reset(&mut self) {

@@ -1082,11 +1082,16 @@ mod win {
                 self.input = Some((fmt, cv_gpu::Nv12In::new(&self.gpu, W, H, fmt)?));
             }
             unsafe { copy_sample(sample, pitch, &mut self.frame, W as usize) }.map_err(anyhow::Error::msg)?;
-            if let Some((d, l)) = &mut self.dn
-                && let Err(e) = l.process(&mut self.frame, fmt)
-            {
-                eprintln!("engine: denoiser on {d}: {e:#} (off)");
-                self.dn = None;
+            // the denoiser hands back an older frame: it goes out with its own sample time, so e2a counts the delay
+            let mut time = time;
+            if let Some((d, l)) = &mut self.dn {
+                match l.process(&mut self.frame, fmt, time) {
+                    Ok(t) => time = t,
+                    Err(e) => {
+                        eprintln!("engine: denoiser on {d}: {e:#} (off)");
+                        self.dn = None;
+                    }
+                }
             }
             let input = &mut self.input.as_mut().unwrap().1;
             input.load(&self.frame)?;
