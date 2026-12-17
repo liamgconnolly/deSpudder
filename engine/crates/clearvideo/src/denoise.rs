@@ -79,7 +79,7 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 6.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.

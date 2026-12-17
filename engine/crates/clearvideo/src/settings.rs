@@ -30,10 +30,10 @@ pub struct Settings {
     pub net_ema: Option<f32>,
     /// The sharpen's coring threshold as a multiple of its default 1.5 sigma (1): detail below it is not sharpened.
     pub sharpen_thr: Option<f32>,
-    /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu", "gpu" or "cpu"; "off" or unset:
+    /// DN1 K5: the low-band video denoiser (FastDVDnet, `crate::denoise`) on "npu" (the default), "gpu" or "cpu"; "off":
     /// none. The caller owns it (it delays the frames by three).
     pub dn: Option<String>,
-    /// Its noise map, the noise SD in 8-bit code values (default 8).
+    /// Its noise map, the noise SD in 8-bit code values (default 6).
     pub dn_sigma: Option<f32>,
     /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
     /// (a light change; default 3, 0 = never).
@@ -161,6 +161,8 @@ impl Settings {
             Some("npu") => Some("NPU"),
             Some("gpu") => Some("GPU"),
             Some("cpu") => Some("CPU"),
+            // on by default (Liam's pick, DN1: +1.5 W live); without its models it reports and stays off
+            None => Some("NPU"),
             _ => None,
         }
     }

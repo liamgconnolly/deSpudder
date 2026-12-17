@@ -81,7 +81,7 @@ fn main() -> Result<()> {
         None => None,
         Some(d) => {
             let mut l = clearvideo::denoise::LowBand::open_default(d, settings.dn_causal == Some(true))?;
-            l.sigma = settings.dn_sigma.unwrap_or(8.0);
+            l.sigma = settings.dn_sigma.unwrap_or(6.0);
             l.reset = settings.dn_reset.unwrap_or(3.0);
             eprintln!("render: denoiser on {d}, sigma {}, reset {}, causal {} (the output lags the input by {} frames)", l.sigma, l.reset, l.causal, if l.causal { 1 } else { 3 });
             Some(l)

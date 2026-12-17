@@ -509,9 +509,9 @@ largest gain; 1 is off), `saturation = 1`, `mctf = 0.001` (temporal denoise hist
 none), `motion = false` (the temporal denoise blends its history without the optical flow's warp), `flow_gate = 6` (the flow
 gate's threshold in chance SDs, default 3: higher keeps fewer vectors fitted to noise), `net_ema = 0.97` (the colour
 net's per-frame parameter EMA, default 0.8: higher moves its tables slower), `sharpen_thr = 3` (the sharpen's coring
-threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = npu` (DN1 K5: FastDVDnet
+threshold as a multiple of its default 1.5 sigma: detail below it is left unsharpened), `dn = off` (DN1 K5, on by default on the NPU: FastDVDnet
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
-`npu`, `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
+`npu` (default), `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 6`
 (its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
 many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
 are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),

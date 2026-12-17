@@ -1061,7 +1061,7 @@ mod win {
                     }
                 }
                 if let Some((d, l)) = &mut self.dn {
-                    l.sigma = s.dn_sigma.unwrap_or(8.0);
+                    l.sigma = s.dn_sigma.unwrap_or(6.0);
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}", l.sigma, l.reset, l.causal);
                 }
