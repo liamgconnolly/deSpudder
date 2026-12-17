@@ -89,9 +89,10 @@ fn main() -> Result<()> {
     };
     let (p, d) = settings.apply(&mut pipe);
     pipe.settle();
-    let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.0);
+    let tonemap = value("--tonemap")?.map(|v| v as f32).or(settings.tonemap).unwrap_or(0.5);
     ensure!((0.0..=1.0).contains(&tonemap), "--tonemap takes 0..1");
-    let mid = flag("--tone-mid") || settings.tone_mid == Some(true);
+    // default look D (tonemap 0.5, midtones kept); tone_mid = false or --tonemap without --tone-mid turns mid off
+    let mid = flag("--tone-mid") || (value("--tonemap")?.is_none() && settings.tone_mid != Some(false));
     pipe.set_tonemap(tonemap, mid);
     let floor = value("--anchor-floor")?.or(settings.anchor_floor);
     ensure!(floor.is_none_or(|f| f > 0.0 && f <= 1.0), "--anchor-floor takes (0, 1]");

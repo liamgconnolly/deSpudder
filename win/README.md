@@ -496,7 +496,7 @@ exposure controls the webcam offers (exposure, backlight compensation, gain, exp
 compensation, ROI, video HDR and face detection); run it while no app holds the camera. `--backlight N` on `run --webcam` or `serve` sets the
 webcam's backlight compensation (in its range, `mftool controls`) for each capture session and puts the old value back
 when the session ends; if vcamctl is killed instead, `mftool camprops restore` from a saved file undoes it. `--tonemap S`
-(with `--enhance`, S in (0, 1], off by default) adds local tone mapping in front of the post-chain (bench
+(with `--enhance`, S in (0, 1]; default 0.5 with `--tone-mid`, look D) adds local tone mapping in front of the post-chain (bench
 `chains.LocalTone`, L1): a bright window comes down and a dark room comes up, detail and colour kept; the stream's first
 frame only measures. `--tone-mid` keeps midtones (a face, a normally lit room) at their level and moves only bright
 and dark areas (no measuring frame). JSON keys `enhance_tonemap`, `enhance_tone_mid`. Live settings (M1): while serve or run --enhance
