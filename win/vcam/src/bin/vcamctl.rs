@@ -477,6 +477,8 @@ mod win {
             let mut next = MFGetSystemTime();
             let mut seq = 0u64;
             let mut end_reason = "ctrl+c";
+            // serve: when the source stopped with the NPU still down (a fresh engine process after 15 s idle)
+            let mut npu_stop_at: Option<Instant> = None;
             let mut skipped = 0u64;
             // Stage A: the webcam capture for the current streaming session, what it delivered, and the delay from a
             // frame's arrival to its write into the ring.
@@ -522,6 +524,17 @@ mod win {
                 // Stop before Start: when an app closes and reopens fast, both are set, and the old Stop must not close
                 // the new session.
                 let w = WaitForMultipleObjects(&[QUIT, stop_evt, start_evt, tick], false, 1000);
+                if w.0 != 2 && opened.is_none() && npu_stop_at.is_some_and(|s| s.elapsed() >= Duration::from_secs(15)) {
+                    npu_stop_at = None;
+                    match respawn() {
+                        Ok(pid) => {
+                            eprintln!("{} engine: the NPU stayed down; started a fresh engine (pid {pid}) and exiting", utc_now());
+                            end_reason = "restarted for the NPU";
+                            break;
+                        }
+                        Err(e) => eprintln!("{} engine: could not start a fresh engine: {e}", utc_now()),
+                    }
+                }
                 match w.0 {
                     0 => break,
                     2 => {
@@ -564,6 +577,7 @@ mod win {
                                 seq = 0;
                                 next = MFGetSystemTime();
                                 opened = Some(o);
+                                npu_stop_at = None;
                             }
                             Err(er) => {
                                 open_errors += 1;
@@ -579,15 +593,9 @@ mod win {
                         end_capture(&mut cap, &mut cams);
                         // The NPU stayed lost through the call: a reopen in this process has never brought it back
                         // (RC1), a fresh process did. Between calls, so no app loses the camera mid-call.
+                        // Only once nothing has streamed for 15 s: video off and on again in a call stops the source too.
                         if serve && engine.as_ref().is_some_and(|e| e.pipe.npu_down()) {
-                            match respawn() {
-                                Ok(pid) => {
-                                    eprintln!("{} engine: the NPU stayed down; started a fresh engine (pid {pid}) and exiting", utc_now());
-                                    end_reason = "restarted for the NPU";
-                                    break;
-                                }
-                                Err(e) => eprintln!("{} engine: could not start a fresh engine: {e}", utc_now()),
-                            }
+                            npu_stop_at = Some(Instant::now());
                         }
                     }
                     3 => {
@@ -1146,7 +1154,12 @@ mod win {
         }
         args.extend(["--wait-pid".to_string(), std::process::id().to_string()]);
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let child = std::process::Command::new(std::env::current_exe()?).args(args).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
         Ok(child.id())
     }
 
@@ -1592,14 +1605,14 @@ mod win {
                 eprintln!("engine: denoiser on {d}: {e:#} (off)");
                 self.dn = None;
             }
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            // a stall is visible in the log, not only in the exit's median and p95 (at most one line a second)
+            if ms > 100.0 && self.slow_at.is_none_or(|s| s.elapsed() >= Duration::from_secs(1)) {
+                eprintln!("{} engine: slow frame {ms:.0} ms (NPU down {})", utc_now(), self.pipe.npu_down());
+                self.slow_at = Some(Instant::now());
+            }
             if self.ms.len() < 1_000_000 {
-                let ms = t.elapsed().as_secs_f32() * 1e3;
-                self.ms.push(ms);
-                // a stall is visible in the log, not only in the exit's median and p95 (at most one line a second)
-                if ms > 100.0 && self.slow_at.is_none_or(|s| s.elapsed() >= Duration::from_secs(1)) {
-                    eprintln!("{} engine: slow frame {ms:.0} ms (NPU down {})", utc_now(), self.pipe.npu_down());
-                    self.slow_at = Some(Instant::now());
-                }
+                self.ms.push(t.elapsed().as_secs_f32() * 1e3);
                 // Highlights clip at 250 in full range, 233 in studio (white is 235).
                 let out_stats = log_stats.then(|| luma_stats(&self.out.last()[..(W * H) as usize], 250, face));
                 for (k, (clip, mean, _)) in [raw_stats.filter(|_| log_stats), out_stats].into_iter().flatten().enumerate() {
