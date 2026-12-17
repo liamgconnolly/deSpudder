@@ -59,3 +59,21 @@ fn tones_a_backlit_frame() {
         std::fs::write(std::path::Path::new(&dir).join("mid.f32"), raw(&z)).unwrap();
     }
 }
+
+/// Local contrast alone (strength 0, mid knees) on flat frames: the base is the luma, so the gain is the S at it.
+#[test]
+fn local_contrast_follows_its_curve() {
+    let gpu = Gpu::new().unwrap();
+    let tone = LocalTone::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let srgb = |l: f32| if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    for lin in [0.03f32, 0.18, 0.6] {
+        let input = upload_rgb(&gpu, &[srgb(lin); 3].repeat((WIDTH * HEIGHT) as usize), WIDTH, HEIGHT).unwrap();
+        let mut cmd = gpu.begin().unwrap();
+        assert!(tone.record(&mut cmd, &input, 0.0, true, 1.0, 0.5).unwrap());
+        cmd.submit_wait().unwrap();
+        let out = download_rgb(&gpu, tone.output()).unwrap();
+        let k = ((lin.log2() + 2.473931) / 3.0).clamp(-1.0, 1.0);
+        let want = srgb((lin * (0.5 * 3.0 * (k - k * k * k / 3.0)).exp2()).min(1.0));
+        assert!((out[0] - want).abs() < 3e-3, "lin {lin}: {} vs {want}", out[0]);
+    }
+}

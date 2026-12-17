@@ -522,10 +522,13 @@ light; the `dn ms` line every 300 frames prints the measured noise, the level us
 out as bright as it went in, keeping its colour and contrast changes; default false), `net_chroma = 1` (0..1, default 0: how much of the camera's
 colour the colour net's output keeps; 1 scales the input's RGB to the net's luma, so the net changes brightness only), `net_chroma_exp = 0.5`
 (0..1, default 1: the kept colour's chroma grows with the net's brightening r as r^exp; 1 keeps chroma per luma, 0
-keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.3` / `vibrance = 0.4` (the colour
+keeps the camera's absolute chroma), `wb_auto = 1` / `contrast = 0.1` / `vibrance = 0.4` (the colour
 step in the fused tone pass, each 0..1, default 0 = off: auto white balance strength (grey-world over near-neutral,
 unclipped pixels, EMA'd over about a second), a filmic S-curve on the luma about mid-grey, and a chroma boost that is
-largest on dull colours and mostly spares skin hues), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
+largest on dull colours and mostly spares skin hues; the S-curve raises face grain by its midtone slope, about 1 +
+0.44 x contrast), `contrast_local = 0.3` (0..1, default 0: the S-curve on the tone map's edge-aware base luma instead,
+in stops about mid-grey, flat 3 stops out, so detail and grain keep slope 1; runs the tone map's passes even at
+`tonemap = 0`), `dn_face = 0.5` (the denoise's weight on the face, default 1: below 1 the face keeps more of its own texture),
 `dn_gain = true` (default false: the denoiser's noise map is raised over the face by the face lift applied after it, in
 code values, so a lifted face is denoised for the noise it ends up with; presets in `win/presets/`),
 `tone_auto = 0.6,0.9` (default `off`: the tone map's shadow lift and FaceTone's face lift fade from full at a scene p95

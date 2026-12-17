@@ -148,12 +148,14 @@ pub struct NetMix {
 /// The fused pass's colour step (C1 K2), each 0..1 and 0 = off: `wb_auto`, how much of the auto white balance applies
 /// (grey-world over near-neutral, unclipped pixels of the pass's own input, EMA'd over about a second; the chain's
 /// pass only); `contrast`, a filmic S on the sRGB luma about mid-grey; `vibrance`, a chroma boost that is largest on
-/// dull colours and mostly spares skin hues.
+/// dull colours and mostly spares skin hues; `local`, a bounded S in stops on the tone map's edge-aware base luma
+/// (`LocalTone`), so detail and grain keep slope 1 (runs the tone map's passes even at `tonemap` 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ColourStep {
     pub wb_auto: f32,
     pub contrast: f32,
     pub vibrance: f32,
+    pub local: f32,
 }
 
 impl Default for NetMix {
@@ -612,8 +614,11 @@ impl PostChain {
         let state = &self.gpu_state;
 
         let mut cmd = gpu.begin()?;
-        let toning = self.tonemap > 0.0;
-        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, self.tone_mid, self.light_w as f32)? {
+        let local = self.look.colour.local;
+        let toning = self.tonemap > 0.0 || local > 0.0;
+        // contrast alone needs no scene mean: the mid knees, at strength 0
+        let mid = self.tone_mid || self.tonemap == 0.0;
+        let input = if toning && self.tone.record(&mut cmd, input, self.tonemap, mid, self.light_w as f32, local)? {
             self.tone.output()
         } else {
             input
@@ -652,7 +657,7 @@ impl PostChain {
         }
         let t = cmd.submit_wait()?;
         if toning {
-            self.tone.finish(self.tone_mid);
+            self.tone.finish(mid);
         }
 
         let any_mask = masks.iter().any(Option::is_some);

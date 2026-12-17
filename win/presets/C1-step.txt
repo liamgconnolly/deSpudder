@@ -12,5 +12,5 @@ net_level = true
 tonemap = 0
 net = 0
 wb_auto = 1
-contrast = 0.3
+contrast = 0.1
 vibrance = 0.4

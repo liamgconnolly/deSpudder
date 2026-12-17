@@ -1,4 +1,4 @@
-# C1 colour, K1+K2 stronger: contrast 0.5, vibrance 0.6 (on Liam's pick 4, do-no-harm B).
+# C1 colour, K1+K2 stronger: contrast 0.1 (was 0.5: grain), vibrance 0.6 (on Liam's pick 4, do-no-harm B).
 # Adaptive denoise that follows the measured noise (at most 8 codes), raised over the face by the face lift;
 # face lift capped at 1.1x; light fixes fade out in a lit scene; the colour net keeps the frame's brightness.
 dn = npu
@@ -12,5 +12,5 @@ net_level = true
 tonemap = 0
 net_chroma = 0.5
 wb_auto = 1
-contrast = 0.5
+contrast = 0.1
 vibrance = 0.6
