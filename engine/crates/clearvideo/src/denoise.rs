@@ -163,6 +163,22 @@ impl LowBand {
         Ok(())
     }
 
+    /// Whether the net is compiled and running (an error: it failed to open). Does not block.
+    pub fn poll_open(&mut self) -> Result<bool> {
+        if self.opening {
+            match self.rx.try_recv() {
+                Ok(r) => {
+                    r?;
+                    self.opening = false;
+                    eprintln!("clearvideo: denoiser net ready");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("denoiser thread ended"),
+            }
+        }
+        Ok(!self.opening)
+    }
+
     /// How many frames are kept: the net's lookahead (2, causal 0), the frame it is working on, and the newest.
     pub fn slots(&self) -> usize {
         if self.causal { 2 } else { 4 }
@@ -274,17 +290,7 @@ impl LowBand {
         self.idle = self.auto > 0.0 && sigma * lift < if self.idle { 1.5 } else { 1.0 };
         self.switches += (self.idle != was_idle) as u32;
         // idle: nothing sent; on waking the net starts its history again
-        if self.opening {
-            match self.rx.try_recv() {
-                Ok(r) => {
-                    r?;
-                    self.opening = false;
-                    eprintln!("clearvideo: denoiser net ready");
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("denoiser thread ended"),
-            }
-        }
+        self.poll_open()?;
         if !self.idle && !self.opening {
             self.map.fill(sigma / 255.0);
             if let Some(face) = self.face.filter(|_| lift != 1.0) {

@@ -1142,6 +1142,8 @@ mod win {
         bypass: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
+        /// A new denoiser compiling on its thread after a switch; `dn` keeps running until it is ready.
+        dn_next: Option<(&'static str, clearvideo::denoise::LowBand)>,
         /// settings `dn_gain`: the noise map follows the face lift (`LowBand::face_gain`).
         dn_gain: bool,
         /// settings `dn_early` (T1 K3): the denoiser's send in the middle of the frame, with the other nets.
@@ -1160,6 +1162,8 @@ mod win {
     struct Snap {
         dir: std::path::PathBuf,
         versions: Vec<(String, String)>,
+        /// Versions whose settings file could not be read: not run (an empty text would silently be the defaults).
+        unread: Vec<String>,
         frames: Vec<(Vec<u8>, Option<(Vec<f32>, u32, u32)>)>,
     }
 
@@ -1167,14 +1171,20 @@ mod win {
         /// The request file: "dir\t<folder>" then "version\t<label>\t<settings file>" lines ("live" for the
         /// settings file in force).
         fn parse(text: &str) -> Snap {
-            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], frames: vec![] };
+            let mut s = Snap { dir: std::path::PathBuf::from("."), versions: vec![], unread: vec![], frames: vec![] };
             for l in text.lines() {
                 let f: Vec<&str> = l.split('\t').collect();
                 match f[..] {
                     ["dir", d] => s.dir = d.into(),
                     ["version", name, path] => {
-                        let t = if path == "live" { app_file("settings.txt").and_then(|p| std::fs::read_to_string(p).ok()) } else { std::fs::read_to_string(path).ok() };
-                        s.versions.push((name.to_string(), t.unwrap_or_default()));
+                        let p = if path == "live" { app_file("settings.txt") } else { Some(path.into()) };
+                        match p.map(|p| (std::fs::read_to_string(&p), p)) {
+                            Some((Ok(t), _)) => s.versions.push((name.to_string(), t)),
+                            // no settings file in force: the defaults are what runs live
+                            None => s.versions.push((name.to_string(), String::new())),
+                            Some((Err(_), p)) if path == "live" && !p.exists() => s.versions.push((name.to_string(), String::new())),
+                            Some((Err(e), p)) => s.unread.push(format!("numbers\t{name}\tnot run: could not read {}: {e}", p.display())),
+                        }
                     }
                     _ => {}
                 }
@@ -1206,6 +1216,7 @@ mod win {
                 raw: None,
                 bypass: false,
                 dn: None,
+                dn_next: None,
                 dn_gain: false,
                 dn_early: false,
                 ae_want: None,
@@ -1251,22 +1262,24 @@ mod win {
                 eprintln!("settings: tonemap {v}{}, anchor unclipped {:?} floor {:?}", if m { " mid" } else { "" }, s.anchor_unclipped, s.anchor_floor);
                 self.bypass = s.bypass == Some(true);
                 eprintln!("settings: bypass {}, light auto {:?}", self.bypass, s.tone_auto);
-                let laver = s.dn_model.as_deref() == Some("laver");
+                let (laver, causal) = (s.dn_model.as_deref() == Some("laver"), s.dn_causal == Some(true));
+                let same = |(o, l): &(&str, clearvideo::denoise::LowBand), d: &str| {
+                    *o == d && l.laver == laver && (laver || l.causal == causal)
+                };
                 match s.dn_device() {
-                    None => self.dn = None,
-                    Some(d)
-                        if self.dn.as_ref().is_some_and(|(o, l)| {
-                            *o == d && l.laver == laver && (laver || l.causal == (s.dn_causal == Some(true)))
-                        }) => {}
+                    None => (self.dn, self.dn_next) = (None, None),
+                    Some(d) if self.dn.as_ref().is_some_and(|x| same(x, d)) => self.dn_next = None,
+                    Some(d) if self.dn_next.as_ref().is_some_and(|x| same(x, d)) => {}
                     Some(d) => {
-                        self.dn = None; // one net open at a time
-                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true), laver)
+                        // compiled on its own thread: the running net keeps going until the new one is ready
+                        let new = clearvideo::denoise::LowBand::open_default(d, causal, laver)
                             .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
                             .ok()
                             .map(|l| (d, l));
+                        if self.dn.is_some() { self.dn_next = new } else { self.dn = new }
                     }
                 }
-                if let Some((d, l)) = &mut self.dn {
+                for (d, l) in self.dn.iter_mut().chain(self.dn_next.iter_mut()) {
                     l.sigma = s.dn_sigma.unwrap_or(clearvideo::settings::DN_SIGMA);
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     l.auto = s.dn_auto.unwrap_or(clearvideo::settings::DN_AUTO);
@@ -1337,6 +1350,19 @@ mod win {
                 eprintln!("engine: faces: found in {found} of {runs} detections");
             }
             let face = self.pipe.scalars().and_then(|s| s.face);
+            if let Some((d, n)) = &mut self.dn_next {
+                match n.poll_open() {
+                    Ok(true) => {
+                        eprintln!("engine: denoiser on {d}: the new net takes over");
+                        self.dn = self.dn_next.take();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("engine: new denoiser on {d}: {e:#} (keeping the running one)");
+                        self.dn_next = None;
+                    }
+                }
+            }
             if let Some((d, l)) = &mut self.dn {
                 if let Some(r) = l.report() {
                     eprintln!("engine: {r}");
@@ -1485,6 +1511,7 @@ mod win {
             }
             let face0 = self.pipe.scalars().and_then(|s| s.face).map(|[x, y, w, h]| [x as usize, y as usize, w as usize, h as usize]);
             let mut lines = vec![format!("numbers\traw\t{}", clearvideo::snap::numbers(&raw[0], &raw[1], &raw[0], w, h, face0))];
+            lines.extend(job.unread.iter().cloned());
             let mut outs = vec![];
             let mut ts = time as u64 * 100;
             let mut spent = vec![];
