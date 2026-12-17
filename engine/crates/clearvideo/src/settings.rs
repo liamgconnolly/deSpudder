@@ -38,6 +38,9 @@ pub struct Settings {
     /// FastDVDnet's history restarts when the frame's mean moves by more than this many code values between frames
     /// (a light change; default 3, 0 = never).
     pub dn_reset: Option<f32>,
+    /// true: FastDVDnet without lookahead (its future frames mirrored from the past): one frame of delay instead of
+    /// three, three times the stage-1 work.
+    pub dn_causal: Option<bool>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -100,6 +103,10 @@ impl Settings {
                 "dn_sigma" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=60.0).contains(&x) => s.dn_sigma = Some(x),
                     _ => warn.push(format!("line {}: dn_sigma takes 0..60, got {v}", n + 1)),
+                },
+                "dn_causal" => match v {
+                    "true" | "false" => s.dn_causal = Some(v == "true"),
+                    _ => warn.push(format!("line {}: dn_causal takes true or false, got {v}", n + 1)),
                 },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),

@@ -513,7 +513,9 @@ threshold as a multiple of its default 1.5 sigma: detail below it is left unshar
 denoises the frame's 480x272 low band and the change is added back to the full frame, so fine detail is untouched;
 `npu`, `gpu`, `cpu` or `off`; the video lags three frames more; the net runs on that device and its change is added in the GPU input pass; needs `export_fastdvdnet.py`'s models), `dn_sigma = 8`
 (its noise level in code values), `dn_reset = 3` (its history restarts when the frame's mean moves by more than this
-many code values between frames, a light change, so it doesn't blend across it; 0 = never), `bypass = true`
+many code values between frames, a light change, so it doesn't blend across it; 0 = never), `dn_causal = true` (no lookahead: its two future frames
+are mirrored from the past, so the video lags one frame instead of three, for three times the net's first-stage work),
+`bypass = true`
 (no processing: the webcam through the same NV12 passes) and any look.toml key (`denoise = -2`, `sharpness`, ...). `label = C: tonemap 0.5` shows that text as a full
 title card in the camera's video for 3 s after the file changes, then the video returns. A key the file stops setting
 returns to its default (tonemap and tone_mid keep their last value).

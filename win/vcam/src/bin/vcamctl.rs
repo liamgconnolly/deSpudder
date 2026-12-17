@@ -1051,9 +1051,10 @@ mod win {
                 eprintln!("settings: bypass {}", self.bypass);
                 match s.dn_device() {
                     None => self.dn = None,
-                    Some(d) if self.dn.as_ref().is_some_and(|(o, _)| *o == d) => {}
+                    Some(d) if self.dn.as_ref().is_some_and(|(o, l)| *o == d && l.causal == (s.dn_causal == Some(true))) => {}
                     Some(d) => {
-                        self.dn = clearvideo::denoise::LowBand::open_default(d)
+                        self.dn = None; // one net open at a time
+                        self.dn = clearvideo::denoise::LowBand::open_default(d, s.dn_causal == Some(true))
                             .map_err(|e| eprintln!("settings: denoiser on {d}: {e:#} (off)"))
                             .ok()
                             .map(|l| (d, l));
@@ -1062,7 +1063,7 @@ mod win {
                 if let Some((d, l)) = &mut self.dn {
                     l.sigma = s.dn_sigma.unwrap_or(8.0);
                     l.reset = s.dn_reset.unwrap_or(3.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}", l.sigma, l.reset);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}", l.sigma, l.reset, l.causal);
                 }
                 self.card = s.label.filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
             }

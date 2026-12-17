@@ -51,6 +51,9 @@ pub struct VideoDenoiser {
     out: Box<[f32]>,
     /// The last push's wall times in ms, both stages: (copy in, infer, copy out).
     pub ms: [f32; 3],
+    /// Causal: the result is the newest frame's, its two missing future frames mirrored from the past (as FastDVDnet
+    /// pads a sequence's end): no lookahead, three stage-1 runs a frame instead of one.
+    pub causal: bool,
 }
 
 impl VideoDenoiser {
@@ -72,11 +75,12 @@ impl VideoDenoiser {
             Ok(Stage { _model: model, req })
         };
         let (s1, s2) = (stage(1)?, stage(2)?);
-        Ok(VideoDenoiser { _core: core, s1, s2, ins: VecDeque::new(), mid: VecDeque::new(), out: vec![0.0; DN_LEN].into(), ms: [0.0; 3] })
+        Ok(VideoDenoiser { _core: core, s1, s2, ins: VecDeque::new(), mid: VecDeque::new(), out: vec![0.0; DN_LEN].into(), ms: [0.0; 3], causal: false })
     }
 
     /// Takes the newest frame's low band (`[3][DN_H][DN_W]` RGB in [0, 1]) and the noise SD (code values / 255).
-    /// Returns (the input, the denoised) of the frame two before it, once five frames are in.
+    /// Returns (the input, the denoised) of the frame two before it, once five frames are in (causal: of this frame,
+    /// once three are in).
     pub fn push(&mut self, rgb: &[f32], sigma: f32) -> Result<Option<(&[f32], &[f32])>> {
         ensure!(rgb.len() == DN_LEN, "denoiser input: {} floats, expected {DN_LEN}", rgb.len());
         self.ms = [0.0; 3];
@@ -85,6 +89,18 @@ impl VideoDenoiser {
         self.ins.push_back(slot);
         if self.ins.len() < 3 {
             return Ok(None);
+        }
+        if self.causal {
+            // stage-1 centres t-1, t and the mirrored t+1: (t-2, t-1, t), (t-1, t, t-1), (t, t-1, t-2)
+            while self.mid.len() < 3 {
+                self.mid.push_back(vec![0.0; DN_LEN].into());
+            }
+            let [a, b, c] = [&self.ins[0], &self.ins[1], &self.ins[2]];
+            for (k, ins) in [[a, b, c], [b, c, b], [c, b, a]].into_iter().enumerate() {
+                self.s1.run(ins.map(|x| &x[..]), sigma, &mut self.mid[k], &mut self.ms)?;
+            }
+            self.s2.run([&self.mid[0], &self.mid[1], &self.mid[2]], sigma, &mut self.out, &mut self.ms)?;
+            return Ok(Some((&self.ins[2], &self.out)));
         }
         let mut m = if self.mid.len() == 3 { self.mid.pop_front().unwrap() } else { vec![0.0; DN_LEN].into() };
         self.s1.run([&self.ins[0], &self.ins[1], &self.ins[2]], sigma, &mut m, &mut self.ms)?;

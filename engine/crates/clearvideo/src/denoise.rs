@@ -26,6 +26,8 @@ const LH: usize = H / 4;
 type NetOut = Result<(Option<(Vec<f32>, Vec<f32>)>, [f32; 3])>;
 
 pub struct LowBand {
+    /// No lookahead: the frames are delayed by one, not three.
+    pub causal: bool,
     /// The net runs on its own thread, one frame behind: (low band, sigma, restart first) in, its answer out.
     tx: mpsc::SyncSender<(Vec<f32>, f32, bool)>,
     rx: mpsc::Receiver<NetOut>,
@@ -47,14 +49,16 @@ pub struct LowBand {
 }
 
 impl LowBand {
-    pub fn open(models_dir: &Path, device: &str) -> Result<LowBand> {
+    /// `causal`: no lookahead (`VideoDenoiser::causal`), one frame of delay instead of three.
+    pub fn open(models_dir: &Path, device: &str, causal: bool) -> Result<LowBand> {
         let (tx, wrx) = mpsc::sync_channel::<(Vec<f32>, f32, bool)>(1);
         let (wtx, rx) = mpsc::sync_channel::<NetOut>(1);
         let (dir, device) = (models_dir.to_path_buf(), device.to_string());
         // opened on its thread, so the OpenVINO objects never cross threads
         std::thread::Builder::new().name("dn-net".into()).spawn(move || {
             let mut net = match VideoDenoiser::open(&dir, &device) {
-                Ok(n) => {
+                Ok(mut n) => {
+                    n.causal = causal;
                     let _ = wtx.send(Ok((None, [0.0; 3])));
                     n
                 }
@@ -75,13 +79,13 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, sigma: 8.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
-    pub fn open_default(device: &str) -> Result<LowBand> {
+    pub fn open_default(device: &str, causal: bool) -> Result<LowBand> {
         let prepared = cv_npu::models_dir();
-        LowBand::open(prepared.parent().unwrap_or(&prepared), device)
+        LowBand::open(prepared.parent().unwrap_or(&prepared), device, causal)
     }
 
     /// Replaces `nv12` (tight 1920x1080, taken at `time`) with the frame three before it and returns that frame's time
@@ -97,10 +101,12 @@ impl LowBand {
         let restart = self.reset > 0.0 && self.prev.len() == DN_LEN && light_change(&self.prev, &self.low, self.reset);
         self.resets += restart as u32;
         self.prev.clone_from(&self.low);
-        let mut slot = if self.frames.len() == 4 { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
+        // kept: the net's lookahead (2, causal 0), the frame it is working on, and this one
+        let keep = if self.causal { 2 } else { 4 };
+        let mut slot = if self.frames.len() == keep { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
         slot.copy_from_slice(nv12);
         self.frames.push_back((time, slot));
-        // the answer for the last frame pushed (t-1): the denoised t-3, which is frames[0] once four are kept
+        // the answer for the last frame pushed (t-1): the denoised t-3 (causal: t-1), which is frames[0] once full
         let t2 = std::time::Instant::now();
         let (done, net_ms) = if self.pending { self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))?? } else { (None, [0.0; 3]) };
         let t3 = std::time::Instant::now();
