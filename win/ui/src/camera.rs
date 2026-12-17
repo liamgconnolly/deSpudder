@@ -211,6 +211,7 @@ unsafe fn reader(sh: &Mutex<Shared>, rx: &mpsc::Receiver<()>, ctx: &egui::Contex
                 continue;
             }
             if why == State::Unsupported {
+                drop((rd, src));
                 unsupported(sh, rx, ctx);
                 break;
             }

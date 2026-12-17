@@ -363,7 +363,7 @@ mod app {
                 (Some(_), State::Busy) => Some("The webcam is in use by another app."),
                 (Some(_), State::Locked) => Some("Another app is using the deSpudder camera. Retrying."),
                 (Some(_), State::Stale) => Some("No picture for 5 s. Log: %ProgramData%\\deSpudder\\logs\\vcamsrc.log"),
-                (Some(_), State::Unsupported) => Some("Unsupported format"),
+                (Some(_), State::Unsupported) => Some("Unsupported format. Pause and resume to try again."),
                 (Some(_), State::NoMf) => Some("Media Foundation did not start: no preview."),
                 (Some(_), State::Live) if !self.picture => Some("Starting the webcam. This takes about 15 s."),
                 (Some(_), State::Live) => None,
