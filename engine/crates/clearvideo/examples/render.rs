@@ -87,6 +87,7 @@ fn main() -> Result<()> {
             l.auto = settings.dn_auto.unwrap_or(0.0);
             l.face_w = settings.dn_face.unwrap_or(1.0);
             l.mix = settings.dn_mix.unwrap_or(1.0);
+            l.wait_open()?;
             eprintln!("render: denoiser on {d}, sigma {}, reset {}, causal {} (the output lags the input by {} frames)", l.sigma, l.reset, l.causal, if l.causal { 1 } else { 3 });
             Some(l)
         }

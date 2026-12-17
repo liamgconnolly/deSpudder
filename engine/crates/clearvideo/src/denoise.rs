@@ -38,6 +38,8 @@ pub struct LowBand {
     tx: mpsc::SyncSender<(Vec<f32>, Vec<f32>, bool)>,
     rx: mpsc::Receiver<NetOut>,
     pending: bool,
+    /// The net is still compiling on its thread.
+    opening: bool,
     /// `process`: the last four full frames and their times.
     frames: VecDeque<(i64, Vec<u8>)>,
     /// `begin`: the times of the frames in the slots, oldest first, and how many frames came in.
@@ -113,13 +115,15 @@ impl LowBand {
                 }
             }
         })?;
-        rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
+        // not waited for: an NPU compile (LaverNet: 19 s uncached) would stop the stream; frames pass unfiltered
+        // until the net is ready (`send` polls), or `wait_open` blocks
         Ok(LowBand {
             causal,
             laver,
             tx,
             rx,
             pending: false,
+            opening: true,
             frames: VecDeque::new(),
             slot_times: VecDeque::new(),
             count: 0,
@@ -148,6 +152,15 @@ impl LowBand {
     pub fn open_default(device: &str, causal: bool, laver: bool) -> Result<LowBand> {
         let prepared = cv_npu::models_dir();
         LowBand::open(prepared.parent().unwrap_or(&prepared), device, causal, laver)
+    }
+
+    /// Blocks until the net is compiled (offline renders, where every frame should be filtered).
+    pub fn wait_open(&mut self) -> Result<()> {
+        if self.opening {
+            self.rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
+            self.opening = false;
+        }
+        Ok(())
     }
 
     /// How many frames are kept: the net's lookahead (2, causal 0), the frame it is working on, and the newest.
@@ -261,7 +274,18 @@ impl LowBand {
         self.idle = self.auto > 0.0 && sigma * lift < if self.idle { 1.5 } else { 1.0 };
         self.switches += (self.idle != was_idle) as u32;
         // idle: nothing sent; on waking the net starts its history again
-        if !self.idle {
+        if self.opening {
+            match self.rx.try_recv() {
+                Ok(r) => {
+                    r?;
+                    self.opening = false;
+                    eprintln!("clearvideo: denoiser net ready");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("denoiser thread ended"),
+            }
+        }
+        if !self.idle && !self.opening {
             self.map.fill(sigma / 255.0);
             if let Some(face) = self.face.filter(|_| lift != 1.0) {
                 weigh_face(&mut self.map, DN_W * DN_H, face, lift);
@@ -270,10 +294,10 @@ impl LowBand {
                 .send((low.to_vec(), self.map.clone(), restart || was_idle))
                 .map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
         }
-        self.pending = !self.idle;
+        self.pending = !self.idle && !self.opening;
         self.row[0] = low_ms;
         self.row[6] = self.noise.unwrap_or(0.0);
-        self.row[7] = if self.idle { 0.0 } else { sigma };
+        self.row[7] = if self.idle || self.opening { 0.0 } else { sigma };
         self.times.push(self.row);
         Ok(())
     }

@@ -1512,6 +1512,9 @@ mod win {
                 if !warn.is_empty() {
                     l += &format!(" (ignored: {})", warn.join("; "));
                 }
+                if [s.dn.is_some(), s.dn_model.is_some(), s.dn_mix.is_some(), s.dn_sigma.is_some()].contains(&true) {
+                    l += " (dn keys are not applied in a snap: every version gets the live denoiser's correction)";
+                }
                 lines.push(l);
                 outs.push((name.clone(), std::mem::take(&mut out[0])));
                 spent.push(format!("{name} {:.0}", t_v.elapsed().as_secs_f64() * 1e3));
