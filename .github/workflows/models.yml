@@ -1,0 +1,45 @@
+# R5: the models the installed engine reads, built from their pinned, sha256-checked sources by the same recipe as
+# win/README.md "Steps 1-3", as one zip to extract into C:\ProgramData\deSpudder\models (prepared\ and the FastDVDnet
+# stages). Kept apart from the MSI: the SVDLUT weights are non-commercial (PPR10K), so they ship separately from the
+# GPL binaries, with NOTICE beside them.
+name: models
+on:
+  push:
+    paths: [".github/workflows/models.yml", "win/fetch_models.py", "win/export_*.py", "win/prep_models.py", "bench/export_heads.py"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      DESPUDDER_DATA: ${{ github.workspace }}\data
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}\venv
+      OPENVINO_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --project win --locked
+      - run: uv run --project win python win\fetch_models.py
+      - run: uv run --project win python win\export_svdlut.py
+      - run: uv run --project win python win\export_fastdvdnet.py
+      - run: uv run --project win python win\prep_models.py
+      - run: |
+          $env:CLEARVIDEO_WEIGHTS = "$env:DESPUDDER_DATA\models\weights"
+          uv run --project win python bench\export_heads.py --out "$env:DESPUDDER_DATA\models\prepared"
+      - name: Pack
+        shell: pwsh
+        run: |
+          $m = "$env:DESPUDDER_DATA\models"
+          if (-not (Test-Path "$m\prepared\manifest.json")) { throw "no manifest.json" }
+          $stage = New-Item -ItemType Directory "pack\models\prepared" -Force
+          Copy-Item "$m\prepared\*" $stage -Exclude cache -Recurse
+          Copy-Item "$m\fastdvdnet_s*_480x272.onnx" "pack\models"
+          Copy-Item NOTICE, LICENSE "pack\models"
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path "pack\models\*" -DestinationPath dist\models.zip
+          Get-ChildItem -Recurse -File pack\models | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.FullName.Substring((Resolve-Path pack\models).Path.Length + 1))" } | Set-Content dist\CONTENTS.txt
+          Get-FileHash dist\models.zip | ForEach-Object { "$($_.Hash)  models.zip" } | Set-Content dist\SHA256.txt
+          Get-Content dist\CONTENTS.txt, dist\SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: models
+          path: dist/*

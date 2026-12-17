@@ -646,9 +646,10 @@ Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
 - `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
 - The logon task "deSpudder": `vcamctl serve --enhance` for each user who signs in, with no window.
 
-The models are not in the MSI (a pinned, sha256-checked release asset later). Until then copy the prepared models
-(`$D\models\prepared\*`: `manifest.json`, the nets, `svdlut_ppr10k_b_heads.bin`, the FastDVDnet stages) into
-`C:\ProgramData\deSpudder\models` from an elevated shell. vcamctl uses `$D\models\prepared` while that has a
+The models are not in the MSI: the `models` workflow builds them as an artifact (`models.zip`, with its SHA256 and
+NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shell, so that
+`C:\ProgramData\deSpudder\models\prepared\manifest.json` exists (the FastDVDnet stages sit in `models` itself, as in
+`$D\models`). vcamctl uses `$D\models\prepared` while that has a
 `manifest.json` (or `$DESPUDDER_DATA`), else the ProgramData folder, and then keeps OpenVINO's compiled-model cache in
 `%LOCALAPPDATA%\deSpudder\cache`.
 

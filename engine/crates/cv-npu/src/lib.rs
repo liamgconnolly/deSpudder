@@ -39,7 +39,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// The prepared models (`manifest.json`) and `svdlut_ppr10k_b_heads.bin`: `<data>/models/prepared`, `<data>` being
 /// `$DESPUDDER_DATA`, else `~/Projects/deSpudder` (`%USERPROFILE%` on Windows), as `win/fetch_models.py` has it. When
-/// `$DESPUDDER_DATA` is unset and that folder has no manifest: the installer's `%ProgramData%\deSpudder\models` if it
+/// `$DESPUDDER_DATA` is unset and that folder has no manifest: the installer's `%ProgramData%\deSpudder\models\prepared` if it
 /// has one.
 pub fn models_dir() -> PathBuf {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -47,9 +47,10 @@ pub fn models_dir() -> PathBuf {
     models_dir_from(var("DESPUDDER_DATA"), &home, installed_models())
 }
 
-/// `%ProgramData%\deSpudder\models`, where the installed release keeps the models (users may only read it).
+/// `%ProgramData%\deSpudder\models\prepared`, where the installed release keeps the models as the dev folder has
+/// them (the FastDVDnet stages one level up, in `models`; users may only read it).
 fn installed_models() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").filter(|v| !v.is_empty()).map(|p| PathBuf::from(p).join("deSpudder").join("models"))
+    std::env::var_os("ProgramData").filter(|v| !v.is_empty()).map(|p| PathBuf::from(p).join("deSpudder").join("models").join("prepared"))
 }
 
 fn models_dir_from(data: Option<PathBuf>, home: &Path, installed: Option<PathBuf>) -> PathBuf {
@@ -97,7 +98,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("cv-npu-paths-{}", std::process::id()));
         let home = tmp.join("home");
         let dev = home.join("Projects").join("deSpudder").join("models").join("prepared");
-        let inst = tmp.join("pd").join("deSpudder").join("models");
+        let inst = tmp.join("pd").join("deSpudder").join("models").join("prepared");
         let pick = |data: Option<PathBuf>| models_dir_from(data, &home, Some(inst.clone()));
         // No manifest anywhere: the dev path, so the error names the folder the dev recipes fill.
         assert_eq!(pick(None), dev);
