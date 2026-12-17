@@ -1,4 +1,4 @@
-# Builds the release MSI (R5 step 1; win/README.md, "Release installer (MSI)"): vcamctl.exe and vcamsrc.dll, the
+# Builds the release MSI (R5 step 1; win/README.md, "Release installer (MSI)"): vcamctl.exe, vcamsrc.dll and deSpudder.exe, the
 # OpenVINO runtime the engine loads (NPU and GPU plugins, from the wheel win/uv.lock pins), the VC++ runtime OpenVINO
 # needs (app-local), packed by WiX into one per-machine MSI. Unsigned for now (R5 K1). Models are not in it.
 # A tag v<x.y.z>[-rc.N] also builds the models zip (models.yml) and makes a DRAFT GitHub release with the MSI, the zip,
@@ -41,11 +41,16 @@ jobs:
       - run: rustup toolchain install; cargo build --release --locked
         working-directory: win/vcam
         shell: pwsh
+      # the settings app (deSpudder.exe); it uses the VC++ runtime staged below
+      - run: rustup toolchain install; cargo build --release --locked
+        working-directory: win/ui
+        shell: pwsh
       - name: Stage the files
         shell: pwsh
         run: |
           $s = "$env:RUNNER_TEMP\stage"; New-Item -ItemType Directory -Force $s | Out-Null
-          Copy-Item win/vcam/target/release/vcamctl.exe, win/vcam/target/release/vcamsrc.dll, LICENSE, NOTICE, win/installer/task.xml, win/installer/msi.ps1 $s
+          Copy-Item win/vcam/target/release/vcamctl.exe, win/vcam/target/release/vcamsrc.dll, win/ui/target/release/deSpudder.exe, LICENSE, NOTICE, win/installer/task.xml, win/installer/msi.ps1 $s
+          New-Item -ItemType Directory -Force "$s\presets" | Out-Null; Copy-Item win/presets/defaults.txt "$s\presets"
           Invoke-WebRequest $env:OV_WHEEL -OutFile "$env:RUNNER_TEMP\ov.zip"
           if ((Get-FileHash "$env:RUNNER_TEMP\ov.zip" -Algorithm SHA256).Hash -ne $env:OV_SHA256) { throw "openvino wheel: sha256 mismatch" }
           Expand-Archive "$env:RUNNER_TEMP\ov.zip" "$env:RUNNER_TEMP\ov"

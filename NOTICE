@@ -58,6 +58,13 @@ Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font Lice
     outside the repository; no font file is bundled.
   - License: https://github.com/googlefonts/noto-emoji/blob/main/LICENSE
 
+egui and eframe (https://github.com/emilk/egui), MIT OR Apache-2.0
+  - win/ui (deSpudder.exe) is built with them. Their default fonts are compiled into deSpudder.exe:
+    Ubuntu Light (Ubuntu Font Licence 1.0), Hack (MIT; with Bitstream Vera, Bitstream Vera Licence), Noto Emoji
+    (SIL Open Font License 1.1), emoji-icon-font (MIT) and egui's icon font.
+  - Licence texts: https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts/fonts
+    (UFL.txt, OFL.txt, Hack-Regular.txt, emoji-icon-font-mit-license.txt, egui-icons.txt)
+
 VCamSample (https://github.com/smourier/VCamSample), MIT License, Copyright (c) 2024-2026 Simon Mourier
   - win/vcam's media source is "a Rust port of the structure of smourier/VCamSample's VCamSampleSource (MIT)"
     (win/vcam/src/lib.rs). .github/workflows/vcamsample.yml builds the unmodified sample and ships its LICENSE with it.

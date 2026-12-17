@@ -41,29 +41,27 @@ It sits between the webcam and your apps and shows up as an ordinary camera. Not
 Download the MSI, the models zip and `SHA256SUMS` from the latest
 [release](https://github.com/liamgconnolly/deSpudder/releases) and follow its notes. In short: install the MSI, unzip
 the models into `%ProgramData%\deSpudder\models`, then sign out and back in. Pick the "deSpudder probe" camera in
-your app.
+your app. To upgrade, run the new MSI over the old one.
 
 The installer is unsigned for now, so SmartScreen warns before it runs ("More info", then "Run anyway").
 
 ## Use and tune
 
-The defaults need no tuning. To change the look, edit `%APPDATA%\deSpudder\settings.txt` (`key = value` lines; changes
-apply live) or use `vcamctl set`, `vcamctl preset` and `vcamctl snap`. Every setting is listed in
-[win/README.md](win/README.md).
+Open **deSpudder** from the Start menu to see the picture and change the look: light, colour, denoise and face
+controls, presets, a Raw switch and side-by-side snapshots. The defaults need no tuning. Settings live in
+`%APPDATA%\deSpudder\settings.txt` and apply live; `vcamctl set`, `preset` and `snap` do the same from a terminal.
+Every setting is listed in [win/README.md](win/README.md).
 
 ## How it works
 
-```mermaid
-flowchart LR
-  cam[Webcam] --> pre[Arc GPU: clean]
-  pre --> nets[Intel NPU: nets]
-  pre --> post[Arc GPU: finish]
-  nets --> post
-  post --> vcam[Windows virtual camera]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
+  <img src="docs/how-it-works-light.svg" width="880" alt="Webcam to GPU clean-up, small copies to the NPU nets, GPU finishing, then the virtual camera that your apps read">
+</picture>
 
-Frames stay on the GPU from capture to output. The nets run on the NPU through OpenVINO, image work on the GPU
-through Vulkan, and capture and the virtual camera use Media Foundation.
+Each webcam frame is copied to the GPU once and stays there until the virtual camera hands it to your app. Image
+work runs on the Arc GPU through Vulkan; the nets get small copies and run on the NPU through OpenVINO. Capture and the
+virtual camera use Media Foundation.
 
 ## Building
 

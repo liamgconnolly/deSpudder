@@ -656,7 +656,8 @@ The `release` workflow (`.github/workflows/release.yml`, run on demand or on a c
 `deSpudder-X.Y.Z[-rc.N].msi` (ProductVersion X.Y.Z) and the models zip, and makes a draft GitHub release of both. One per-machine MSI, one admin prompt.
 Tested only on Liam's Framework Laptop 13 Pro (once step 2 runs). It installs:
 
-- `C:\Program Files\deSpudder`: vcamctl.exe, vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
+- `C:\Program Files\deSpudder`: vcamctl.exe, deSpudder.exe (the settings app, with an all-users Start menu entry
+  "deSpudder"), vcamsrc.dll (its COM class written as `regsvr32` would), the OpenVINO
   runtime of the pinned wheel (NPU and GPU plugins only; vcamctl loads it from beside itself, so no PATH change), the
   VC++ runtime OpenVINO needs, LICENSE, NOTICE, and the installer's `task.xml` and `msi.ps1`.
 - `C:\ProgramData\deSpudder\logs` and `models` with `vcam.ps1`'s ACLs (models: Users may read).
@@ -673,7 +674,7 @@ NOTICE). Extract it into `C:\ProgramData\deSpudder\models` from an elevated shel
        msiexec /i $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-install.log       # one admin prompt
        msiexec /x $D\bin\msi\deSpudder-0.0.<run>.msi /l*v $D\results\msi-uninstall.log     # undo (or Settings > Apps)
 
-Uninstall stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera, restarts
+Uninstall (and an upgrade) stops the installed vcamctl and deSpudder.exe; uninstall also deletes the task, removes a leftover "deSpudder probe" camera, restarts
 FrameServer and FrameServerMonitor if they hold vcamsrc.dll (open camera apps lose the camera briefly), and deletes
 both folders with the models and logs. Per-user files stay: `%APPDATA%\deSpudder` (settings) and
 `%LOCALAPPDATA%\deSpudder` (cache, camera-restore.json); delete them by hand. Do not mix with `vcam.ps1`: run
@@ -691,8 +692,12 @@ screen capture unless "Allow screen capture" in the toolbar's Menu is ticked, fo
        gh run download $run -R liamgconnolly/deSpudder -n ui --dir $D\bin\ui   # the mftool workflow's `ui` artifact
        & $D\bin\ui\deSpudder.exe
 
+"Compare with stock" saves one snap with a third panel, the last frame of `$D\recordings\stock.nv12` (one take
+recorded with Realtek's processing on and Windows' default camera settings; the light may differ from now).
+
 Close it for runs of record (its preview is a second camera client). Don't run `vcamctl cycle` with it open: both
-write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets`.
+write settings.txt. Undo: delete `deSpudder.exe`; its presets are in `%APPDATA%\deSpudder\presets` and its start,
+exit and panic lines in `%LOCALAPPDATA%\deSpudder\ui.log`.
 
 win/ui/Cargo.lock also pins the engine crates' dependencies: after changing them run `cargo update -p clearvideo` in
 win/ui, or the `ui` build fails `--locked`.

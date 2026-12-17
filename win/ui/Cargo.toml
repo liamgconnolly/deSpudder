@@ -1,6 +1,6 @@
 [package]
 name = "despudder-ui"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
@@ -26,6 +26,10 @@ windows = { version = "0.101", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# the logo as deSpudder.exe's icon (Explorer, Start menu, taskbar)
+winresource = "0.1"
 
 [dev-dependencies]
 # the version wgpu 30 uses: the preview's WGSL is parsed and validated in a test, not first on the laptop

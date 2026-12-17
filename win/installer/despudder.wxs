@@ -1,7 +1,7 @@
 <!--
   deSpudder release installer (WiX v5, per-machine, unsigned for now: R5 K1). Built by .github/workflows/release.yml:
     wix build despudder.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=0.1.N -d Stage=<folder>
-  Stage holds vcamctl.exe, vcamsrc.dll, the OpenVINO runtime, the VC++ runtime, LICENSE, NOTICE, task.xml, msi.ps1.
+  Stage holds vcamctl.exe, vcamsrc.dll, deSpudder.exe (the settings app, win/ui), the OpenVINO runtime, the VC++ runtime, LICENSE, NOTICE, task.xml, msi.ps1.
   Installs what win/vcam/vcam.ps1 installs by hand, plus vcamctl and the logon task. Models are not in the MSI.
   Undo: msiexec /x deSpudder-<version>.msi (or Settings > Apps).
 -->
@@ -33,8 +33,11 @@
             Message="A development install of the deSpudder camera (made with vcam.ps1) is registered on this PC: [DEVVCAM]. Stop any running vcamctl, then in an administrator PowerShell in the repository's win\vcam folder run: powershell -ExecutionPolicy Bypass -File .\vcam.ps1 undo. Then run this installer again." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="deSpudder" />
+      <Directory Id="INSTALLFOLDER" Name="deSpudder">
+        <Directory Id="PRESETSFOLDER" Name="presets" />
+      </Directory>
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="DATAFOLDER" Name="deSpudder">
         <Directory Id="LOGSFOLDER" Name="logs" />
@@ -45,7 +48,21 @@
     <Feature Id="Main">
       <Files Directory="INSTALLFOLDER" Include="$(Stage)\*">
         <Exclude Files="$(Stage)\vcamsrc.dll" />
+        <Exclude Files="$(Stage)\deSpudder.exe" />
       </Files>
+
+      <!-- The empty preset: the app and vcamctl find presets\ beside the exe; a click on it resets every setting. -->
+      <Component Directory="PRESETSFOLDER">
+        <File Id="presetDefaults" Source="$(Stage)\presets\defaults.txt" KeyPath="yes" />
+      </Component>
+
+      <!-- The settings and preview app, with its Start menu entry (all users). -->
+      <Component Directory="INSTALLFOLDER">
+        <File Id="ui" Source="$(Stage)\deSpudder.exe" KeyPath="yes">
+          <Shortcut Id="uiStart" Directory="ProgramMenuFolder" Name="deSpudder" WorkingDirectory="INSTALLFOLDER"
+                    Description="deSpudder settings and preview" />
+        </File>
+      </Component>
 
       <!-- What vcamsrc.dll's DllRegisterServer writes (win/vcam/src/lib.rs; CLSID_VCAM in proto.rs), and on uninstall
            the whole CLSID key goes, as DllUnregisterServer's RegDeleteTree does. -->

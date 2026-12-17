@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 268" width="880" height="268" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<style>.t{font-size:15px;font-weight:600;fill:#e6edf3;text-anchor:middle}.s{font-size:12px;fill:#9198a1;text-anchor:middle}.l{font-size:11px;fill:#9198a1;text-anchor:middle;letter-spacing:.06em}</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#656c76"/></marker></defs>
+<rect x="2" y="150" width="170" height="76" rx="12" fill="#161b22" stroke="#3d444d" stroke-width="1.5"/><text x="87.0" y="182.0" class="t">Webcam</text><text x="87.0" y="202.0" class="s">1080p, 30 fps</text><text x="87.0" y="218.0" class="s">Media Foundation</text>
+<rect x="236" y="150" width="170" height="76" rx="12" fill="#0c2d6b" stroke="#1f6feb" stroke-width="1.5"/><text x="321.0" y="182.0" class="t">Clean</text><text x="321.0" y="202.0" class="s">deblock, denoise</text><text x="321.0" y="218.0" class="s">Arc GPU (Vulkan)</text>
+<rect x="470" y="150" width="170" height="76" rx="12" fill="#0c2d6b" stroke="#1f6feb" stroke-width="1.5"/><text x="555.0" y="182.0" class="t">Finish</text><text x="555.0" y="202.0" class="s">colour, light, face lighting</text><text x="555.0" y="218.0" class="s">Arc GPU (Vulkan)</text>
+<rect x="704" y="150" width="170" height="76" rx="12" fill="#0f3d1f" stroke="#2ea043" stroke-width="1.5"/><text x="789.0" y="182.0" class="t">Your apps</text><text x="789.0" y="202.0" class="s">virtual camera</text><text x="789.0" y="218.0" class="s">Teams, Zoom, Meet, OBS</text>
+<rect x="330" y="14" width="210" height="80" rx="12" fill="#271052" stroke="#8957e5" stroke-width="1.5"/><text x="435.0" y="48.0" class="t">Nets</text><text x="435.0" y="68.0" class="s">denoiser, colour, faces</text><text x="435.0" y="84.0" class="s">Intel NPU (OpenVINO)</text>
+<path d="M172 188.0 L232 188.0" stroke="#656c76" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<path d="M406 188.0 L466 188.0" stroke="#656c76" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<path d="M640 188.0 L700 188.0" stroke="#656c76" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<path d="M351.0 150 L380 96" stroke="#656c76" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<path d="M490 96 L525.0 147" stroke="#656c76" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<text x="356" y="128" class="s" style="text-anchor:end">small copies</text>
+<text x="440" y="260" class="l">EACH FRAME IS COPIED TO THE GPU ONCE AND STAYS THERE UNTIL YOUR APP READS IT</text>
+</svg>

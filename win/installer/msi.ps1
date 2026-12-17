@@ -2,7 +2,7 @@
 # hidden, as SYSTEM:
 #   start      registers the logon task "deSpudder" from task.xml (vcamctl serve --enhance for every user who signs in,
 #              not elevated, no console window: conhost --headless; on battery too; no time limit) and starts it now
-#   stop       stops the installed vcamctl, deletes the task, removes a leftover "deSpudder probe" camera device and, if
+#   stop       stops the installed vcamctl and settings app (deSpudder.exe), deletes the task, removes a leftover "deSpudder probe" camera device and, if
 #              the camera services still hold vcamsrc.dll, restarts them (as win/vcam/vcam.ps1 undo does)
 #   uninstall  stop, then deletes C:\ProgramData\deSpudder (logs, models)
 param([Parameter(Mandatory)][ValidateSet("start", "stop", "uninstall")][string]$Action)
@@ -16,8 +16,8 @@ if ($Action -eq "start") {
     exit 0
 }
 
-# Only the installed vcamctl: a dev copy run from elsewhere is left alone.
-Get-Process vcamctl -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$PSScriptRoot\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+# Only the installed copies: a dev copy run from elsewhere is left alone.
+Get-Process vcamctl, deSpudder -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$PSScriptRoot\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
 # A session camera goes away when its process ends; one left by a crash stays until removed.
 Start-Sleep 2
