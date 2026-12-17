@@ -1478,7 +1478,9 @@ mod win {
             let mut lines = vec![format!("numbers\traw\t{}", clearvideo::snap::numbers(&raw[0], &raw[1], &raw[0], w, h, face0))];
             let mut outs = vec![];
             let mut ts = time as u64 * 100;
+            let mut spent = vec![];
             for (name, text) in &job.versions {
+                let t_v = Instant::now();
                 let (s, warn) = Settings::parse(text);
                 s.apply(&mut self.pipe);
                 let tm = s.tonemap.unwrap_or(f32::from_bits(TONEMAP.load(Ordering::Relaxed)));
@@ -1503,7 +1505,10 @@ mod win {
                 }
                 lines.push(l);
                 outs.push((name.clone(), std::mem::take(&mut out[0])));
+                spent.push(format!("{name} {:.0}", t_v.elapsed().as_secs_f64() * 1e3));
             }
+            // where a slow snap goes (each version is SETTLE + 2 engine passes, sharing the GPU and NPU with the live stream)
+            eprintln!("snap: ms per version: {}; compose and write follow", spent.join(", "));
             let mut panels = vec![("raw".to_string(), &raw[0][..])];
             panels.extend(outs.iter().map(|(n, o)| (n.clone(), &o[..])));
             let (rgb, ow, oh) = clearvideo::snap::compose(&panels, w, h);

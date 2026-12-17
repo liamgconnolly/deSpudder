@@ -23,6 +23,23 @@ pub fn temporal_noise(a: &[u8], b: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]
     (sd(s, s2, (w * h) as f64), sd(bs, bs2, blocks.len() as f64), sum / (w * h) as f64)
 }
 
+/// Grain within one frame over box [x, y, w, h] of a luma plane (row pitch `pitch`): the SD of each pixel's difference
+/// from its 3x3 mean (box interior). Unlike `temporal_noise` it does not need two independent frames (the snap's two
+/// frames share the engine's temporal history, so their difference understates the grain).
+pub fn spatial_grain(f: &[u8], pitch: usize, [x, y, w, h]: [usize; 4]) -> f64 {
+    let (mut s, mut s2, mut n) = (0.0, 0.0, 0.0);
+    for r in y + 1..(y + h).saturating_sub(1) {
+        for c in x + 1..(x + w).saturating_sub(1) {
+            let m: u32 = (r - 1..=r + 1)
+                .map(|rr| f[rr * pitch + c - 1..=rr * pitch + c + 1].iter().map(|&v| v as u32).sum::<u32>())
+                .sum();
+            let d = f[r * pitch + c] as f64 - m as f64 / 9.0;
+            (s, s2, n) = (s + d, s2 + d * d, n + 1.0);
+        }
+    }
+    if n == 0.0 { 0.0 } else { (s2 / n - (s / n).powi(2)).max(0.0).sqrt() }
+}
+
 /// CIELAB (D65) of pixel (`xx`, `yy`) of a BT.709 full-range NV12 frame `w0` pixels wide and `h0` high.
 pub fn lab_px(f: &[u8], w0: usize, h0: usize, xx: usize, yy: usize) -> [f64; 3] {
     let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
@@ -121,6 +138,15 @@ pub fn de2000([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_grain_of_flat_and_checker() {
+        let flat = vec![100u8; 64 * 64];
+        assert_eq!(spatial_grain(&flat, 64, [0, 0, 64, 64]), 0.0);
+        let checker: Vec<u8> = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 110 } else { 90 }).collect();
+        // each pixel is 10 from the mean of the two levels; its 3x3 mean is 1/9 of the way back: 10 * 8/9
+        assert!((spatial_grain(&checker, 64, [0, 0, 64, 64]) - 80.0 / 9.0).abs() < 1e-9);
+    }
 
     #[test]
     fn lab_means_reads_grey_and_warm() {

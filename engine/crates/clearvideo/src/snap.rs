@@ -2,7 +2,7 @@
 //! side-by-side picture of one frame through several presets (BT.709 full-range NV12 in, a labelled 24-bit BMP out),
 //! the 5x7 font the title card shares, and one line of numbers per version.
 
-use crate::metrics::{distance, lab_means, temporal_noise};
+use crate::metrics::{distance, lab_means, spatial_grain, temporal_noise};
 
 /// `text` (a settings file) with each `(key, value)` set: earlier lines for that key dropped, `key = value` appended.
 pub fn set_keys(text: &str, kvs: &[(&str, &str)]) -> String {
@@ -104,7 +104,7 @@ pub fn bmp(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
 
 /// One version's numbers on a snap: `a` and `b` its outputs of two consecutive frames, `raw` the first frame as it came
 /// in (all NV12 `w` x `h`, BT.709 full range), `face` the face box: face and frame L*, C*, C*/L*, b*, CIEDE2000 from
-/// raw, clipped share and grain.
+/// raw, clipped share, grain within the frame (`spatial_grain`) and between the two (`temporal_noise`).
 pub fn numbers(a: &[u8], b: &[u8], raw: &[u8], w: usize, h: usize, face: Option<[usize; 4]>) -> String {
     let mut parts = vec![];
     for (name, bx) in [("face", face), ("frame", Some([0, 0, w, h]))] {
@@ -114,9 +114,12 @@ pub fn numbers(a: &[u8], b: &[u8], raw: &[u8], w: usize, h: usize, face: Option<
         };
         let [l, _, bb, c] = lab_means(a, w, h, bx);
         let (de, _) = distance(raw, a, w, h, bx);
-        let (grain, blotch, _) = temporal_noise(a, b, w, bx);
+        // grain within the frame: the two frames share the engine's temporal history, so their difference (kept as
+        // tgrain) understates it
+        let (tgrain, blotch, _) = temporal_noise(a, b, w, bx);
+        let grain = spatial_grain(a, w, bx);
         parts.push(format!(
-            "{name}: L* {l:.1} C* {c:.1} C*/L* {:.3} b* {bb:.1} dE00 {de:.2} grain {grain:.2} blotch {blotch:.2}",
+            "{name}: L* {l:.1} C* {c:.1} C*/L* {:.3} b* {bb:.1} dE00 {de:.2} grain {grain:.2} tgrain {tgrain:.2} blotch {blotch:.2}",
             c / l.max(1e-6)
         ));
     }
