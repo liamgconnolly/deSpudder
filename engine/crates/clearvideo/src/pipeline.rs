@@ -161,6 +161,15 @@ pub struct Scalars {
     pub hands: Option<HandsScalars>,
 }
 
+impl Scalars {
+    /// The primary face's lift in code values (FaceTone's linear gain, its EMA'd log gain times the ramp, through the
+    /// sRGB curve's ~1/2.2 slope); 1 without a primary or a measurement.
+    pub fn face_lift(&self) -> f32 {
+        let f = self.primary.and_then(|i| self.faces[i].as_ref());
+        f.and_then(|f| f.log_gain.map(|g| (g * f.ramp as f32 / 2.2).exp())).unwrap_or(1.0)
+    }
+}
+
 /// A decoded camera frame -> the final frame packed for output (YUYV or rgb24, from the working image before its u8
 /// clip). With `enhance = false` the input frame is the output (the bypass).
 pub struct Pipeline {

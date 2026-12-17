@@ -149,6 +149,8 @@ fn main() -> Result<()> {
     // [face or box, frame][input, output]: (grain, blotch) per frame pair; the previous luma, input and output
     let mut noise: [[Vec<(f64, f64, f64)>; 2]; 2] = Default::default();
     let mut prev: [Option<Vec<u8>>; 2] = [None, None];
+    // the whole frame's share of luma at 254 or more (clipped), input and output, summed over the frames
+    let mut clipped = [0f64; 2];
     // The swirl measure's box (--box, else the first face box, then held still) and its 32x32 block means per frame,
     // input and output.
     let mut still: Option<[usize; 4]> = fixed_box;
@@ -167,6 +169,7 @@ fn main() -> Result<()> {
                     eprintln!("render: {r}");
                 }
                 l.face = pipe.scalars().and_then(|s| s.face);
+                l.face_gain = if settings.dn_gain == Some(true) { pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
                 l.process(&mut frame, fmt, i as i64)?.1.map(|(d, dw, dh)| (d.to_vec(), dw, dh))
             }
             None => None,
@@ -201,6 +204,7 @@ fn main() -> Result<()> {
             series[1].push(block_means(&right[..w * h], w, b));
         }
         for (k, plane) in [&left[..w * h], &right[..w * h]].into_iter().enumerate() {
+            clipped[k] += plane.iter().filter(|&&v| v >= 254).count() as f64 / plane.len() as f64;
             for (j, b) in boxes.iter().enumerate() {
                 if let (Some(b), Some(p)) = (b, &prev[k]) {
                     noise[j][k].push(temporal_noise(p, plane, w, *b));
@@ -253,6 +257,7 @@ fn main() -> Result<()> {
             b.len()
         );
     }
+    println!("clipped (luma >= 254, whole frame): in {:.2}% out {:.2}%", 100.0 * clipped[0] / i.max(1) as f64, 100.0 * clipped[1] / i.max(1) as f64);
     Ok(())
 }
 

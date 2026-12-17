@@ -51,6 +51,9 @@ pub struct Settings {
     pub dn_auto: Option<f32>,
     /// The denoise's weight on the face (`LowBand::face_w`; default 1, as the rest of the frame).
     pub dn_face: Option<f32>,
+    /// true: the noise map is raised over the face by the face lift applied after the denoiser
+    /// (`LowBand::face_gain`, from `Scalars::face_lift`), so a lifted face is denoised for the noise it ends up with.
+    pub dn_gain: Option<bool>,
     /// Light fixes that fade out in a well-lit scene (`PostChain::set_light_auto`): the scene p95 (sRGB) band
     /// "lo,hi" over which the tone map's shadow lift and the face lift go from full to none; "off" (the default).
     pub tone_auto: Option<(f32, f32)>,
@@ -202,9 +205,10 @@ impl Settings {
                     }
                     _ => warn.push(format!("line {}: {k} takes an integer or auto, got {v}", n + 1)),
                 },
-                "dn_causal" => match v {
-                    "true" | "false" => s.dn_causal = Some(v == "true"),
-                    _ => warn.push(format!("line {}: dn_causal takes true or false, got {v}", n + 1)),
+                "dn_causal" | "dn_gain" => match v {
+                    "true" | "false" if k == "dn_causal" => s.dn_causal = Some(v == "true"),
+                    "true" | "false" => s.dn_gain = Some(v == "true"),
+                    _ => warn.push(format!("line {}: {k} takes true or false, got {v}", n + 1)),
                 },
                 "dn_reset" => match v.parse::<f32>() {
                     Ok(x) if (0.0..=50.0).contains(&x) => s.dn_reset = Some(x),
@@ -322,8 +326,9 @@ fn settings_parse_adaptive_keys() {
     assert_eq!((p.cam_exposure_priority, p.cam_face_detect, w.len()), (Some(0), Some(0), 1));
     let (c, w) = Settings::parse("cam_exposure = auto\ncam_backlight = 1\nlabel_secs = 0.5\ncam_backlight = x\n");
     assert_eq!((c.cam_exposure, c.cam_backlight, c.label_secs, w.len()), (Some(CAM_AUTO), Some(1), Some(0.5), 1));
-    let (s, w) =
-        Settings::parse("dn_auto = 1.5\ndn_face = 0.5\ntone_auto = 0.6, 0.9\ntone_auto = 0.9,0.6\ndn_face = 2\n");
-    assert_eq!((s.dn_auto, s.dn_face, s.tone_auto), (Some(1.5), Some(0.5), Some((0.6, 0.9))));
+    let (s, w) = Settings::parse(
+        "dn_auto = 1.5\ndn_face = 0.5\ntone_auto = 0.6, 0.9\ntone_auto = 0.9,0.6\ndn_face = 2\ndn_gain = true\n",
+    );
+    assert_eq!((s.dn_auto, s.dn_face, s.tone_auto, s.dn_gain), (Some(1.5), Some(0.5), Some((0.6, 0.9)), Some(true)));
     assert_eq!(w.len(), 2, "{w:?}");
 }

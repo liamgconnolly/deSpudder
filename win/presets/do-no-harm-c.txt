@@ -1,0 +1,11 @@
+# "Do no harm" in the dark, candidate C (A without the face-lift noise map, to isolate it): never worse than the bare webcam on grain and blotch per mean.
+# Adaptive denoise that follows the measured noise (at most 8 codes), raised over the face by the face lift;
+# face lift capped at 1.1x; light fixes fade out in a lit scene; the colour net keeps the frame's brightness.
+dn = npu
+dn_sigma = 8
+dn_auto = 1
+dn_gain = false
+dn_reset = 3
+face_gain = 1.1
+tone_auto = 0.6, 0.9
+net_level = true

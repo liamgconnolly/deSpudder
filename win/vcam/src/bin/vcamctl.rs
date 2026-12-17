@@ -1024,6 +1024,8 @@ mod win {
         bypass: bool,
         /// DN1 K5: the low-band video denoiser (settings `dn`) and the device it was opened on.
         dn: Option<(&'static str, clearvideo::denoise::LowBand)>,
+        /// settings `dn_gain`: the noise map follows the face lift (`LowBand::face_gain`).
+        dn_gain: bool,
         /// AE1 (settings `ae = engine`): its knobs and backlight compensation, and the controller with the capture
         /// session it started in (a new session starts it again from the camera's exposure).
         ae_want: Option<(clearvideo::ae::AeParams, i32)>,
@@ -1053,6 +1055,7 @@ mod win {
                 raw: None,
                 bypass: false,
                 dn: None,
+                dn_gain: false,
                 ae_want: None,
                 ae: None,
             })
@@ -1092,8 +1095,9 @@ mod win {
                     l.reset = s.dn_reset.unwrap_or(3.0);
                     l.auto = s.dn_auto.unwrap_or(0.0);
                     l.face_w = s.dn_face.unwrap_or(1.0);
-                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}", l.sigma, l.reset, l.causal, l.auto, l.face_w);
+                    eprintln!("settings: denoiser on {d}, sigma {}, reset {}, causal {}, auto {}, face {}, gain {}", l.sigma, l.reset, l.causal, l.auto, l.face_w, s.dn_gain == Some(true));
                 }
+                self.dn_gain = s.dn_gain == Some(true);
                 self.card_s = s.label_secs.unwrap_or(CARD_S);
                 self.card = s.label.clone().filter(|l| !l.is_empty()).map(|l| (l, Instant::now()));
                 // camera controls, set by the capture thread mid-stream (restored when the session ends)
@@ -1153,6 +1157,7 @@ mod win {
                     eprintln!("engine: {r}");
                 }
                 l.face = face;
+                l.face_gain = if self.dn_gain { self.pipe.scalars().map_or(1.0, |s| s.face_lift()) } else { 1.0 };
                 // an AE step's jump reaches the denoiser (undelayed frames) while the step is still pending
                 l.hold_reset = self.ae.as_ref().is_some_and(|(_, a)| a.stepping());
                 match l.process(&mut self.frame, fmt, time) {

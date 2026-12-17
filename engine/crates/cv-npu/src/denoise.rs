@@ -20,15 +20,15 @@ struct Stage {
 }
 
 impl Stage {
-    /// Runs on `ins` with a flat noise map `sigma` (in [0, 1] units) into `out`.
+    /// Runs on `ins` with the noise map `sigma` (`[DN_H][DN_W]`, in [0, 1] units) into `out`.
     /// `ms` gains the wall time of (copy in, infer, copy out).
-    fn run(&mut self, ins: [&[f32]; 3], sigma: f32, out: &mut [f32], ms: &mut [f32; 3]) -> Result<()> {
+    fn run(&mut self, ins: [&[f32]; 3], sigma: &[f32], out: &mut [f32], ms: &mut [f32; 3]) -> Result<()> {
         let t = std::time::Instant::now();
         for (name, x) in ["in0", "in1", "in2"].into_iter().zip(ins) {
             let mut t = self.req.get_tensor(name)?;
             t.get_data_mut::<f32>()?.copy_from_slice(x);
         }
-        self.req.get_tensor("noise_map")?.get_data_mut::<f32>()?.fill(sigma);
+        self.req.get_tensor("noise_map")?.get_data_mut::<f32>()?.copy_from_slice(sigma);
         let t1 = std::time::Instant::now();
         self.req.infer()?;
         let t2 = std::time::Instant::now();
@@ -78,11 +78,13 @@ impl VideoDenoiser {
         Ok(VideoDenoiser { _core: core, s1, s2, ins: VecDeque::new(), mid: VecDeque::new(), out: vec![0.0; DN_LEN].into(), ms: [0.0; 3], causal: false })
     }
 
-    /// Takes the newest frame's low band (`[3][DN_H][DN_W]` RGB in [0, 1]) and the noise SD (code values / 255).
+    /// Takes the newest frame's low band (`[3][DN_H][DN_W]` RGB in [0, 1]) and its noise map (`[DN_H][DN_W]`, the noise
+    /// SD in code values / 255).
     /// Returns (the input, the denoised) of the frame two before it, once five frames are in (causal: of this frame,
     /// once three are in).
-    pub fn push(&mut self, rgb: &[f32], sigma: f32) -> Result<Option<(&[f32], &[f32])>> {
+    pub fn push(&mut self, rgb: &[f32], sigma: &[f32]) -> Result<Option<(&[f32], &[f32])>> {
         ensure!(rgb.len() == DN_LEN, "denoiser input: {} floats, expected {DN_LEN}", rgb.len());
+        ensure!(sigma.len() == DN_W * DN_H, "denoiser noise map: {} floats, expected {}", sigma.len(), DN_W * DN_H);
         self.ms = [0.0; 3];
         let mut slot = if self.ins.len() == 3 { self.ins.pop_front().unwrap() } else { vec![0.0; DN_LEN].into() };
         slot.copy_from_slice(rgb);

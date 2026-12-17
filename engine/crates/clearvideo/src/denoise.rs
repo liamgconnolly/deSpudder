@@ -28,8 +28,8 @@ type NetOut = Result<(Option<(Vec<f32>, Vec<f32>)>, [f32; 3])>;
 pub struct LowBand {
     /// No lookahead: the frames are delayed by one, not three.
     pub causal: bool,
-    /// The net runs on its own thread, one frame behind: (low band, sigma, restart first) in, its answer out.
-    tx: mpsc::SyncSender<(Vec<f32>, f32, bool)>,
+    /// The net runs on its own thread, one frame behind: (low band, noise map, restart first) in, its answer out.
+    tx: mpsc::SyncSender<(Vec<f32>, Vec<f32>, bool)>,
     rx: mpsc::Receiver<NetOut>,
     pending: bool,
     /// The last four full frames and their times.
@@ -54,6 +54,11 @@ pub struct LowBand {
     /// face keeps more of its texture than the rest of the frame.
     pub face: Option<[u32; 4]>,
     pub face_w: f32,
+    /// The face lift applied after the denoiser (FaceTone's gain on the face; 1: none): the noise map is raised by it
+    /// over the face, so the face is denoised for the noise it ends up with, not the camera's (settings `dn_gain`).
+    pub face_gain: f32,
+    /// The net's noise map (`[DN_H][DN_W]`, sigma / 255).
+    map: Vec<f32>,
     /// Per frame: low band, wait for the net, correction, and the net's copy in, infer, copy out (ms); the measured
     /// noise and the sigma used (code values; 0 while idle).
     times: Vec<[f32; 8]>,
@@ -64,7 +69,7 @@ pub struct LowBand {
 impl LowBand {
     /// `causal`: no lookahead (`VideoDenoiser::causal`), one frame of delay instead of three.
     pub fn open(models_dir: &Path, device: &str, causal: bool) -> Result<LowBand> {
-        let (tx, wrx) = mpsc::sync_channel::<(Vec<f32>, f32, bool)>(1);
+        let (tx, wrx) = mpsc::sync_channel::<(Vec<f32>, Vec<f32>, bool)>(1);
         let (wtx, rx) = mpsc::sync_channel::<NetOut>(1);
         let (dir, device) = (models_dir.to_path_buf(), device.to_string());
         // opened on its thread, so the OpenVINO objects never cross threads
@@ -80,11 +85,11 @@ impl LowBand {
                     return;
                 }
             };
-            while let Ok((low, sigma, restart)) = wrx.recv() {
+            while let Ok((low, map, restart)) = wrx.recv() {
                 if restart {
                     net.reset();
                 }
-                let out = net.push(&low, sigma).map(|o| o.map(|(i, d)| (i.to_vec(), d.to_vec())));
+                let out = net.push(&low, &map).map(|o| o.map(|(i, d)| (i.to_vec(), d.to_vec())));
                 let out = out.map(|o| (o, net.ms));
                 if wtx.send(out).is_err() {
                     return;
@@ -92,7 +97,7 @@ impl LowBand {
             }
         })?;
         rx.recv().map_err(|_| anyhow::anyhow!("denoiser thread ended"))??;
-        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, face: None, face_w: 1.0, times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
+        Ok(LowBand { causal, tx, rx, pending: false, frames: VecDeque::new(), low: vec![0.0; DN_LEN], prev: Vec::new(), reset: 3.0, resets: 0, hold_reset: false, sigma: 6.0, auto: 0.0, noise: None, idle: false, face: None, face_w: 1.0, face_gain: 1.0, map: vec![0.0; DN_W * DN_H], times: Vec::new(), delta: vec![0.0; 3 * DN_W * LH] })
     }
 
     /// [`LowBand::open`] on the models `win/export_fastdvdnet.py` writes: `<data>/models`, beside the prepared ones.
@@ -123,8 +128,10 @@ impl LowBand {
             Some(n) if self.auto > 0.0 => (self.auto * n).min(self.sigma),
             _ => self.sigma,
         };
+        let lift = if self.face.is_some() { self.face_gain.max(1.0) } else { 1.0 };
         let was_idle = self.idle;
-        self.idle = self.auto > 0.0 && sigma < if self.idle { 1.5 } else { 1.0 };
+        // idle only while the noise is small after the lift too
+        self.idle = self.auto > 0.0 && sigma * lift < if self.idle { 1.5 } else { 1.0 };
         // kept: the net's lookahead (2, causal 0), the frame it is working on, and this one
         let keep = if self.causal { 2 } else { 4 };
         let mut slot = if self.frames.len() == keep { self.frames.pop_front().unwrap().1 } else { vec![0; nv12.len()] };
@@ -136,14 +143,18 @@ impl LowBand {
         let t3 = std::time::Instant::now();
         // idle: nothing sent; on waking the net starts its history again
         if !self.idle {
-            self.tx.send((self.low.clone(), sigma / 255.0, restart || was_idle)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
+            self.map.fill(sigma / 255.0);
+            if let Some(face) = self.face.filter(|_| lift != 1.0) {
+                weigh_face(&mut self.map, DN_W * DN_H, face, lift);
+            }
+            self.tx.send((self.low.clone(), self.map.clone(), restart || was_idle)).map_err(|_| anyhow::anyhow!("denoiser thread ended"))?;
         }
         self.pending = !self.idle;
         // always the oldest frame, so the times handed on never go back (the first ones repeat while the net fills)
         nv12.copy_from_slice(&self.frames[0].1);
         let corrected = done.map(|(inp, den)| delta_rgb(&inp, &den, &mut self.delta)).is_some();
         if corrected && let Some(face) = self.face.filter(|_| self.face_w != 1.0) {
-            weigh_face(&mut self.delta, face, self.face_w);
+            weigh_face(&mut self.delta, DN_W * LH, face, self.face_w);
         }
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f32() * 1e3;
         let used = if self.idle { 0.0 } else { sigma };
@@ -197,8 +208,8 @@ fn temporal_noise(a: &[f32], b: &[f32]) -> Option<f32> {
 
 /// Scales the correction by `w` over the face box (1080p pixels): fully inside the ellipse the box bounds, back to 1
 /// by 1.3 times its radius.
-fn weigh_face(delta: &mut [f32], [x, y, w, h]: [u32; 4], wt: f32) {
-    let n = DN_W * LH;
+/// Scales each `n`-long plane of `buf` (rows of DN_W) by `wt` over the face's soft ellipse, back to 1 outside it.
+fn weigh_face(buf: &mut [f32], n: usize, [x, y, w, h]: [u32; 4], wt: f32) {
     let (cx, cy) = ((x as f32 + w as f32 / 2.0) / 4.0, (y as f32 + h as f32 / 2.0) / 4.0);
     let (rx, ry) = ((w as f32 / 8.0).max(1.0), (h as f32 / 8.0).max(1.0));
     let (y0, y1) = (((cy - 1.3 * ry).floor().max(0.0)) as usize, ((cy + 1.3 * ry).ceil() as usize).min(LH));
@@ -207,8 +218,8 @@ fn weigh_face(delta: &mut [f32], [x, y, w, h]: [u32; 4], wt: f32) {
         for lx in x0..x1 {
             let r = (((lx as f32 + 0.5 - cx) / rx).powi(2) + ((ly as f32 + 0.5 - cy) / ry).powi(2)).sqrt();
             let k = wt + (1.0 - wt) * ((r - 1.0) / 0.3).clamp(0.0, 1.0);
-            for c in 0..3 {
-                delta[c * n + ly * DN_W + lx] *= k;
+            for c in 0..buf.len() / n {
+                buf[c * n + ly * DN_W + lx] *= k;
             }
         }
     }
@@ -327,9 +338,13 @@ mod tests {
         let _ = p;
         let n = DN_W * LH;
         let mut d = vec![10.0f32; 3 * n];
-        weigh_face(&mut d, [800, 400, 320, 400], 0.5);
+        weigh_face(&mut d, n, [800, 400, 320, 400], 0.5);
         // the face centre (240, 150 in the low band) halved, far away untouched
         assert!((d[n + 150 * DN_W + 240] - 5.0).abs() < 1e-4 && d[n + 10 * DN_W + 10] == 10.0);
+        // the noise map (one plane): raised by a face lift of 1.2 at the centre only
+        let mut m = vec![1.0f32; DN_W * DN_H];
+        weigh_face(&mut m, DN_W * DN_H, [800, 400, 320, 400], 1.2);
+        assert!((m[150 * DN_W + 240] - 1.2).abs() < 1e-6 && m[10 * DN_W + 10] == 1.0);
     }
 
     /// The CPU side's cost per frame (run with --release --ignored --nocapture).
