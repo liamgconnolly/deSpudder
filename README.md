@@ -53,17 +53,14 @@ apply live) or use `vcamctl set`, `vcamctl preset` and `vcamctl snap`. Every set
 
 ## How it works
 
-```mermaid
-flowchart LR
-  cam[Webcam] --> pre[Arc GPU: clean]
-  pre --> nets[Intel NPU: nets]
-  pre --> post[Arc GPU: finish]
-  nets --> post
-  post --> vcam[Windows virtual camera]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
+  <img src="docs/how-it-works-light.svg" width="880" alt="Webcam to GPU clean-up, small copies to the NPU nets, GPU finishing, then the virtual camera that your apps read">
+</picture>
 
-Frames stay on the GPU from capture to output. The nets run on the NPU through OpenVINO, image work on the GPU
-through Vulkan, and capture and the virtual camera use Media Foundation.
+Each webcam frame is copied to the GPU once and stays there until the virtual camera hands it to your app. Image
+work runs on the Arc GPU through Vulkan; the nets get small copies and run on the NPU through OpenVINO. Capture and the
+virtual camera use Media Foundation.
 
 ## Building
 
