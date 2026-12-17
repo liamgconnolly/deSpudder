@@ -57,7 +57,9 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut opts.wgpu_options.wgpu_setup {
         c.power_preference = eframe::wgpu::PowerPreference::LowPower;
     }
+    log_line(concat!("start ", env!("CARGO_PKG_VERSION")));
     let r = eframe::run_native("deSpudder", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))));
+    log_line(&format!("run ended: {r:?}"));
     if let Err(e) = &r {
         // a release build has no console: say why it did not open
         use windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
@@ -72,7 +74,11 @@ fn main() -> eframe::Result {
 fn log_line(text: &str) {
     use std::io::Write;
     let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("deSpudder")) else { return };
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    // shortcut: cleared at 1 MB rather than rotated; enough for chasing a lost write or an exit
+    if std::fs::metadata(dir.join("ui.log")).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(dir.join("ui.log"));
+    }
     let _ = std::fs::create_dir_all(&dir)
         .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ui.log")))
         .and_then(|mut f| writeln!(f, "{t} {text}"));
@@ -334,6 +340,7 @@ mod app {
             self.last_write = Instant::now();
             if !self.sync() {
                 // an edit of stale text would drop another writer's change
+                crate::log_line("write skipped: settings.txt busy");
                 self.problem = Some(BUSY.into());
                 return;
             }
@@ -358,9 +365,14 @@ mod app {
                     self.written.push(new.clone());
                     let n = self.written.len().saturating_sub(RECENT);
                     self.written.drain(..n);
+                    // which settings each write carried: a change serve never shows can be told from one never written
+                    crate::log_line(&format!("wrote: {}", new.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("; ")));
                     (self.text, self.written_at, self.problem) = (new, at, None);
                 }
-                Err(e) => self.problem = Some(format!("{}: {e}", path.display())),
+                Err(e) => {
+                    crate::log_line(&format!("write failed: {e}"));
+                    self.problem = Some(format!("{}: {e}", path.display()));
+                }
             }
         }
 
@@ -725,6 +737,7 @@ mod app {
                     self.changed.store(true, Ordering::Release);
                     ctx.request_repaint_after(Duration::from_millis(250));
                 } else {
+                    crate::log_line("reload: settings.txt still busy after 10 tries");
                     self.problem = Some(BUSY.into());
                     self.changed.store(true, Ordering::Release);
                 }
