@@ -212,6 +212,13 @@ impl Pipeline {
         }
     }
 
+    /// The flow gate's threshold (cv_pre::FLOW_GATE_K by default). A live diagnostic.
+    pub fn set_flow_gate(&mut self, k: f32) {
+        if let Some(e) = &mut self.enhance {
+            e.pre.set_flow_gate(k);
+        }
+    }
+
     /// The end of a streaming session: [`Pipeline::reset`].
     pub fn end_session(&mut self) {
         self.reset();

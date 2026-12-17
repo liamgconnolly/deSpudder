@@ -188,6 +188,11 @@ impl PreChain {
         self.denoise = look;
     }
 
+    /// The flow significance gate's threshold (`FLOW_GATE_K` by default; higher keeps fewer vectors).
+    pub fn set_flow_gate(&mut self, k: f32) {
+        self.gate.set_k(k);
+    }
+
     /// With `false`, the MCTF blends the history unwarped (zero flow): a live diagnostic for flow drift. Default true.
     pub fn set_motion(&mut self, on: bool) {
         self.motion = on;

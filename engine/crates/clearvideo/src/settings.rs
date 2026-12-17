@@ -23,6 +23,9 @@ pub struct Settings {
     pub bypass: Option<bool>,
     /// `motion = false`: the temporal denoise blends the history without the optical flow's warp.
     pub motion: Option<bool>,
+    /// The flow gate's threshold in chance SDs (default 3): a vector is kept only where it explains the frame this much
+    /// better than chance. Higher: fewer vectors fitted to noise.
+    pub flow_gate: Option<f32>,
     /// Shown as a full title card in the camera's video for 3 s after the file changes (vcamctl).
     pub label: Option<String>,
     /// Every other line, handed to the look file's parser (look.toml keys such as `denoise = -2`).
@@ -78,6 +81,10 @@ impl Settings {
                     Ok(x) if (0.001..=0.95).contains(&x) => s.mctf = Some(x),
                     _ => warn.push(format!("line {}: mctf takes 0.001..0.95, got {v}", n + 1)),
                 },
+                "flow_gate" => match v.parse::<f32>() {
+                    Ok(x) if (0.0..=100.0).contains(&x) => s.flow_gate = Some(x),
+                    _ => warn.push(format!("line {}: flow_gate takes 0..100, got {v}", n + 1)),
+                },
                 "face_gain" => match v.parse::<f64>() {
                     Ok(x) if (1.0..=4.0).contains(&x) => s.face_gain = Some(x),
                     _ => warn.push(format!("line {}: face_gain takes 1..4, got {v}", n + 1)),
@@ -116,6 +123,7 @@ impl Settings {
         pipe.set_look_params(&look, &p, d);
         pipe.set_anchor(self.anchor_unclipped, self.anchor_floor);
         pipe.set_motion(self.motion != Some(false));
+        pipe.set_flow_gate(self.flow_gate.unwrap_or(cv_pre::FLOW_GATE_K));
         (p, d)
     }
 }
