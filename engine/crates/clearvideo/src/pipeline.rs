@@ -26,6 +26,7 @@ use cv_post::{
 };
 use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -260,7 +261,9 @@ impl Pipeline {
     /// run before the engine started).
     pub fn set_face_blaze(&mut self, on: bool) -> Result<()> {
         if let Some(e) = &mut self.enhance {
-            e.link.nets.set_face_blaze(on)?;
+            if let Some(n) = &mut e.link.nets {
+                n.set_face_blaze(on)?;
+            }
             e.link.blaze = on;
         }
         Ok(())
@@ -316,9 +319,24 @@ impl Pipeline {
         }
     }
 
-    /// The NPU is in an outage: frames are post-processed with the last good tables and face box.
+    /// The NPU is in an outage: frames are post-processed with the last good tables and face box, or the caller
+    /// passes them through and calls [`Pipeline::poll_npu`] each frame instead.
     pub fn npu_down(&self) -> bool {
         self.enhance.as_ref().is_some_and(|e| e.link.down)
+    }
+
+    /// For a caller passing frames through in an outage: moves the reopen on (never waits). Returns whether the
+    /// outage is over.
+    pub fn poll_npu(&mut self) -> bool {
+        self.enhance.as_mut().is_none_or(|e| {
+            e.link.poll();
+            !e.link.down
+        })
+    }
+
+    /// (outages, reopen attempts) since the engine started.
+    pub fn npu_counts(&self) -> [u32; 2] {
+        self.enhance.as_ref().map_or([0; 2], |e| [e.link.losses, e.link.reopens])
     }
 
     /// The `background` status file's line: an NPU outage while a background mode is on is its error.
@@ -863,12 +881,15 @@ impl Masks {
 }
 
 /// The nets with their failure policy: before the first good tables an error is fatal; after them, the first error
-/// of an outage is logged, the frame keeps the last tables and face box, and the nets are compiled afresh with
-/// backoff. A newer set of prepared models takes effect on the next engine start.
+/// of an outage is logged and the nets are dropped (every OpenVINO handle on the lost device goes with them), the
+/// frame keeps the last tables and face box (a caller may pass the frames through instead: [`Pipeline::npu_down`]),
+/// and the nets are compiled afresh on a helper thread with backoff, so no reopen stalls the frame path. A newer set
+/// of prepared models takes effect on the next engine start.
 struct NpuLink {
-    nets: Nets,
+    /// None in an outage.
+    nets: Option<Nets>,
     models: PathBuf,
-    /// In an outage (logged): the last run failed and the nets are reopened at `retry_at`.
+    /// In an outage (logged): the last run failed; the nets are reopened from `retry_at`.
     down: bool,
     /// The outage's message, for the status files.
     error: Option<String>,
@@ -876,65 +897,145 @@ struct NpuLink {
     backoff: Duration,
     /// BlazeFace instead of YuNet (`Nets::set_face_blaze`), kept across a reopen.
     blaze: bool,
+    /// A reopen in flight on its helper thread.
+    reopen: Option<mpsc::Receiver<Result<Nets>>>,
+    /// Outages, and reopen attempts in this outage and in all, since the engine started.
+    losses: u32,
+    attempts: u32,
+    reopens: u32,
+    /// When the last outage ended: a loss soon after keeps the backoff (a device that opens but fails to run).
+    back_at: Option<Instant>,
+    /// This outage's start and the frames that ran without nets.
+    down_at: Instant,
+    lost_frames: u64,
 }
 
 impl NpuLink {
-    /// Compiles the nets of `models`, loads the SVDLUT heads beside them and runs the backbone and YuNet once.
-    fn open(models: PathBuf) -> Result<(NpuLink, Svdlut)> {
+    /// Compiles the nets of `models` and runs the backbone and YuNet once (a reopen's check too).
+    fn open_nets(models: &Path, blaze: bool) -> Result<Nets> {
         let fix = || format!("{}; {NPU_FIX}", models.display());
         let mut nets =
-            Nets::open(&models, NPU_DEVICE).with_context(|| format!("the nets are not usable from {}", fix()))?;
-        let heads = std::fs::read(models.join(cv_npu::HEADS_FILE))
-            .with_context(|| format!("reading the SVDLUT heads from {}", fix()))?;
-        let svdlut = Svdlut::from_bytes(&heads).with_context(|| format!("the SVDLUT heads in {}", fix()))?;
+            Nets::open(models, NPU_DEVICE).with_context(|| format!("the nets are not usable from {}", fix()))?;
+        nets.set_face_blaze(blaze)?;
         let (rgb224, luma) = (vec![0; RGB224_BYTES], vec![0; FACE_LUMA_LEN]);
         nets.run(&Inputs { face: Some(&luma), backbone: Some(&rgb224), ..Inputs::default() })
             .with_context(|| format!("the first run of the nets failed; {}", fix()))?;
+        Ok(nets)
+    }
+
+    /// Compiles the nets of `models`, loads the SVDLUT heads beside them and runs the backbone and YuNet once.
+    fn open(models: PathBuf) -> Result<(NpuLink, Svdlut)> {
+        let nets = NpuLink::open_nets(&models, false)?;
+        let heads = std::fs::read(models.join(cv_npu::HEADS_FILE))
+            .with_context(|| format!("reading the SVDLUT heads from {}; {NPU_FIX}", models.display()))?;
+        let svdlut = Svdlut::from_bytes(&heads)
+            .with_context(|| format!("the SVDLUT heads in {}; {NPU_FIX}", models.display()))?;
         let link = NpuLink {
-            nets,
+            nets: Some(nets),
             models,
             down: false,
             error: None,
             retry_at: Instant::now(),
             backoff: NPU_RETRY_FIRST,
             blaze: false,
+            reopen: None,
+            losses: 0,
+            attempts: 0,
+            reopens: 0,
+            back_at: None,
+            down_at: Instant::now(),
+            lost_frames: 0,
         };
         Ok((link, svdlut))
+    }
+
+    /// In an outage, one frame without nets: takes a finished reopen (the outage ends) or starts one when it is due.
+    /// Never waits.
+    fn poll(&mut self) {
+        if !self.down {
+            return;
+        }
+        self.lost_frames += 1;
+        if let Some(rx) = &self.reopen {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(Ok(mut nets)) => {
+                    self.reopen = None;
+                    // `set_face_blaze` may have changed it while the reopen ran
+                    if let Err(e) = nets.set_face_blaze(self.blaze) {
+                        eprintln!("clearvideo: the reopened nets kept their face finder: {e:#}");
+                    }
+                    eprintln!(
+                        "clearvideo: the NPU is back after {:.1} s ({} frames without nets, reopen attempt {}; \
+                         outage {}, reopens in all {})",
+                        self.down_at.elapsed().as_secs_f32(),
+                        self.lost_frames,
+                        self.attempts,
+                        self.losses,
+                        self.reopens
+                    );
+                    (self.nets, self.down, self.error) = (Some(nets), false, None);
+                    self.back_at = Some(Instant::now());
+                }
+                Ok(Err(e)) => {
+                    self.reopen = None;
+                    eprintln!("clearvideo: NPU reopen attempt {} failed: {e:#}", self.attempts);
+                    self.retry_later();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.reopen = None;
+                    eprintln!("clearvideo: NPU reopen attempt {} ended without an answer", self.attempts);
+                    self.retry_later();
+                }
+            }
+        } else if Instant::now() >= self.retry_at {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (models, blaze) = (self.models.clone(), self.blaze);
+            let spawned = std::thread::Builder::new().name("npu-reopen".into()).spawn(move || {
+                let _ = tx.send(NpuLink::open_nets(&models, blaze));
+            });
+            match spawned {
+                Ok(_) => {
+                    (self.attempts, self.reopens) = (self.attempts + 1, self.reopens + 1);
+                    self.reopen = Some(rx);
+                }
+                Err(e) => {
+                    eprintln!("clearvideo: NPU reopen thread: {e}");
+                    self.retry_later();
+                }
+            }
+        }
     }
 
     /// Runs the due nets of `inputs` and returns their outputs with the wall ms of the run, or None while the NPU
     /// is down (the caller keeps its tables and face box). `have_tables`: a good run happened before, so an error
     /// is survivable.
     fn run(&mut self, have_tables: bool, inputs: &Inputs) -> Result<Option<(&Outputs, f32)>> {
+        self.poll();
         if self.down {
-            if Instant::now() < self.retry_at {
-                return Ok(None);
-            }
-            match Nets::open(&self.models, NPU_DEVICE).and_then(|mut n| n.set_face_blaze(self.blaze).map(|_| n)) {
-                Ok(nets) => self.nets = nets,
-                Err(_) => {
-                    self.retry_later();
-                    return Ok(None);
-                }
-            }
+            return Ok(None);
         }
         let t0 = Instant::now();
-        match self.nets.run(inputs).map(|_| ()) {
-            Ok(()) => {
-                if self.down {
-                    eprintln!("clearvideo: the NPU is back");
-                    (self.down, self.error, self.backoff) = (false, None, NPU_RETRY_FIRST);
-                }
-                Ok(Some((self.nets.outputs(), t0.elapsed().as_secs_f32() * 1e3)))
-            }
+        let nets = self.nets.as_mut().expect("nets are open outside an outage");
+        match nets.run(inputs).map(|_| ()) {
+            Ok(()) => Ok(Some((self.nets.as_ref().unwrap().outputs(), t0.elapsed().as_secs_f32() * 1e3))),
             Err(e) if !have_tables => Err(e.context(format!("the first NPU runs failed; {NPU_FIX}"))),
             Err(e) => {
-                if !self.down {
-                    eprintln!(
-                        "clearvideo: {e:#}; posting with the last good tables and face box, reopening the nets with \
-                         backoff"
-                    );
-                    (self.down, self.error) = (true, Some(format!("{e:#}")));
+                self.losses += 1;
+                eprintln!(
+                    "clearvideo: NPU lost (outage {}): {e:#}; the nets are dropped and reopened on a helper thread \
+                     with backoff from {} s",
+                    self.losses,
+                    NPU_RETRY_FIRST.as_secs()
+                );
+                (self.down, self.error) = (true, Some(format!("{e:#}")));
+                // OpenVINO's teardown on a lost device may block: not on the frame thread
+                if let Some(nets) = self.nets.take() {
+                    let _ = std::thread::Builder::new().name("npu-drop".into()).spawn(move || drop(nets));
+                }
+                (self.down_at, self.lost_frames, self.attempts) = (Instant::now(), 0, 0);
+                if self.back_at.is_none_or(|t| t.elapsed() > NPU_RETRY_MAX) {
+                    self.backoff = NPU_RETRY_FIRST;
                 }
                 self.retry_later();
                 Ok(None)
