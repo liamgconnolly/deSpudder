@@ -10,6 +10,18 @@ Liam corrects how work is done. The seeded lines below came from the project sca
 - Container disk is temporary: push or copy out anything worth keeping.
 - Environment facts (devices, paths, driver versions) go stale; re-check before relying on a remembered one.
 
+## Added from the scaffold (2026-12-23)
+- A cut-down or offline version of a test is a pre-flight check, not evidence for a decision; run the question with the
+  real tool on the real webcam.
+- Confirm a long or unattended job is still alive; one that died silently overnight went unnoticed. It needs visible
+  progress and a log.
+- Check free disk space before a batch of runs: a full work area once killed 16 queued jobs at startup.
+- A measure taken at a fixed absolute level is confounded by overall brightness; show a scale-free version beside it.
+- Know what a cleanup command deletes before running it: one meant to empty a recycle bin wiped old file versions.
+- No copy-paste chores for Liam: drive the terminal, and leave only passwords, login codes and system prompts.
+- Blockers go first in a message, never after an answer. A first or best result gets its own message.
+- Merging a base pull request with "delete branch" closes the one stacked on it; reopen it against main.
+
 ## This project
 - Liam's laptop runs Windows; upstream is Linux only. Plan for Windows first (2026-12-15).
 - Test on the real laptop and webcam, not in simulation (Liam, 2026-12-15).
